@@ -1,0 +1,21 @@
+[package]
+name = "ferroca-zephyr"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["staticlib"]
+
+[dependencies]
+embedded-io-async = "0.7"
+ferroca = { path = "../../../crates/ferroca" }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+
+# built for the board alone, and unlike the library it has to call C
+[workspace]
