@@ -12,7 +12,7 @@
 //! gain.gain.set_range(-80.0, 10.0);
 //! gain.gain.on_set(|db| async move {
 //!     // tell the hardware; the controller is answered once this is done
-//!     Ok::<_, ferroca::Status>(db)
+//!     Ok(db)
 //! });
 //! let gain = device.add(&device.root(), gain)?;
 //! // the device may change it too, and subscribers are told
