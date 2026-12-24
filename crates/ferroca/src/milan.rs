@@ -8,10 +8,12 @@
 //! changing which channel goes to which port.
 
 use crate::classes::{MediaTransportApplication, MediaTransportSessionAgent, NetworkInterface};
+pub use crate::cm4::Stream;
+use crate::cm4::{self, FIRST_INPUT, FIRST_OUTPUT, blob, index_of, refuse, set_entry};
 use crate::types::*;
-use crate::wire::{Decode, Encode};
+use crate::wire::Decode;
 use crate::{AddError, Device, classes::Block};
-use alloc::{borrow::ToOwned, collections::BTreeMap, rc::Rc, string::String, vec, vec::Vec};
+use alloc::{collections::BTreeMap, rc::Rc, string::String, vec, vec::Vec};
 use core::fmt;
 use futures_util::future::ready;
 
@@ -19,8 +21,6 @@ use futures_util::future::ready;
 pub const ADAPTATION: &str = "OcaMilan";
 
 const CONNECTION: MediaTransportSessionConnectionID = 1;
-const FIRST_INPUT: MediaStreamEndpointID = 1;
-const FIRST_OUTPUT: MediaStreamEndpointID = 1001;
 
 oca_class! {
     /// Has a session for each input stream, that connects it to a talker's.
@@ -179,13 +179,6 @@ pub trait Listener {
     async fn set_started(&self, input: u16, started: bool) -> Result<(), Status>;
 }
 
-/// One of a device's streams. Each of its channels has a port to itself.
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct Stream {
-    pub name: String,
-    pub mode: MediaStreamMode,
-}
-
 /// An AAF stream of 32-bit samples.
 pub fn aaf(sampling_rate: Frequency, channel_count: u16) -> MediaStreamMode {
     MediaStreamMode {
@@ -215,21 +208,6 @@ pub struct Entity {
     pub interface: Rc<NetworkInterface>,
     pub application: Rc<MediaTransportApplication>,
     pub agent: Rc<SessionAgent>,
-}
-
-fn blob(value: &impl Encode) -> Vec<u8> {
-    // only a list of 65536 could fail
-    value.to_bytes().unwrap_or_default()
-}
-
-fn index_of(first: MediaStreamEndpointID, index: usize) -> MediaStreamEndpointID {
-    first + index as MediaStreamEndpointID
-}
-
-macro_rules! refuse {
-    ($($object:ident.$method:ident.$hook:ident;)*) => {$(
-        $object.$method.$hook(|_| ready(Err(Status::NotImplemented)));
-    )*};
 }
 
 impl Entity {
@@ -366,35 +344,14 @@ impl Entity {
         transport: Option<Transport>,
         state: MediaStreamEndpointState,
     ) {
-        let data = blob(&transport.unwrap_or_default());
-        let endpoints = &self.application.endpoints;
-        let position = endpoints
-            .borrow()
-            .iter()
-            .position(|e| e.id_internal == id && e.adaptation_data != data);
-        if let Some(index) = position {
-            endpoints.update(PropertyChangeType::ItemChanged, |all| {
-                all[index].adaptation_data = data
-            });
-        }
+        cm4::edit_endpoint(&self.application, id, |endpoint| {
+            endpoint.adaptation_data = blob(&transport.unwrap_or_default())
+        });
         let status = MediaStreamEndpointStatus {
             state,
             error_code: 0,
         };
         set_entry(&self.application.endpoint_statuses, id, status);
-    }
-}
-
-/// Changes what a map has for a key that it has already.
-fn set_entry<V: Encode + Decode + Clone + PartialEq + 'static>(
-    map: &crate::Property<BTreeMap<u32, V>>,
-    key: u32,
-    value: V,
-) {
-    if map.borrow().get(&key).is_some_and(|old| *old != value) {
-        map.update(PropertyChangeType::ItemChanged, |map| {
-            map.insert(key, value)
-        });
     }
 }
 
@@ -478,90 +435,29 @@ fn describe(
     description: &Description,
     first_ono: ONo,
 ) {
-    type Direction = MediaStreamModeCapabilityDirection;
-    let mut capabilities: Vec<(MediaStreamMode, Direction)> = Vec::new();
-    let mut endpoints = Vec::new();
-    let mut ports = Vec::new();
-    // a port's direction is as the application sees it: what comes in goes out of it
-    for (streams, first, direction, port_direction, flag) in [
-        (
-            &description.inputs,
-            FIRST_INPUT,
-            IODirection::Input,
-            IODirection::Output,
-            Direction::INPUT,
-        ),
-        (
-            &description.outputs,
-            FIRST_OUTPUT,
-            IODirection::Output,
-            IODirection::Input,
-            Direction::OUTPUT,
-        ),
-    ] {
-        let mut next_port = 1;
-        for (index, stream) in streams.iter().enumerate() {
-            let known = capabilities
-                .iter()
-                .position(|(mode, _)| *mode == stream.mode);
-            let capability = known.unwrap_or_else(|| {
-                capabilities.push((stream.mode.clone(), Direction::default()));
-                capabilities.len() - 1
-            });
-            capabilities[capability].1 = capabilities[capability].1 | flag;
-
-            let mut channel_map = Vec::new();
-            for channel in 1..=stream.mode.channel_count {
-                let id = PortID {
-                    direction: port_direction,
-                    index: next_port,
-                };
-                next_port += 1;
-                channel_map.push((channel, id));
-                ports.push(Port {
-                    owner: first_ono + 1,
-                    id,
-                    role: alloc::format!("{} {channel}", stream.name),
-                });
-            }
-            endpoints.push(MediaStreamEndpoint {
-                id_internal: index_of(first, index),
-                id_external: blob(&StreamID {
-                    entity: description.entity,
-                    index: index as u16,
-                }),
-                direction,
-                user_label: stream.name.clone(),
-                network_assignment_ids: vec![1],
-                stream_mode_capability_ids: vec![capability as ID16 + 1],
-                channel_map,
-                current_stream_mode: stream.mode.clone(),
-                stream_cast_mode: MediaStreamCastMode::Multicast,
-                adaptation_data: blob(&Transport::default()),
-                ..Default::default()
-            });
-        }
-    }
+    cm4::describe(
+        application,
+        (first_ono + 1, first_ono),
+        &description.inputs,
+        &description.outputs,
+        |index, _| {
+            blob(&StreamID {
+                entity: description.entity,
+                index,
+            })
+        },
+        &blob(&Transport::default()),
+    );
     let range = |direction| {
-        let count = ports
-            .iter()
-            .filter(|p: &&Port| p.id.direction == direction)
-            .count();
+        let ports = application.ports.borrow();
+        let count = ports.iter().filter(|p| p.id.direction == direction).count();
         Interval {
             min: count.min(1) as u16,
             max: count as u16,
             ..Default::default()
         }
     };
-
     application.label.set(description.entity_name.clone());
-    application
-        .network_interface_assignments
-        .set(vec![NetworkInterfaceAssignment {
-            id: 1,
-            network_interface_ono: first_ono,
-            ..Default::default()
-        }]);
     application.adaptation_identifier.set(ADAPTATION.into());
     application.adaptation_data.set(blob(&ApplicationData {
         entity: description.entity,
@@ -575,73 +471,17 @@ fn describe(
             ..Default::default()
         }],
     }));
-    let count = |streams: &[Stream]| streams.len() as u16;
-    application
-        .max_input_endpoints
-        .set(count(&description.inputs));
-    application
-        .max_output_endpoints
-        .set(count(&description.outputs));
-    let channels = endpoints
-        .iter()
-        .map(|e| e.current_stream_mode.channel_count);
-    application
-        .max_channels_per_endpoint
-        .set(channels.max().unwrap_or(0));
-    application.media_stream_mode_capabilities.set(
-        capabilities
-            .into_iter()
-            .zip(1..)
-            .map(|((mode, direction), id)| MediaStreamModeCapability {
-                id,
-                direction,
-                frame_format_list: vec![mode.frame_format],
-                encoding_type_list: vec![mode.encoding_type.to_owned()],
-                sampling_rate_list: vec![mode.sampling_rate],
-                channel_count_list: vec![mode.channel_count],
-                packet_time_list: vec![mode.packet_time],
-                ..Default::default()
-            })
-            .collect(),
-    );
-    application.endpoint_statuses.set(
-        endpoints
-            .iter()
-            .map(|endpoint| {
-                let status = MediaStreamEndpointStatus {
-                    state: MediaStreamEndpointState::NotReady,
-                    error_code: 0,
-                };
-                (endpoint.id_internal, status)
-            })
-            .collect(),
-    );
     application
         .transport_session_control_agent_onos
         .set(vec![first_ono + 2]);
 
-    let inputs = endpoints
-        .iter()
-        .filter(|endpoint| endpoint.direction == IODirection::Input)
-        .map(|endpoint| represent(endpoint.id_internal, None));
-    let (sessions, statuses) = inputs
-        .map(|(session, status, _)| (session.clone(), (session.id_internal, status)))
+    let (sessions, statuses) = (0..description.inputs.len())
+        .map(|index| {
+            let id = index_of(FIRST_INPUT, index);
+            let (session, status, _) = represent(id, None);
+            (session, (id, status))
+        })
         .unzip();
     agent.sessions.set(sessions);
     agent.session_statuses.set(statuses);
-    application.ports.set(ports);
-    application.endpoints.set(endpoints);
-
-    // what is fixed in a Milan device, and so cannot be set
-    refuse! {
-        application.network_interface_assignments.on_set;
-        application.adaptation_data.on_set;
-        application.port_clock_map.on_set;
-        application.set_port_clock_map_entry.on_call;
-        application.delete_port_clock_map_entry.on_call;
-        application.transport_timing_parameters.on_set;
-        application.alignment_level_limits.on_set;
-        application.media_stream_mode_capabilities.on_set;
-        application.transport_session_control_agent_onos.on_set;
-    }
 }

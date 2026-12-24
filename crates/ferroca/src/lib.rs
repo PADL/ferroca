@@ -34,6 +34,7 @@ mod macros;
 
 mod behaviour;
 pub mod classes;
+mod cm4;
 mod device;
 pub mod milan;
 pub mod net;
