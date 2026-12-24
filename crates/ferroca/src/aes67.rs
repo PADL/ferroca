@@ -5,10 +5,18 @@
 //! device supplies, does so. The device says how that goes with [`Endpoints::set_error`],
 //! [`Endpoints::halt`] and [`Endpoints::set_counters`].
 //!
-//! AES70-21 is a draft, and this may change with it. Left to the device are the clocks, the
-//! registry of streams that can be received, changing which channel goes to which port, and
-//! giving an endpoint its addresses other than by SDP. There is no session agent, as only SIP
-//! needs one.
+//! Two more things are optional: a [`Registry`] of the streams that the device knows of, for
+//! controllers to choose from, and a [`Clock`] that says how it keeps to PTP.
+//!
+//! AES70-21 is a draft, and this may change with it. Left to the device are changing which
+//! channel goes to which port, and giving an endpoint its addresses other than by SDP. There
+//! is no session agent, as only SIP needs one.
+
+mod clock;
+mod registry;
+
+pub use clock::{Clock, Ptp};
+pub use registry::*;
 
 use crate::classes::{Block, MediaTransportApplication, NetworkInterface};
 pub use crate::cm4::Stream;
@@ -199,6 +207,15 @@ pub struct Flow {
     pub timestamp_offset: u32,
 }
 
+impl Flow {
+    fn cast_mode(&self) -> MediaStreamCastMode {
+        match self.destination.is_multicast() {
+            true => MediaStreamCastMode::Multicast,
+            false => MediaStreamCastMode::Unicast,
+        }
+    }
+}
+
 /// What a controller has a device's streams do. It is answered once these are done.
 ///
 /// One is asked at a time. If one takes too long it is dropped where it waits, and so may be
@@ -343,6 +360,41 @@ impl Endpoints {
                 let this = control.clone();
                 async move { this.apply(id, command).await }
             });
+    }
+
+    /// Has controllers look in `registry` for streams to receive.
+    pub fn set_registry(&self, registry: &Registry) {
+        let ono = &self.application.stream_source_registry_ono;
+        ono.set(registry.ono());
+    }
+
+    /// Has every endpoint go by `clock`.
+    pub fn set_clock(&self, clock: &Clock) {
+        let endpoints = &self.application.endpoints;
+        endpoints.update(PropertyChangeType::CurrentChanged, |all| {
+            for endpoint in all {
+                endpoint.clock_ono = clock.ono();
+            }
+        });
+        let application = Rc::downgrade(&self.application);
+        let source = clock.time_source.clone();
+        self.application
+            .get_endpoint_time_source
+            .on_call(move |id| {
+                let answer = || (source.reference_type.get(), source.reference_id.get());
+                ready(find(&application, id).map(|_| answer()))
+            });
+    }
+
+    /// Says that the SDP of a connected output is no longer what it was, as when its clock
+    /// follows another.
+    pub fn set_sdp(&self, output: u16, sdp: String) {
+        let id = Endpoint::Output(output).id();
+        edit_data(&self.application, id, |data| {
+            if !data.active_sdp.is_empty() {
+                data.active_sdp = sdp;
+            }
+        });
     }
 
     /// Gives an endpoint that is not connected a stream, or none, without a controller asking:
@@ -624,10 +676,7 @@ fn show_flow(
             edit(data);
         });
         if let Some(flow) = flow {
-            endpoint.stream_cast_mode = match flow.destination.is_multicast() {
-                true => MediaStreamCastMode::Multicast,
-                false => MediaStreamCastMode::Unicast,
-            };
+            endpoint.stream_cast_mode = flow.cast_mode();
             endpoint.current_stream_mode = flow.mode;
         }
     });

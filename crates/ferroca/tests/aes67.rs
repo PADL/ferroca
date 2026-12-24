@@ -15,6 +15,9 @@ use std::time::Duration;
 
 const INTERFACE: ONo = 4096;
 const APPLICATION: ONo = 4097;
+const REGISTRY: ONo = 4098;
+const TIME_SOURCE: ONo = 4099;
+const MEDIA_CLOCK: ONo = 4100;
 const INPUT: u32 = 1;
 const OUTPUT: u32 = 1001;
 
@@ -611,5 +614,179 @@ fn one_that_takes_too_long_can_be_asked_again() {
             .unwrap();
         assert_eq!(state(&mut controller, INPUT).await, (Connected, 0));
         assert_eq!(asked.take(), ["connect", "connect"]);
+    });
+}
+
+fn source(name: &str, group: [u8; 4], sdp: &str) -> Source {
+    Source {
+        name: name.into(),
+        flow: flow(group),
+        sdp: sdp.into(),
+        info: "SAP 192.0.2.1".into(),
+        timestamp: Time {
+            seconds: 5,
+            ..Default::default()
+        },
+    }
+}
+
+#[test]
+fn controllers_choose_from_the_registry() {
+    run(async {
+        let (device, endpoints, _) = device();
+        let registry = Registry::add(&device, &device.root(), REGISTRY).unwrap();
+        let mut controller = Controller::connect(&device);
+        type Entries = Vec<StreamEndpointDescriptor>;
+        async fn entry(
+            controller: &mut Controller,
+            name: &[u8],
+        ) -> Result<StreamEndpointDescriptor, Status> {
+            let id = name.to_vec();
+            controller.call(REGISTRY, (3, 2), 1, id).await
+        }
+
+        let none: ONo = controller.call(APPLICATION, (4, 3), 0, ()).await.unwrap();
+        endpoints.set_registry(&registry);
+        let ono: ONo = controller.call(APPLICATION, (4, 3), 0, ()).await.unwrap();
+        assert_eq!((none, ono), (0, REGISTRY));
+
+        registry.insert(source("Desk", [239, 1, 2, 3], SDP));
+        registry.insert(source("Stage", [192, 0, 2, 7], SDP));
+        let entries: Entries = controller.call(REGISTRY, (3, 1), 0, ()).await.unwrap();
+        assert_eq!(entries.len(), 2);
+        let desk = entry(&mut controller, b"Desk").await.unwrap();
+        assert!(desk.alignment_level.is_nan());
+        assert_eq!(desk.id_external, entries[0].id_external);
+        assert_eq!(
+            (desk.direction, &*desk.sdp_string),
+            (IODirection::Output, SDP)
+        );
+        assert_eq!(desk.addresses[0].address, "239.1.2.3");
+        assert_eq!(desk.stream_mode, l24(48000.0, 2, 125e-6));
+        assert_eq!(desk.stream_cast_mode, MediaStreamCastMode::Multicast);
+        let data = EndpointData::from_bytes(&desk.adaptation_data).unwrap();
+        assert_eq!((data.payload_type, data.rtp_timestamp_offset), (96, 7));
+        let stage = entry(&mut controller, b"Stage").await.unwrap();
+        assert_eq!(stage.stream_cast_mode, MediaStreamCastMode::Unicast);
+        let missing = entry(&mut controller, b"Hall").await;
+        assert_eq!(missing, Err(Status::ParameterOutOfRange));
+
+        // they are told of a change twice: as a property, and by the registry's own event
+        controller.subscribe(REGISTRY).await;
+        registry.insert(source("Desk", [239, 1, 2, 4], SDP));
+        let (_, entries, change) = controller.change::<Entries>().await;
+        assert_eq!(change, PropertyChangeType::ItemChanged);
+        assert_eq!(entries[0].addresses[0].address, "239.1.2.4");
+        registry.remove("Hall");
+        registry.remove("Desk");
+        let (_, entries, change) = controller.change::<Entries>().await;
+        assert_eq!(
+            (entries.len(), change),
+            (1, PropertyChangeType::ItemDeleted)
+        );
+        assert_eq!(entries[0].id_external, b"Stage");
+
+        // which they cannot make
+        for method in [(3, 3), (3, 4)] {
+            let refused: Result<(), _> = controller.call(REGISTRY, method, 1, stage.clone()).await;
+            assert_eq!(refused, Err(Status::NotImplemented));
+        }
+        let refused: Result<(), _> = controller
+            .call(REGISTRY, (3, 5), 1, b"Stage".to_vec())
+            .await;
+        assert_eq!(refused, Err(Status::NotImplemented));
+    });
+}
+
+/// Byte for byte, as a controller of SwiftOCA's reads it.
+#[test]
+fn a_registry_entry_on_the_wire() {
+    let entry = StreamEndpointDescriptor {
+        id_external: b"A".to_vec(),
+        addresses: vec![StreamTransportAddress {
+            version: IPVersion::IP4,
+            address: "10.0.0.1".into(),
+            port: 5004,
+        }],
+        direction: IODirection::Output,
+        alignment_level: 1.0,
+        stream_mode: l24(48000.0, 2, 1.0),
+        stream_cast_mode: MediaStreamCastMode::Multicast,
+        sdp_string: "v".into(),
+        media_id_type: MediaIDType::Mid,
+        media_id: "p".into(),
+        info_source: b"i".to_vec(),
+        ..Default::default()
+    };
+    let expected = [
+        &b"\x00\x01A\x00\x01\x00\x00\x0810.0.0.1\x13\x8c\x02\x3f\x80\x00\x00"[..],
+        &entry.stream_mode.to_bytes().unwrap(),
+        b"\x00\x02\x00\x00\x00\x01v\x03\x00\x01p\x00\x00\x00\x01i",
+        &[0; 13],
+    ];
+    assert_eq!(entry.to_bytes().unwrap(), expected.concat());
+}
+
+#[test]
+fn a_clock_says_what_it_follows() {
+    run(async {
+        let (device, endpoints, _) = device();
+        let clock = Clock::add(&device, &device.root(), TIME_SOURCE, 48000.0).unwrap();
+        endpoints.set_clock(&clock);
+        let mut controller = Controller::connect(&device);
+        for id in [INPUT, OUTPUT] {
+            let (endpoint, _) = endpoint(&mut controller, id).await;
+            assert_eq!(endpoint.clock_ono, MEDIA_CLOCK);
+        }
+        let (rate, source): (MediaClockRate, ONo) =
+            controller.call(MEDIA_CLOCK, (3, 3), 0, ()).await.unwrap();
+        assert_eq!((rate.nominal_rate, source), (48000.0, TIME_SOURCE));
+
+        async fn read(controller: &mut Controller) -> (bool, TimeSourceSyncStatus, String) {
+            let availability: TimeSourceAvailability =
+                controller.call(TIME_SOURCE, (3, 1), 0, ()).await.unwrap();
+            let status = controller.call(TIME_SOURCE, (3, 10), 0, ()).await.unwrap();
+            let reference = controller.call(TIME_SOURCE, (3, 4), 0, ()).await.unwrap();
+            let is_available = availability == TimeSourceAvailability::Available;
+            (is_available, status, reference)
+        }
+        let unsynchronized = (false, TimeSourceSyncStatus::Unsynchronized, String::new());
+        assert_eq!(read(&mut controller).await, unsynchronized);
+        clock.set(Some(Ptp {
+            grandmaster: [0, 0x1d, 0xc1, 0xff, 0xfe, 0x12, 0x34, 0x56],
+            domain: 3,
+            sync_status: TimeSourceSyncStatus::Synchronized,
+        }));
+        let reference = "ptp=IEEE1588-2008:00-1D-C1-FF-FE-12-34-56:3".to_string();
+        let synchronized = (true, TimeSourceSyncStatus::Synchronized, reference);
+        assert_eq!(read(&mut controller).await, synchronized);
+        clock.set(None);
+        assert_eq!(read(&mut controller).await, unsynchronized);
+
+        let time_source: Result<(TimeReferenceType, String), _> =
+            controller.call(APPLICATION, (3, 32), 1, INPUT).await;
+        assert_eq!(time_source, Ok((TimeReferenceType::TAI, String::new())));
+        let refused: Result<(), _> = controller
+            .call(TIME_SOURCE, (3, 5), 1, "ptp=traceable")
+            .await;
+        assert_eq!(refused, Err(Status::NotImplemented));
+    });
+}
+
+#[test]
+fn an_output_changes_its_sdp() {
+    run(async {
+        let (device, endpoints, _) = device();
+        let mut controller = Controller::connect(&device);
+        endpoints.set_flow(Endpoint::Output(0), Some(flow([239, 1, 2, 3])));
+        endpoints.set_sdp(0, "v=0 new".into());
+        let (_, data) = endpoint(&mut controller, OUTPUT).await;
+        assert_eq!(data.active_sdp, "", "it is not connected");
+        apply(&mut controller, OUTPUT, Command::Connect)
+            .await
+            .unwrap();
+        endpoints.set_sdp(0, "v=0 new".into());
+        let (_, data) = endpoint(&mut controller, OUTPUT).await;
+        assert_eq!(data.active_sdp, "v=0 new");
     });
 }
