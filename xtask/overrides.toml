@@ -26,6 +26,10 @@ INRSS = 17
 OcaBitstringActuator = ["Bitstring"]
 OcaBitstringSensor = ["BitString"]
 
+[property_types]
+# the model has OcaID16, but GetEndpointCounterSets returns it by endpoint
+OcaMediaTransportApplication = { EndpointCounterSets = "OcaMap<OcaMediaStreamEndpointID, OcaCounterSet>" }
+
 [initial]
 # the model says nothing, but that an object which is not enabled cannot be used
 OcaWorker = { Enabled = "true" }

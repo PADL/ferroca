@@ -35,3 +35,5 @@ jobs:
       - run: cargo build -p ferroca --target thumbv7m-none-eabi --target thumbv7em-none-eabihf
       - run: cargo build --release --target thumbv7m-none-eabi
         working-directory: examples/zephyr/rust
+      - run: cargo build --release --target thumbv7m-none-eabi
+        working-directory: examples/zephyr-avb/rust

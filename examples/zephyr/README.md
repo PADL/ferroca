@@ -1,8 +1,8 @@
 # ferroca on Zephyr
 
-A mixer channel (gain, mute, polarity, delay, source) on TCP and UDP port 65000. `src/main.c`
-wraps the parts of Zephyr that Rust cannot call; `rust/src/port.rs` is the executor, sockets
-and clock; `rust/src/lib.rs` is the device.
+A mixer channel (gain, mute, polarity, delay, source) on TCP and UDP port 65000. `rust/src/lib.rs` is
+the device. `port/` is what it needs of Zephyr, for any device: `port.c` wraps the parts that
+Rust cannot call, and the crate beside it is the executor, sockets and clock.
 
 In QEMU, which needs no board and no privileges:
 

@@ -5,7 +5,7 @@ mod emit;
 mod model;
 mod types;
 
-use model::{Kind, Model, Result};
+use model::{Class, Kind, Model, Property, Result};
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -18,6 +18,7 @@ struct Overrides {
     typedefs: BTreeMap<String, String>,
     enum_values: BTreeMap<String, BTreeMap<String, i64>>,
     drop_properties: BTreeMap<String, Vec<String>>,
+    property_types: BTreeMap<String, BTreeMap<String, String>>,
     initial: BTreeMap<String, BTreeMap<String, String>>,
 }
 
@@ -30,10 +31,10 @@ impl Overrides {
                 class.name.clone_from(name);
             }
             for (name, value) in self.initial.get(&class.name).into_iter().flatten() {
-                let property = class.properties.iter_mut().find(|p| p.name == *name);
-                property
-                    .ok_or_else(|| format!("{} has no {name}", class.name))?
-                    .initial = Some(value.clone());
+                property(class, name)?.initial = Some(value.clone());
+            }
+            for (name, ty) in self.property_types.get(&class.name).into_iter().flatten() {
+                property(class, name)?.ty.clone_from(ty);
             }
             if let Some(names) = self.drop_properties.get(&class.name) {
                 class.properties.retain(|p| !names.contains(&p.name));
@@ -55,6 +56,11 @@ impl Overrides {
         }
         Ok(())
     }
+}
+
+fn property<'a>(class: &'a mut Class, name: &str) -> Result<&'a mut Property> {
+    let property = class.properties.iter_mut().find(|p| p.name == name);
+    property.ok_or_else(|| format!("{} has no {name}", class.name).into())
 }
 
 fn read(path: &Path) -> Result<Model> {

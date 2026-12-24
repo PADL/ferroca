@@ -1,5 +1,5 @@
 [workspace]
-exclude = ["examples/zephyr/rust"]
+exclude = ["examples"]
 resolver = "3"
 members = ["crates/ferroca", "xtask"]
 

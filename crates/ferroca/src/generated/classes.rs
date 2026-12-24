@@ -1466,7 +1466,7 @@ oca_class! {
         property alignment_level_limits: Property<Interval<DBFS>> = 9, get 20, set 14;
         property endpoints: Property<Vec<MediaStreamEndpoint>> = 10, get 21;
         property endpoint_statuses: Property<BTreeMap<MediaStreamEndpointID, MediaStreamEndpointStatus>> = 11, get 23;
-        property endpoint_counter_sets: Property<BTreeMap<ID16, CounterSet>> = 12;
+        property endpoint_counter_sets: Property<BTreeMap<MediaStreamEndpointID, CounterSet>> = 12, get 34;
         property transport_session_control_agent_onos: Property<Vec<ONo>> = 13, get 40, set 41;
         /// Takes `name`, `mode`; returns `id`.
         write add_port: Operation<(String, IODirection), PortID, 2, 1> = 1;
@@ -1508,8 +1508,6 @@ oca_class! {
         read get_endpoint_time_source: Operation<MediaStreamEndpointID, (TimeReferenceType, String), 1, 2> = 32;
         /// Takes `endpoint_id`, `data`; returns nothing.
         write set_endpoint_adaptation_data: Operation<(MediaStreamEndpointID, AdaptationData), (), 2, 0> = 33;
-        /// Takes nothing; returns `sets`.
-        read get_endpoint_counter_sets: Operation<(), BTreeMap<MediaStreamEndpointID, CounterSet>, 0, 1> = 34;
         /// Takes `endpoint_id`; returns `counter_set`.
         read get_endpoint_counter_set: Operation<MediaStreamEndpointID, CounterSet, 1, 1> = 35;
         /// Takes `endpoint_id`, `counter_id`; returns `counter`.

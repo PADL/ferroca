@@ -1,0 +1,155 @@
+//! A Milan device on Zephyr, whose streams are connected over OCA.
+
+#![no_std]
+
+extern crate alloc;
+
+mod avb;
+
+use alloc::{boxed::Box, format, vec};
+use avb::{Avb, Refused};
+use core::cell::Cell;
+use ferroca::milan::{Binding, Description, Entity, Listener, Stream, StreamID, aaf};
+use ferroca::types::{Manufacturer, ONo, Product};
+use ferroca::{Config, Device, Status};
+use zephyr_port::{Reactor, Socket, println};
+
+const PORT: u16 = 65000;
+/// Where the network interface is, and next the application and the session agent.
+const FIRST_ONO: ONo = 4096;
+
+/// Answers what controllers ask, by asking it of the AVB stack.
+struct Streams {
+    avb: &'static Avb,
+    entity: Entity,
+}
+
+fn refused(Refused(status): Refused) -> Status {
+    println!("refused: ACMP status {status}");
+    match status {
+        16 => Status::Locked, // CONTROLLER_NOT_AUTHORIZED
+        _ => Status::DeviceError,
+    }
+}
+
+impl Streams {
+    fn report(&self) {
+        self.entity.set_input(0, self.avb.input());
+    }
+}
+
+impl Listener for Streams {
+    async fn bind(&self, _: u16, talker: StreamID) -> Result<(), Status> {
+        self.avb.bind(talker).map_err(refused)?;
+        self.report();
+        Ok(())
+    }
+
+    async fn unbind(&self, _: u16) -> Result<(), Status> {
+        self.avb.unbind().map_err(refused)?;
+        self.report();
+        Ok(())
+    }
+
+    async fn set_started(&self, _: u16, started: bool) -> Result<(), Status> {
+        self.avb.set_started(started);
+        self.report();
+        Ok(())
+    }
+}
+
+/// Says on the console how the streams are, when that is new.
+fn say(last: &Cell<Option<(Option<Binding>, bool)>>, avb: &Avb) {
+    let (input, is_wanted) = (avb.input(), avb.is_output_wanted());
+    let (old_input, was_wanted) = last.replace(Some((input, is_wanted))).unwrap_or_default();
+    if input != old_input {
+        match input {
+            None => println!("input: unbound"),
+            Some(Binding {
+                talker,
+                started,
+                progress,
+                ..
+            }) => {
+                let started = if started { "started" } else { "stopped" };
+                println!("input: {talker}, {started}, {progress:x?}");
+            }
+        }
+    }
+    if is_wanted != was_wanted {
+        let whether = if is_wanted { "a" } else { "no" };
+        println!("output: {whether} listener is ready");
+    }
+}
+
+async fn serve(device: &Device, reactor: &Reactor) -> Result<(), zephyr_port::Error> {
+    let listener = Socket::listen(reactor, PORT)?;
+    let datagrams = Socket::datagram(reactor, PORT)?;
+    println!("listening on port {PORT}");
+    let tcp = ferroca::net::serve_accepted(
+        async || listener.accept().await,
+        async |socket: Socket<'_>| {
+            let result = device.serve(&socket, &socket, reactor).await;
+            println!("a controller went: {result:?}");
+        },
+    );
+    ferroca::net::try_both(tcp, device.serve_datagrams(&datagrams, reactor)).await
+}
+
+fn run(reactor: &'static Reactor) -> Result<(), zephyr_port::Error> {
+    let avb: &'static Avb = Box::leak(Box::new(Avb::new(reactor)?));
+    let name = format!("ferroca {:02x}", avb.mac[5]);
+    println!("{name}: entity {:016x}", avb.entity);
+
+    let device = Device::with_config(Config::small());
+    let manager = device.device_manager();
+    manager.device_name.set(name.clone());
+    manager.manufacturer.set(Manufacturer {
+        name: "Example".into(),
+        ..Default::default()
+    });
+    manager.product.set(Product {
+        name: "Milan endpoint".into(),
+        ..Default::default()
+    });
+    let stream = |name: &str| Stream {
+        name: name.into(),
+        mode: aaf(48000.0, 2),
+    };
+    let description = Description {
+        entity: avb.entity,
+        model_name: "Milan Streams".into(),
+        entity_name: name,
+        mac_address: avb.mac,
+        certification_version: 0,
+        inputs: vec![stream("Input 1")],
+        outputs: vec![stream("Output 1")],
+    };
+    let entity = Entity::add(&device, &device.root(), FIRST_ONO, description)
+        .expect("the numbers are all different");
+    let streams = || Streams {
+        avb,
+        entity: entity.clone(),
+    };
+    entity.listen(streams());
+
+    // a binding may be changed by any controller of Milan's, and by the network
+    let last = Cell::new(None);
+    let streams = streams();
+    let changed = || {
+        streams.report();
+        // no audio is sent, listener or not
+        streams.entity.set_output(0, Some(avb.output()), false);
+        say(&last, avb);
+    };
+    reactor.block_on(ferroca::net::try_both(
+        serve(&device, reactor),
+        avb.run(changed),
+    ))
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn ferroca_main() {
+    let result = run(Box::leak(Box::default()));
+    println!("stopped: {result:?}");
+}

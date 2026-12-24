@@ -35,6 +35,7 @@ mod macros;
 mod behaviour;
 pub mod classes;
 mod device;
+pub mod milan;
 pub mod net;
 mod object;
 mod session;

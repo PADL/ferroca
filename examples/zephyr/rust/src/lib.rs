@@ -4,15 +4,13 @@
 
 extern crate alloc;
 
-mod port;
-
 use alloc::{borrow::ToOwned, boxed::Box, vec};
 use core::cell::Cell;
 use core::time::Duration;
 use ferroca::classes::{Block, Delay, Gain, Mute, Polarity, Switch};
 use ferroca::types::{Manufacturer, MuteState, PolarityState, Product};
 use ferroca::{AddError, Clock, Config, Device, Status};
-use port::{Reactor, Socket};
+use zephyr_port::{Reactor, Socket, println};
 
 const PORT: u16 = 65000;
 
@@ -74,7 +72,7 @@ fn build(device: &Device, reactor: &'static Reactor) -> Result<(), AddError> {
     Ok(())
 }
 
-async fn serve(device: &Device, reactor: &Reactor) -> Result<(), port::Error> {
+async fn serve(device: &Device, reactor: &Reactor) -> Result<(), zephyr_port::Error> {
     let listener = Socket::listen(reactor, PORT)?;
     let datagrams = Socket::datagram(reactor, PORT)?;
     println!("listening on port {PORT}");

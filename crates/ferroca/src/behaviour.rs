@@ -2,19 +2,20 @@
 //! object tree, subscriptions, and items of a property that is a collection.
 
 use crate::classes::{
-    Agent, Block, NetworkApplication, NetworkInterface, SubscriptionManager, Switch, Worker,
+    Agent, Block, MediaTransportApplication, MediaTransportSessionAgent, NetworkApplication,
+    NetworkInterface, SubscriptionManager, Switch, Worker,
 };
 use crate::device::{Inner, SessionId, Subscriber, Subscription};
 use crate::object::{Object, Root};
 use crate::slots::{Property, Reply};
 use crate::types::{
     ActionObjectSearchResult, ActionObjectSearchResultFlags as Flags, BlockMember, ClassID, Event,
-    EventID, Method, NetworkAddress, NotificationDeliveryMode, ONo, ObjectListEventData,
-    PortClockMapEntry, PortID, PropertyChangeType, PropertyID, Status, StringComparisonType,
-    SubscriptionManagerState,
+    EventID, MediaStreamEndpointID, Method, NetworkAddress, NotificationDeliveryMode, ONo,
+    ObjectListEventData, Port, PortClockMapEntry, PortID, PropertyChangeType, PropertyID, Status,
+    StringComparisonType, SubscriptionManagerState,
 };
 use crate::wire::{Decode, Encode, Parameters};
-use alloc::{rc::Rc, string::String, vec::Vec};
+use alloc::{collections::BTreeMap, rc::Rc, string::String, vec::Vec};
 
 type Answer = Result<Reply, Status>;
 
@@ -48,7 +49,26 @@ pub(crate) fn answer(
         );
     }
     if let (Some(worker), 2) = (object.cast::<Worker>(), method.0) {
-        return port(worker, method.1, parameters);
+        let method = match method.1 {
+            6 => PortMethod::GetName,
+            7 => PortMethod::SetName,
+            16 => PortMethod::GetClock,
+            17 => PortMethod::SetClock,
+            18 => PortMethod::DeleteClock,
+            _ => return None,
+        };
+        return Some(port(
+            &worker.ports,
+            &worker.port_clock_map,
+            method,
+            parameters,
+        ));
+    }
+    if let (Some(application), 3) = (object.cast::<MediaTransportApplication>(), method.0) {
+        return media_transport(application, method.1, parameters);
+    }
+    if let (Some(agent), 3) = (object.cast::<MediaTransportSessionAgent>(), method.0) {
+        return transport_session(agent, method.1, parameters);
     }
     if let Some(block) = object.cast::<Block>() {
         return search(device, block, method, parameters);
@@ -124,57 +144,148 @@ fn position(switch: &Switch, method: (u16, u16), parameters: Parameters<'_>) -> 
     })
 }
 
-fn port(worker: &Worker, method: u16, parameters: Parameters<'_>) -> Option<Answer> {
+/// What a controller may do with one of an object's ports, or the clock it runs from.
+enum PortMethod {
+    GetName,
+    SetName,
+    GetClock,
+    SetClock,
+    DeleteClock,
+}
+
+fn port(
+    ports: &Property<Vec<Port>>,
+    clocks: &Property<BTreeMap<PortID, PortClockMapEntry>>,
+    method: PortMethod,
+    parameters: Parameters<'_>,
+) -> Answer {
     let find = |id: PortID| {
-        worker
-            .ports
+        ports
             .borrow()
             .iter()
             .position(|port| port.id == id)
             .ok_or(Status::ParameterOutOfRange)
     };
-    let clocks = &worker.port_clock_map;
-    Some(match method {
-        6 => parameters
-            .read(1)
-            .and_then(find)
-            .and_then(|index| Reply::new(1, &worker.ports.borrow()[index].role)),
-        7 => parameters.read(2).and_then(|(id, name)| {
+    match method {
+        PortMethod::GetName => {
+            let index = find(parameters.read(1)?)?;
+            Reply::new(1, &ports.borrow()[index].role)
+        }
+        PortMethod::SetName => {
+            let (id, name) = parameters.read(2)?;
             let index = find(id)?;
-            worker
-                .ports
-                .update(PropertyChangeType::ItemChanged, |ports| {
-                    ports[index].role = name
-                });
+            ports.update(PropertyChangeType::ItemChanged, |ports| {
+                ports[index].role = name
+            });
             DONE
-        }),
-        16 => parameters.read(1).and_then(|id: PortID| {
-            Reply::new(
-                1,
-                clocks
-                    .borrow()
-                    .get(&id)
-                    .ok_or(Status::ParameterOutOfRange)?,
-            )
-        }),
-        17 => parameters
-            .read(2)
-            .and_then(|(id, entry): (PortID, PortClockMapEntry)| {
-                find(id)?;
-                let change = match clocks.borrow().contains_key(&id) {
-                    true => PropertyChangeType::ItemChanged,
-                    false => PropertyChangeType::ItemAdded,
-                };
-                clocks.update(change, |map| map.insert(id, entry));
-                DONE
-            }),
-        18 => parameters.read(1).and_then(|id: PortID| {
+        }
+        PortMethod::GetClock => get_entry(clocks, parameters),
+        PortMethod::SetClock => {
+            let (id, entry): (PortID, PortClockMapEntry) = parameters.read(2)?;
+            find(id)?;
+            let change = match clocks.borrow().contains_key(&id) {
+                true => PropertyChangeType::ItemChanged,
+                false => PropertyChangeType::ItemAdded,
+            };
+            clocks.update(change, |map| map.insert(id, entry));
+            DONE
+        }
+        PortMethod::DeleteClock => {
+            let id: PortID = parameters.read(1)?;
             if !clocks.borrow().contains_key(&id) {
                 return Err(Status::ParameterOutOfRange);
             }
             clocks.update(PropertyChangeType::ItemDeleted, |map| map.remove(&id));
             DONE
+        }
+    }
+}
+
+/// Reads the entry of a map that has the key a controller gives.
+fn get_entry<K, V>(map: &Property<BTreeMap<K, V>>, parameters: Parameters<'_>) -> Answer
+where
+    K: Encode + Decode + Clone + Ord + 'static,
+    V: Encode + Decode + Clone + PartialEq + 'static,
+{
+    let map = map.borrow();
+    let entry = map.get(&parameters.read(1)?);
+    Reply::new(1, entry.ok_or(Status::ParameterOutOfRange)?)
+}
+
+/// Reads the item of a list that has the ID a controller gives.
+fn get_by_id<T, I>(list: &Property<Vec<T>>, id: fn(&T) -> I, parameters: Parameters<'_>) -> Answer
+where
+    T: Encode + Decode + Clone + PartialEq + 'static,
+    I: Decode + PartialEq,
+{
+    let wanted: I = parameters.read(1)?;
+    let list = list.borrow();
+    let item = list.iter().find(|item| id(item) == wanted);
+    Reply::new(1, item.ok_or(Status::ParameterOutOfRange)?)
+}
+
+fn media_transport(
+    application: &MediaTransportApplication,
+    method: u16,
+    parameters: Parameters<'_>,
+) -> Option<Answer> {
+    let endpoints = &application.endpoints;
+    let port_method = match method {
+        4 => Some(PortMethod::GetName),
+        5 => Some(PortMethod::SetName),
+        8 => Some(PortMethod::SetClock),
+        9 => Some(PortMethod::DeleteClock),
+        10 => Some(PortMethod::GetClock),
+        _ => None,
+    };
+    if let Some(method) = port_method {
+        let clocks = &application.port_clock_map;
+        return Some(port(&application.ports, clocks, method, parameters));
+    }
+    Some(match method {
+        11 => parameters.read(0).and_then(|()| {
+            let (outputs, inputs) = (
+                &application.max_output_endpoints,
+                &application.max_input_endpoints,
+            );
+            Reply::new(2, &(outputs.get(), inputs.get()))
         }),
+        17 => get_by_id(
+            &application.media_stream_mode_capabilities,
+            |capability| capability.id,
+            parameters,
+        ),
+        22 => get_by_id(endpoints, |endpoint| endpoint.id_internal, parameters),
+        24 => get_entry(&application.endpoint_statuses, parameters),
+        28 => parameters
+            .read(2)
+            .and_then(|(id, label): (MediaStreamEndpointID, String)| {
+                let index = endpoints.borrow().iter().position(|e| e.id_internal == id);
+                let index = index.ok_or(Status::ParameterOutOfRange)?;
+                endpoints.update(PropertyChangeType::ItemChanged, |all| {
+                    all[index].user_label = label
+                });
+                DONE
+            }),
+        35 => get_entry(&application.endpoint_counter_sets, parameters),
+        36 => parameters.read(2).and_then(|(endpoint, id): (_, u16)| {
+            let sets = application.endpoint_counter_sets.borrow();
+            let counters = sets.get(&endpoint).map(|set| &set.counters);
+            let counter = counters.and_then(|all| all.iter().find(|counter| counter.id == id));
+            Reply::new(1, counter.ok_or(Status::ParameterOutOfRange)?)
+        }),
+        _ => return None,
+    })
+}
+
+fn transport_session(
+    agent: &MediaTransportSessionAgent,
+    method: u16,
+    parameters: Parameters<'_>,
+) -> Option<Answer> {
+    Some(match method {
+        3 => get_by_id(&agent.sessions, |session| session.id_internal, parameters),
+        12 => get_entry(&agent.session_statuses, parameters),
         _ => return None,
     })
 }

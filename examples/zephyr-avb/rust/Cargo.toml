@@ -1,0 +1,24 @@
+[package]
+name = "ferroca-zephyr-avb"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[lib]
+crate-type = ["staticlib"]
+
+[dependencies]
+embedded-io-async = "0.7"
+ferroca = { path = "../../../crates/ferroca" }
+futures-util = { version = "0.3.31", default-features = false }
+zephyr-port = { path = "../../zephyr/port" }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+
+# built for the board alone, and unlike the library it has to call C
+[workspace]

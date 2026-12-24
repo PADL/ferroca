@@ -2,6 +2,12 @@
 //!
 //! It is all on one thread: a future may wait for a socket or a time, but not for another
 //! thread or an interrupt, which would need an eventfd among the sockets to wake it.
+//!
+//! `port.c` is the other half of this. It calls `ferroca_main`, which is the application's.
+
+#![no_std]
+
+extern crate alloc;
 
 use alloc::{collections::BTreeMap, sync::Arc, task::Wake, vec::Vec};
 use core::alloc::{GlobalAlloc, Layout};
@@ -76,7 +82,7 @@ impl fmt::Write for Console {
 macro_rules! println {
     ($($argument:tt)*) => {{
         use core::fmt::Write as _;
-        let _ = writeln!($crate::port::Console, $($argument)*);
+        let _ = writeln!($crate::Console, $($argument)*);
     }};
 }
 
@@ -268,18 +274,17 @@ impl Drop for Socket<'_> {
 }
 
 impl<'a> Socket<'a> {
+    /// Takes over a socket that C has opened, or its negated errno.
+    pub fn from_fd(reactor: &'a Reactor, fd: i32) -> Result<Self, Error> {
+        check(fd).map(|_| Self { fd, reactor })
+    }
+
     pub fn listen(reactor: &'a Reactor, port: u16) -> Result<Self, Error> {
-        check(unsafe { port_bind(true, port) }).map(|fd| Self {
-            fd: fd as i32,
-            reactor,
-        })
+        Self::from_fd(reactor, unsafe { port_bind(true, port) })
     }
 
     pub fn datagram(reactor: &'a Reactor, port: u16) -> Result<Self, Error> {
-        check(unsafe { port_bind(false, port) }).map(|fd| Self {
-            fd: fd as i32,
-            reactor,
-        })
+        Self::from_fd(reactor, unsafe { port_bind(false, port) })
     }
 
     pub async fn accept(&self) -> Result<Self, Error> {

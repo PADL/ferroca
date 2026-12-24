@@ -33,3 +33,7 @@ required-features = ["tokio"]
 [[test]]
 name = "tokio"
 required-features = ["tokio"]
+
+[[test]]
+name = "milan"
+required-features = ["tokio"]

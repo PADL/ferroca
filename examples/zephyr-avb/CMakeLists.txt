@@ -1,0 +1,40 @@
+cmake_minimum_required(VERSION 3.20.0)
+find_package(Zephyr REQUIRED HINTS $ENV{ZEPHYR_BASE})
+project(ferroca_avb C CXX)
+
+include(../zephyr/port/ferroca.cmake)
+ferroca_application(ferroca_zephyr_avb)
+
+set(STATUSBAR_DIR "$ENV{STATUSBAR_DIR}" CACHE PATH "Where statusbar's core and avb are")
+set(core ${STATUSBAR_DIR}/core/statusbar)
+set(avb ${STATUSBAR_DIR}/avb/statusbar)
+if(NOT EXISTS ${core} OR NOT EXISTS ${avb})
+  message(FATAL_ERROR "STATUSBAR_DIR has to have statusbar's core and avb in it")
+endif()
+
+target_include_directories(app PRIVATE ${STATUSBAR_DIR}/core ${STATUSBAR_DIR}/avb)
+target_sources(app PRIVATE
+  src/packet.c
+  src/support.c
+  src/avb.cpp
+  ${core}/buffer/buffer_error.cpp
+  ${core}/tsn/tsn_error.cpp
+  ${avb}/atdecc/atdecc_acmp.cpp
+  ${avb}/atdecc/atdecc_acmp_milan_listener.cpp
+  ${avb}/atdecc/atdecc_acmp_milan_talker.cpp
+  ${avb}/atdecc/atdecc_adp.cpp
+  ${avb}/nanoavb/nanoavb_adp.cpp
+  ${avb}/nanoavb/nanoavb_adp_adv_sm.cpp
+  ${avb}/nanoavb/nanoavb_base.cpp
+  ${avb}/nanoavb/nanoavb_srp.cpp
+  ${avb}/srp/srp_mrp.cpp
+  ${avb}/srp/srp_mrp_applicant_sm.cpp
+  ${avb}/srp/srp_mrp_leaveall_sm.cpp
+  ${avb}/srp/srp_mrp_participant.cpp
+  ${avb}/srp/srp_mrp_periodic_sm.cpp
+  ${avb}/srp/srp_mrp_registrar_sm.cpp
+  ${avb}/srp/srp_mrp_timers.cpp
+  ${avb}/srp/srp_msrp.cpp
+  ${avb}/srp/srp_msrp_participant.cpp
+  ${avb}/srp/srp_mvrp.cpp
+)

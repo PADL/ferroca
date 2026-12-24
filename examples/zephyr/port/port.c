@@ -91,7 +91,8 @@ int port_recv(int fd, uint8_t *buffer, size_t len, struct port_address *from)
 	struct sockaddr_in address = {0};
 	socklen_t address_len = sizeof(address);
 	int count = zsock_recvfrom(fd, buffer, len, ZSOCK_MSG_DONTWAIT,
-				   (struct sockaddr *)&address, &address_len);
+				   from == NULL ? NULL : (struct sockaddr *)&address,
+				   from == NULL ? NULL : &address_len);
 
 	if (from != NULL) {
 		from->ip = ntohl(address.sin_addr.s_addr);
