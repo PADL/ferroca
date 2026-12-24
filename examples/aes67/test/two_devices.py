@@ -361,14 +361,18 @@ def main(program, run=None, options=()):
     run = run or test
     with tempfile.TemporaryDirectory() as folder:
         other = subprocess.Popen(["unshare", "-n", "sleep", "infinity"])
+        devices = []
         try:
             here = os.readlink("/proc/self/ns/net")
             while os.readlink(f"/proc/{other.pid}/ns/net") == here:
                 time.sleep(0.01)
             subprocess.run("ip link add cable1 type veth peer name cable2 netns".split() + [str(other.pid)], check=True)
-            run(Device(1, program, folder, (), options),
-                Device(2, program, folder, ["nsenter", "-n", "-t", str(other.pid)], options))
+            for number, inside in (1, ()), (2, ["nsenter", "-n", "-t", str(other.pid)]):
+                devices.append(Device(number, program, folder, inside, options))
+            run(*devices)
         finally:
+            for device in devices:
+                device.process.kill()  # unless it has ended already
             other.kill()
     print(f"{failures} failed" if failures else "all passed")
     return failures != 0
