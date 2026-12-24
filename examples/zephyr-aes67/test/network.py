@@ -113,11 +113,11 @@ class Dhcp(threading.Thread):
 
 
 class Device:
-    def __init__(self, number, program):
+    def __init__(self, number, program, *options):
         self.number, self.address, self.log = number, f"192.0.2.{10 + number}", []
         run(f"ip tuntap add zeth{number} mode tap")
         self.process = subprocess.Popen(
-            [program, f"-eth-if=zeth{number}", f"-mac-addr=52:54:00:00:00:0{number}"],
+            [program, f"-eth-if=zeth{number}", f"-mac-addr=52:54:00:00:00:0{number}", *options],
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         run(f"ip link set zeth{number} master br0 up")
         self.reader = threading.Thread(target=self.read_console, daemon=True)

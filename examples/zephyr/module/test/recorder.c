@@ -1,7 +1,9 @@
+/* SPDX-License-Identifier: MIT */
+
 /* What is played goes to a file in this folder that is named after the device, such as
  * ferroca-aes67-01.raw, if there is one. */
 
-#include "system.h"
+#include <player.h>
 
 #include <nsi_host_trampolines.h>
 
@@ -19,4 +21,8 @@ void player_write(const int32_t *samples, size_t channels)
 	if (fd >= 0) {
 		(void)nsi_host_write(fd, samples, channels * sizeof(*samples));
 	}
+}
+
+void player_tick(void)
+{
 }

@@ -19,16 +19,15 @@ pub use clock::{Clock, Ptp};
 pub use registry::*;
 
 use crate::classes::{Block, MediaTransportApplication, NetworkInterface};
-pub use crate::cm4::Stream;
-use crate::cm4::{self, FIRST_INPUT, FIRST_OUTPUT, blob, refuse, set_entry};
+use crate::cm4::{self, LastCounts, blob, refuse, set_entry};
+pub use crate::cm4::{CounterKind, Endpoint, Stream, input_counter, output_counter};
 pub use crate::counters::CounterSetOwner;
 use crate::types::*;
 use crate::wire::Decode;
 use crate::{AddError, Device, Operation, Property};
 use alloc::rc::{Rc, Weak};
 use alloc::string::{String, ToString};
-use alloc::{collections::BTreeMap, vec, vec::Vec};
-use core::cell::RefCell;
+use alloc::{vec, vec::Vec};
 use core::net::Ipv4Addr;
 use futures_util::future::ready;
 
@@ -117,71 +116,6 @@ record! {
     }
 }
 
-/// Something that an endpoint counts.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct CounterKind {
-    pub id: ID16,
-    pub role: &'static str,
-}
-
-macro_rules! counters {
-    ($($name:ident = $id:literal, $role:literal;)*) => {$(
-        pub const $name: super::CounterKind = super::CounterKind { id: $id, role: $role };
-    )*};
-}
-
-/// What an input counts.
-pub mod input_counter {
-    counters! {
-        MEDIA_LOCKED = 1, "Media Locked";
-        MEDIA_UNLOCKED = 2, "Media Unlocked";
-        STREAM_INTERRUPTED = 3, "Stream Interrupted";
-        SEQ_NUM_MISMATCH = 4, "Seq Num Mismatch";
-        MEDIA_RESET = 5, "Media Reset";
-        TIMESTAMP_UNCERTAIN = 6, "Timestamp Uncertain";
-        UNSUPPORTED_FORMAT = 9, "Unsupported Format";
-        LATE_TIMESTAMP = 10, "Late Timestamp";
-        EARLY_TIMESTAMP = 11, "Early Timestamp";
-        FRAMES_RX = 12, "Frames Rx";
-    }
-}
-
-/// What an output counts.
-pub mod output_counter {
-    counters! {
-        STREAM_START = 1, "Stream Start";
-        STREAM_STOP = 2, "Stream Stop";
-        MEDIA_RESET = 3, "Media Reset";
-        TIMESTAMP_UNCERTAIN = 4, "Timestamp Uncertain";
-        FRAMES_TX = 5, "Frames Tx";
-    }
-}
-
-/// Which of a device's streams, numbered from zero each way.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum Endpoint {
-    Input(u16),
-    Output(u16),
-}
-
-impl Endpoint {
-    /// What controllers know it by.
-    pub fn id(self) -> MediaStreamEndpointID {
-        match self {
-            Self::Input(index) => FIRST_INPUT + u32::from(index),
-            Self::Output(index) => FIRST_OUTPUT + u32::from(index),
-        }
-    }
-
-    /// The reverse, for an ID that some endpoint has.
-    fn from_id(id: MediaStreamEndpointID) -> Self {
-        match id.checked_sub(FIRST_OUTPUT) {
-            Some(index) => Self::Output(index as u16),
-            None => Self::Input((id - FIRST_INPUT) as u16),
-        }
-    }
-}
-
 /// How a stream goes over the network.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Flow {
@@ -265,15 +199,12 @@ pub struct Description {
     pub presentation_time_offset: TimeInterval,
 }
 
-/// By endpoint and counter: how far the device's own had got when it last said.
-type Counts = RefCell<BTreeMap<(MediaStreamEndpointID, ID16), u64>>;
-
 /// A device's AES67 streams, and the two objects that there are for them.
 #[derive(Debug, Clone)]
 pub struct Endpoints {
     pub interface: Rc<NetworkInterface>,
     pub application: Rc<Application>,
-    last_counts: Rc<Counts>,
+    last_counts: Rc<LastCounts>,
 }
 
 impl Endpoints {
@@ -412,29 +343,7 @@ impl Endpoints {
     /// They are told of it only as the [`CounterNotifier`](crate::classes::CounterNotifier)s
     /// that they attach have it, of which the device adds as many as it likes.
     pub fn set_counters(&self, endpoint: Endpoint, counts: &[(CounterKind, u64)]) {
-        let id = endpoint.id();
-        if self.status(endpoint).is_none() {
-            return;
-        }
-        let sets = &self.application.endpoint_counter_sets;
-        let mut set = sets.borrow().get(&id).cloned().unwrap_or_default();
-        let known = core::mem::take(&mut set.counters);
-        let mut last_counts = self.last_counts.borrow_mut();
-        for &(kind, count) in counts {
-            let counter = known.iter().find(|counter| counter.id == kind.id);
-            let mut counter = counter.cloned().unwrap_or_else(|| Counter {
-                id: kind.id,
-                role: kind.role.into(),
-                ..Default::default()
-            });
-            let last = last_counts.insert((id, kind.id), count).unwrap_or(0);
-            counter.value += count.saturating_sub(last);
-            set.counters.push(counter);
-        }
-        drop(last_counts);
-        if sets.borrow().get(&id) != Some(&set) {
-            sets.update(PropertyChangeType::ItemChanged, |sets| sets.insert(id, set));
-        }
+        cm4::set_counters(&self.application, &self.last_counts, endpoint, counts);
     }
 
     /// The offset is fixed, whatever the stream.

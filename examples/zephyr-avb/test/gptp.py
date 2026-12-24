@@ -5,14 +5,16 @@
     unshare -rn test/gptp.py /tmp/ferroca-avb-linux
 
 This is the switch. As one does, it answers and originates gPTP on each port by itself, and
-forwards the rest. Each device's console says how far its clock is from this one's.
+forwards the rest, but for the streams themselves, which streams.py is for. Each device's console says
+how far its clock is from this one's.
 """
 
-import os, re, select, signal, socket, struct, subprocess, sys, time
+import ctypes, os, re, select, signal, socket, struct, subprocess, sys, time
 
 GRANDMASTER, ANOTHER = 0x02000000FFFE00AA, 0x02000000FFFE00BB
 GPTP = 0x88F7
-SO_TIMESTAMPNS = 35
+SO_TIMESTAMPNS, SO_ATTACH_FILTER = 35, 26
+ETH_P_ALL = 3
 SYNC, PDELAY_REQ, PDELAY_RESP, FOLLOW_UP, PDELAY_RESP_FOLLOW_UP, ANNOUNCE = 0, 2, 3, 8, 10, 11
 
 
@@ -40,25 +42,40 @@ def unstamp(data):
     return (high << 32 | low) * 10**9 + ns
 
 
-class Port:
-    """One of the switch's, with a device on it."""
+def listen(interface, is_tagged):
+    """A socket for either the frames with a VLAN tag, which streams have, or those without."""
+    result = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, 0)
+    # by whether Linux says there was a tag, which it takes off
+    program = struct.pack("=" + "HBBI" * 4, 0x20, 0, 0, 0xFFFFF000 + 48, 0x15, is_tagged, not is_tagged, 0,
+                          0x06, 0, 0, 0x40000, 0x06, 0, 0, 0)
+    code = ctypes.create_string_buffer(program)
+    result.setsockopt(socket.SOL_SOCKET, SO_ATTACH_FILTER, struct.pack("@HP", 4, ctypes.addressof(code)))
+    result.setsockopt(socket.SOL_SOCKET, SO_TIMESTAMPNS, 1)
+    result.bind((interface, ETH_P_ALL))
+    return result
 
-    def __init__(self, number, program):
+
+def receive(listener):
+    """A frame and when it came, or none if it was sent from here."""
+    frame, extra, _, address = listener.recvmsg(2000, 64)
+    # by the kernel's clock, as this may have been waiting to send something
+    seconds, ns = struct.unpack("qq", extra[0][2])
+    received = clock() - (time.time_ns() - seconds * 10**9 - ns)
+    return (None if address[2] == socket.PACKET_OUTGOING else frame), received
+
+
+class Neighbour:
+    """What a port of a switch does by itself for the device on it, which is gPTP."""
+
+    def __init__(self, number):
         self.number, self.name = number, f"zeth{number}"
         self.mac = bytes([2, 0, 0, 0, 0, 0xA0 + number])
-        self.grandmaster = GRANDMASTER
-        self.console, self.log, self.delays, self.asked = b"", [], [], {}
-        subprocess.run(["ip", "tuntap", "add", self.name, "mode", "tap"], check=True)
+        self.device_mac = bytes([0x52, 0x54, 0, 0, 0, number])
         self.entity = 0x525400FFFE000000 | number
-        self.device = subprocess.Popen(
-            [program, f"-eth-if={self.name}", f"-mac-addr=52:54:00:00:00:0{number}"],
-            stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-        os.set_blocking(self.device.stdout.fileno(), False)
-        subprocess.run(["ip", "link", "set", self.name, "up"], check=True)
-        self.socket = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(3))
-        self.socket.setsockopt(socket.SOL_SOCKET, SO_TIMESTAMPNS, 1)
-        self.socket.bind((self.name, 0))
-        self.sequence = 0
+        self.grandmaster = GRANDMASTER
+        self.delays, self.asked, self.sequence = [], {}, 0
+        self.senders = set()
+        self.socket = listen(self.name, False)
 
     def send(self, kind, sequence, body, interval=0x7F, flags=0):
         header = struct.pack(">BBHBBHQIQHHBB", 0x10 | kind, 2, 34 + len(body), 0, 0, flags | 8, 0, 0,
@@ -84,7 +101,9 @@ class Port:
             self.send(ANNOUNCE, self.sequence & 0xFFFF, bytes(10) + quality + path, 0)
             self.asked[self.sequence] = [self.send(PDELAY_REQ, self.sequence, bytes(20), 0)]
 
-    def receive_gptp(self, message, received):
+    def receive_gptp(self, frame, received):
+        self.senders.add(frame[6:12])
+        message = frame[14:]
         kind, sequence = message[0] & 15, struct.unpack(">H", message[30:32])[0]
         if kind == PDELAY_REQ and self.grandmaster is not None:
             who = message[20:30]
@@ -95,6 +114,26 @@ class Port:
         elif kind == PDELAY_RESP_FOLLOW_UP and len(self.asked.get(sequence, [])) == 3:
             asked, heard, answered = self.asked.pop(sequence)
             self.delays.append((answered - asked - (unstamp(message[34:]) - heard)) / 2)
+
+    def command(self, kind, talker=0):
+        """An AVDECC controller's, of the device's first input: BIND_RX is 6 and UNBIND_RX 8."""
+        message = struct.pack(">BBHQQQQHH6sHHHHH", 0xFC, kind, 44, 0, 0x99, talker,
+                              self.entity, 0, 0, bytes(6), 0, 1, 0, 0, 0)
+        self.socket.send(bytes.fromhex("91e0f0010000 020000000099 22f0") + message)
+
+
+class Port(Neighbour):
+    """One of the switch's, with a device on it."""
+
+    def __init__(self, number, program):
+        subprocess.run(["ip", "tuntap", "add", f"zeth{number}", "mode", "tap"], check=True)
+        subprocess.run(["ip", "link", "set", f"zeth{number}", "up"], check=True)
+        super().__init__(number)
+        self.console, self.log = b"", []
+        self.device = subprocess.Popen(
+            [program, f"-eth-if={self.name}", f"-mac-addr={self.device_mac.hex(':')}"],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        os.set_blocking(self.device.stdout.fileno(), False)
 
     def read_console(self):
         self.console += self.device.stdout.read() or b""
@@ -132,14 +171,11 @@ class Switch:
                 consoles[item].read_console()
                 continue
             port = sockets[item]
-            frame, extra, _, address = item.recvmsg(2000, 64)
-            # by the kernel's clock, as this may have been waiting to send something
-            seconds, ns = struct.unpack("qq", extra[0][2])
-            received = clock() - (time.time_ns() - seconds * 10**9 - ns)
-            if address[2] == socket.PACKET_OUTGOING:
+            frame, received = receive(item)
+            if frame is None:
                 continue
             if frame[12:14] == struct.pack(">H", GPTP):
-                port.receive_gptp(frame[14:], received)
+                port.receive_gptp(frame, received)
             elif self.is_joined:
                 for other in self.ports:
                     if other is not port:
@@ -163,66 +199,68 @@ class Switch:
         while time.time() < end:
             self.step()
 
-    def command(self, kind, talker=0):
-        """An AVDECC controller's, of the first device's input: BIND_RX is 6 and UNBIND_RX 8."""
-        message = struct.pack(">BBHQQQQHH6sHHHHH", 0xFC, kind, 44, 0, 0x99, talker,
-                              self.ports[0].entity, 0, 0, bytes(6), 0, 1, 0, 0, 0)
-        self.ports[0].socket.send(bytes.fromhex("91e0f0010000 020000000099 22f0") + message)
-
 
 VERBOSE = "-v" in sys.argv
 START = time.time()
-switch = Switch(os.path.join(sys.argv[1], "zephyr/zephyr.exe"))
-one, two = switch.ports
-try:
-    hexed = f"{GRANDMASTER:016x}"
-    switch.wait("both are synchronized to the grandmaster", 15, lambda: all(
-        port.is_synchronized() and hexed in port.last("time:") for port in switch.ports))
-    switch.wait("both clocks are within 200 us of its", 15, lambda: all(
-        port.error() is not None and abs(port.error()) < 200 for port in switch.ports))
-    errors = []
-    for _ in range(10):
-        switch.run(1)
-        errors += [port.error() for port in switch.ports]
-    assert all(abs(error) < 200 for error in errors), errors
-    print(f"ok: and stay so: {min(errors)} to {max(errors)} us over 10 s")
-    delays = [delay / 1000 for delay in one.delays[2:]]
-    assert delays and all(-2000 < delay < 5000 for delay in delays), delays
-    print(f"ok: the switch measures the link too: {min(delays):.0f} to {max(delays):.0f} us")
 
-    switch.command(6, two.entity)
-    switch.wait("an input is connected to a talker that shares its grandmaster", 8,
-                lambda: "Reserved" in one.last("input:"))
-    switch.command(8)
-    switch.wait("and disconnected", 3, lambda: one.last("input:").endswith("unbound"))
 
-    # a bind probes at once, whoever's time the talker has, but one that turns up later has to
-    # share a grandmaster
-    switch.is_joined = False
-    switch.command(6, two.entity)
-    switch.wait("an input waits for a talker that does not answer", 5,
-                lambda: "Awaiting" in one.last("input:"))
-    two.grandmaster = ANOTHER
-    switch.wait("a new grandmaster is noticed", 5, lambda: f"{ANOTHER:016x}" in two.last("time:"))
-    switch.is_joined = True
-    switch.run(12)
-    assert "Awaiting" in one.last("input:"), one.last("input:")
-    print("ok: the input is not connected when it turns up with another grandmaster")
-    two.grandmaster = GRANDMASTER
-    switch.wait("but is once they share one", 12, lambda: "Reserved" in one.last("input:"))
+def main(folder):
+    switch = Switch(os.path.join(folder, "zephyr/zephyr.exe"))
+    one, two = switch.ports
+    try:
+        hexed = f"{GRANDMASTER:016x}"
+        switch.wait("both are synchronized to the grandmaster", 15, lambda: all(
+            port.is_synchronized() and hexed in port.last("time:") for port in switch.ports))
+        switch.wait("both clocks are within 200 us of its", 15, lambda: all(
+            port.error() is not None and abs(port.error()) < 200 for port in switch.ports))
+        errors = []
+        for _ in range(10):
+            switch.run(1)
+            errors += [port.error() for port in switch.ports]
+        assert all(abs(error) < 200 for error in errors), errors
+        print(f"ok: and stay so: {min(errors)} to {max(errors)} us over 10 s")
+        delays = [delay / 1000 for delay in one.delays[2:]]
+        assert delays and all(-2000 < delay < 5000 for delay in delays), delays
+        assert one.senders == {one.device_mac}, one.senders
+        print(f"ok: the switch measures the link too: {min(delays):.0f} to {max(delays):.0f} us")
 
-    # what comes while it is paused is all there at once when it resumes
-    one.device.send_signal(signal.SIGSTOP)
-    switch.run(4)
-    one.device.send_signal(signal.SIGCONT)
-    heard = len(one.delays)
-    switch.wait("one that was paused catches up", 15, lambda: len(one.delays) > heard + 3
-                and one.is_synchronized() and abs(one.error()) < 200
-                and "Reserved" in one.last("input:"))
+        one.command(6, two.entity)
+        switch.wait("an input is connected to a talker that shares its grandmaster", 8,
+                    lambda: "Reserved" in one.last("input 1:"))
+        one.command(8)
+        switch.wait("and disconnected", 3, lambda: one.last("input 1:").endswith("unbound"))
 
-    two.grandmaster = None
-    switch.wait("a grandmaster that goes silent is given up", 8, lambda:
-                f"grandmaster {0:016x}" in two.last("time:") and not two.is_synchronized())
-finally:
-    for port in switch.ports:
-        port.device.terminate()
+        # a bind probes at once, whoever's time the talker has, but one that turns up later has to
+        # share a grandmaster
+        switch.is_joined = False
+        one.command(6, two.entity)
+        switch.wait("an input waits for a talker that does not answer", 5,
+                    lambda: "Awaiting" in one.last("input 1:"))
+        two.grandmaster = ANOTHER
+        switch.wait("a new grandmaster is noticed", 5, lambda: f"{ANOTHER:016x}" in two.last("time:"))
+        switch.is_joined = True
+        switch.run(12)
+        assert "Awaiting" in one.last("input 1:"), one.last("input 1:")
+        print("ok: the input is not connected when it turns up with another grandmaster")
+        two.grandmaster = GRANDMASTER
+        switch.wait("but is once they share one", 12, lambda: "Reserved" in one.last("input 1:"))
+
+        # what comes while it is paused is all there at once when it resumes
+        one.device.send_signal(signal.SIGSTOP)
+        switch.run(4)
+        one.device.send_signal(signal.SIGCONT)
+        heard = len(one.delays)
+        switch.wait("one that was paused catches up", 15, lambda: len(one.delays) > heard + 3
+                    and one.is_synchronized() and abs(one.error()) < 200
+                    and "Reserved" in one.last("input 1:"))
+
+        two.grandmaster = None
+        switch.wait("a grandmaster that goes silent is given up", 8, lambda:
+                    f"grandmaster {0:016x}" in two.last("time:") and not two.is_synchronized())
+    finally:
+        for port in switch.ports:
+            port.device.terminate()
+
+
+if __name__ == "__main__":
+    main(sys.argv[1])

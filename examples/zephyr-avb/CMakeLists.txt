@@ -20,11 +20,14 @@ set(generated ${CMAKE_CURRENT_BINARY_DIR}/statusbar)
 configure_file(${core}/logging/logging_config.hpp.in
   ${generated}/statusbar/logging/logging_config.hpp @ONLY)
 
-target_include_directories(app PRIVATE
+# what samples are made of and kept in is the AES67 example's
+set(engine ../aes67/cpp)
+target_include_directories(app PRIVATE ${engine}
   ${STATUSBAR_DIR}/core ${STATUSBAR_DIR}/avb ${generated})
 target_sources(app PRIVATE
-  src/packet.c
+  src/audio.c
   src/avb.cpp
+  src/packet.c
   ${core}/buffer/buffer_error.cpp
   ${core}/tsn/tsn_error.cpp
   ${avb}/atdecc/atdecc_acmp.cpp
@@ -56,7 +59,16 @@ target_sources(app PRIVATE
   ${avb}/srp/srp_msrp_participant.cpp
   ${avb}/srp/srp_mvrp.cpp
 )
-target_sources_ifdef(CONFIG_PTP_CLOCK app PRIVATE src/clock.c)
+if(CONFIG_PTP_CLOCK)
+  target_sources(app PRIVATE
+    src/clock.c
+    src/streams.cpp
+    ${engine}/audio.cpp
+    ${avb}/avtp/avtp_aaf.cpp
+    ${avb}/avtp/avtp_crf.cpp
+    ${avb}/avtp/avtp_stream_common.cpp
+  )
+endif()
 if(NOT CONFIG_NATIVE_LIBC)
   target_sources(app PRIVATE src/support.c)
 endif()

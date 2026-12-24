@@ -7,14 +7,15 @@
     unshare -rn <this folder>/controls.py /tmp/controls
 
 Its codec says on the console what its registers are set to, and its LED shines on its button.
-With the AES67 example, a second one sends the first something to play.
+A second one sends the first something to play.
 """
 
 import os, re, struct, sys, tempfile, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-sys.path += [os.path.join(HERE, folder) for folder in ("../../../aes67/test", "../../../zephyr-aes67/test")]
-import audio, network, two_devices
+sys.path += [os.path.join(HERE, folder) for folder in (
+    "../../../aes67/test", "../../../zephyr-aes67/test", "../../../zephyr-avb/test")]
+import audio, network, streams, two_devices
 from two_devices import CONNECT_AND_START, OK, OUTPUT, Controller, check, soon
 
 HEADPHONES, GAIN, MUTE, LEFT, RIGHT, CLOCK, INTERRUPTIONS = range(8192, 8199)
@@ -99,8 +100,7 @@ def try_identify(board):
     check("for good", count == 0, count)
 
 
-def try_sound(boards, devices):
-    """The second sends the first a ramp, which is all of full scale in 22 s."""
+def connect_aes67(devices):
     for device in devices:
         device.connect()
         audio.check_follows(device, audio.CLOCK)
@@ -108,8 +108,19 @@ def try_sound(boards, devices):
     time.sleep(1)
     two.do(OUTPUT, CONNECT_AND_START)
     audio.connect(one, two)
+
+
+def connect_milan(devices):
+    one, two = devices
+    for device in devices:
+        device.connect()
+    one.bind(streams.SOUND, two)
+
+
+def try_sound(boards):
+    """The second sends the first a ramp, which is all of full scale in 22 s."""
     board = boards[0]
-    check("the meters show it", soon(lambda: min(board.levels()) > -60, 5), board.levels())
+    check("the meters show it", soon(lambda: min(board.levels()) > -60, 10), board.levels())
     before = board.get(INTERRUPTIONS, "III", (5, 1))[0]
     seen = []
     for _ in range(100):
@@ -135,7 +146,8 @@ def main(folder):
         network.Grandmaster(audio.FIRST)
         devices = [audio.Device(number, program) for number in (1, 2)]
     else:
-        devices = [network.Device(1, program)]
+        devices = [streams.Device(number, program) for number in (1, 2)]
+        streams.Switch(devices)
     try:
         for device in devices:
             device.wait_until_listening()
@@ -146,8 +158,8 @@ def main(folder):
         try_gain(board)
         try_mute(board)
         try_identify(board)
-        if is_aes67:
-            try_sound(boards, devices)
+        (connect_aes67 if is_aes67 else connect_milan)(devices)
+        try_sound(boards)
     finally:
         for device in devices:
             device.stop()

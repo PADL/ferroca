@@ -70,6 +70,18 @@ uint64_t media_clock_at(const struct media_clock *clock, uint64_t time)
 	return clock->index + (int64_t)floor(since / clock->period);
 }
 
+uint64_t media_clock_time(const struct media_clock *clock, uint64_t index)
+{
+	if (clock->period == 0) {
+		/* rounded up, so that it is that sample by then */
+		return index / clock->rate * SECOND +
+		       (index % clock->rate * SECOND + clock->rate - 1) / clock->rate;
+	}
+	const double since = (double)(int64_t)(index - clock->index) * clock->period;
+
+	return clock->time + (int64_t)round(since + clock->fraction);
+}
+
 uint64_t media_clock_age(const struct media_clock *clock, uint64_t time)
 {
 	return clock->period == 0 || time < clock->time ? 0 : time - clock->time;

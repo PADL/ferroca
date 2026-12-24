@@ -1,0 +1,141 @@
+#include "audio.h"
+
+#include <player.h>
+#include <zephyr/kernel.h>
+#include <zephyr/net/ethernet.h>
+#include <zephyr/sys/atomic.h>
+#include <zephyr/sys/byteorder.h>
+
+#include "avb.h"
+
+/* above every other thread but the network's own */
+#define PRIORITY K_PRIO_COOP(CONFIG_NUM_COOP_PRIORITIES - 1)
+#define PERIOD   K_USEC(CONFIG_FERROCA_AUDIO_PERIOD_US)
+/* class A's, in a VLAN tag */
+#define STREAM_PRIORITY 3
+
+#if defined(CONFIG_PTP_CLOCK)
+
+/* for streams.h, and `outputs` */
+static K_MUTEX_DEFINE(lock);
+static struct avb_stream outputs[STREAM_KINDS];
+static atomic_t is_certain;
+static bool is_started;
+
+static K_THREAD_STACK_DEFINE(stack, CONFIG_FERROCA_AUDIO_STACK_SIZE);
+static struct k_thread thread;
+
+static void run(void *a, void *b, void *c)
+{
+	static struct k_timer timer;
+	int64_t last = 0;
+
+	k_timer_init(&timer, NULL, NULL);
+	k_timer_start(&timer, PERIOD, PERIOD);
+	while (true) {
+		const int64_t uptime = k_uptime_get();
+
+		k_mutex_lock(&lock, K_FOREVER);
+		streams_tick(clock_now(), uptime, atomic_get(&is_certain));
+		k_mutex_unlock(&lock);
+		if (uptime != last) {
+			last = uptime;
+			player_tick();
+		}
+		k_timer_status_sync(&timer);
+	}
+}
+
+void audio_start(const char *recording)
+{
+	player_open(recording);
+	/* a board may have headphones, and a test looks at which samples they are */
+	k_mutex_lock(&lock, K_FOREVER);
+	streams_start(AVB_PRESENTATION_OFFSET, !IS_ENABLED(CONFIG_NATIVE_LIBC));
+	is_started = true;
+	k_mutex_unlock(&lock);
+	k_thread_create(&thread, stack, K_THREAD_STACK_SIZEOF(stack), run, NULL, NULL, NULL,
+			PRIORITY, K_FP_REGS, K_NO_WAIT);
+	k_thread_name_set(&thread, "audio");
+}
+
+void audio_follow(void)
+{
+	atomic_set(&is_certain, avb_get_time().is_synchronized);
+	for (uint16_t i = 0; i < STREAM_KINDS; i++) {
+		const struct avb_input input = avb_get_input(i);
+		const struct avb_stream output = avb_get_output(i);
+		const bool is_coming = input.started && input.progress == AVB_RESERVED;
+		const bool is_wanted = avb_is_output_wanted(i);
+
+		k_mutex_lock(&lock, K_FOREVER);
+		outputs[i] = output;
+		streams_listen(i, is_coming ? input.stream.id : 0);
+		streams_talk(i, is_wanted ? output.id : 0);
+		k_mutex_unlock(&lock);
+	}
+}
+
+void audio_receive(const uint8_t *avtp, size_t len, size_t whole)
+{
+	k_mutex_lock(&lock, K_FOREVER);
+	if (is_started) {
+		streams_receive(avtp, len, whole, clock_now());
+	}
+	k_mutex_unlock(&lock);
+}
+
+/* On the audio thread, which has the lock. */
+void streams_send(enum stream_kind kind, const uint8_t *avtp, size_t len)
+{
+	uint8_t tagged[4 + MAX(STREAM_AUDIO_SIZE, STREAM_CLOCK_SIZE)];
+
+	sys_put_be16(STREAM_PRIORITY << 13 | outputs[kind].vlan, tagged);
+	sys_put_be16(NET_ETH_PTYPE_TSN, tagged + 2);
+	memcpy(tagged + 4, avtp, len);
+	avb_send(outputs[kind].mac, NET_ETH_PTYPE_VLAN, tagged, 4 + len);
+}
+
+struct stream_state audio_get_input(uint16_t input)
+{
+	k_mutex_lock(&lock, K_FOREVER);
+	const struct stream_state state = streams_get_input(input);
+
+	k_mutex_unlock(&lock);
+	return state;
+}
+
+struct stream_state audio_get_output(uint16_t output)
+{
+	k_mutex_lock(&lock, K_FOREVER);
+	const struct stream_state state = streams_get_output(output);
+
+	k_mutex_unlock(&lock);
+	return state;
+}
+
+#else
+
+void audio_start(const char *recording)
+{
+}
+
+void audio_follow(void)
+{
+}
+
+void audio_receive(const uint8_t *avtp, size_t len, size_t whole)
+{
+}
+
+struct stream_state audio_get_input(uint16_t input)
+{
+	return (struct stream_state){0};
+}
+
+struct stream_state audio_get_output(uint16_t output)
+{
+	return (struct stream_state){0};
+}
+
+#endif

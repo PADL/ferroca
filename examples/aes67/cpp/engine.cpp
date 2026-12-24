@@ -31,6 +31,8 @@ constexpr auto CLOCK = *mediaclock::PtpMediaClock::make(48000);
 /// How long an input goes without packets before it is said to be interrupted: 100 ms.
 constexpr uint64_t SILENCE = 4800;
 constexpr uint16_t MAX_CHANNELS = 16;
+/// Of a sample, as L24 has it.
+constexpr size_t WIRE_BYTES = 3;
 /// Beside a packet's own length, how long before it is played it has to have been sent: 2 ms,
 /// a tick at each end.
 constexpr uint32_t MARGIN = 96;
@@ -157,7 +159,7 @@ struct engine
         , is_tone_{config.is_tone}
         , name_{config.name}
         , link_offset_{config.link_offset}
-        , playout_{platform::LEAST_KEPT, config.link_offset, config.channels}
+        , playout_{platform::LEAST_KEPT, config.link_offset, config.channels, WIRE_BYTES}
         , player_{std::move(player)}
         , recorded_from_{now() - config.link_offset}
     {
@@ -389,7 +391,7 @@ struct engine
     [[nodiscard]] auto make_sender(Transport& transport) -> std::unique_ptr<Sender>
     {
         FrameProvider provider = [this](uint64_t const index, uint32_t, std::span<uint8_t> const out) {
-            (is_tone_ ? make_tone : make_ramp)(index, format_.channels, out);
+            (is_tone_ ? make_tone : make_ramp)(index, format_.channels, out, WIRE_BYTES);
             return Supply::frames;
         };
         return std::make_unique<Sender>(format_, std::move(provider), transport, name_);

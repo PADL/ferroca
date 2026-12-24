@@ -47,6 +47,14 @@ static void follows_ptp(void)
 	      "PTP: a sample begins on time", 0);
 	check(media_clock_at(&clock, 20833) == 0, "PTP: and not before", 0);
 	check(media_clock_age(&clock, EPOCH) == 0, "PTP: is always there", 0);
+	int wrong = 0;
+
+	for (uint64_t index = EPOCH / 1000000 * 48; index % 100000 != 0; index++) {
+		const uint64_t time = media_clock_time(&clock, index);
+
+		wrong += media_clock_at(&clock, time) != index || media_clock_at(&clock, time - 1) == index;
+	}
+	check(wrong == 0, "PTP: knows when a sample begins", wrong);
 }
 
 /* The talker's timestamps are 100 ns out, one in ten is lost and one in a hundred comes twice. */
@@ -87,6 +95,10 @@ static void follows_crf(double ppm)
 	const double learnt = (1e9 / RATE / clock.period - 1) * 1e6;
 
 	check(fabs(learnt - ppm) < 0.5, "CRF: learns the talker's rate, in ppm", learnt);
+
+	const int64_t early = media_clock_time(&clock, first + 61 * RATE) - talker(ppm, 61 * RATE);
+
+	check(llabs(early) < 1000, "CRF: knows when one will be, within ns", early);
 
 	/* it stops for 5 s: this goes on, less than half a sample out */
 	const uint64_t later = 65 * RATE;

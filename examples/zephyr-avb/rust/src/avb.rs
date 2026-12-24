@@ -1,10 +1,12 @@
-//! The AVB stack, as `src/avb.h` has it.
+//! The AVB stack and its streams, as `src/avb.h`, `src/packet.h` and `src/audio.h` have them.
 
+use core::ffi::{CStr, c_char};
 use core::fmt;
 use core::pin::pin;
 use core::time::Duration;
 use ferroca::Clock;
-use ferroca::milan::{Binding, Progress, StreamID, Transport};
+use ferroca::milan::{Binding, CounterKind, Progress, StreamID, Transport};
+use ferroca::milan::{input_counter, output_counter};
 use futures_util::future::{Either, select};
 use zephyr_port::{Error, Reactor, Socket};
 
@@ -14,6 +16,7 @@ struct Stream {
     id: u64,
     mac: [u8; 6],
     vlan: u16,
+    offset: u32,
 }
 
 #[repr(C)]
@@ -55,20 +58,36 @@ impl fmt::Display for Time {
     }
 }
 
+/// What a stream has counted since the device started, and whether it is sent or arrives.
+#[repr(C)]
+struct State {
+    is_running: bool,
+    starts: u64,
+    stops: u64,
+    interruptions: u64,
+    gaps: u64,
+    resets: u64,
+    uncertain: u64,
+    unsupported: u64,
+    late: u64,
+    early: u64,
+    frames: u64,
+}
+
 unsafe extern "C" {
     fn packet_open(mac: *mut u8) -> i32;
-    fn packet_is_link_up() -> bool;
-    fn packet_receive(frame: *mut u8, size: usize, received: *mut i64) -> i32;
+    fn packet_receive() -> i32;
+    fn packet_tick();
+    fn audio_start(recording: *const c_char);
+    fn audio_get_input(input: u16) -> State;
+    fn audio_get_output(output: u16) -> State;
     fn avb_start(mac: *const u8, now: i64) -> u64;
-    fn avb_set_link(is_up: bool, now: i64);
-    fn avb_receive(frame: *const u8, len: usize, received: i64, now: i64);
-    fn avb_tick(now: i64);
-    fn avb_bind(talker: u64, talker_output: u16, now: i64) -> u8;
-    fn avb_unbind(now: i64) -> u8;
-    fn avb_set_started(started: bool);
-    fn avb_get_input() -> Input;
-    fn avb_get_output() -> Stream;
-    fn avb_is_output_wanted() -> bool;
+    fn avb_bind(input: u16, talker: u64, talker_output: u16, now: i64) -> u8;
+    fn avb_unbind(input: u16, now: i64) -> u8;
+    fn avb_set_started(input: u16, started: bool);
+    fn avb_get_input(input: u16) -> Input;
+    fn avb_get_output(output: u16) -> Stream;
+    fn avb_is_output_wanted(output: u16) -> bool;
     fn avb_get_time() -> Time;
 }
 
@@ -78,6 +97,7 @@ impl From<Stream> for Transport {
             stream_id: stream.id,
             mac_address: stream.mac,
             vlan_id: stream.vlan,
+            presentation_time_offset: stream.offset,
             ..Default::default()
         }
     }
@@ -94,16 +114,22 @@ fn check(status: u8) -> Result<(), Refused> {
     }
 }
 
-/// The stack, there being one. C++ has it, and it is only ever called from this thread.
+/// The stack, there being one. C++ has it, and it is only ever called from this thread. It has
+/// [`STREAMS`] inputs and as many outputs.
 pub struct Avb {
     reactor: &'static Reactor,
+    /// What can be read when there is a message for the stack.
     packets: Socket<'static>,
     pub mac: [u8; 6],
     pub entity: u64,
 }
 
+/// Each way: `enum stream_kind` has them.
+pub const STREAMS: u16 = 2;
+
 // SAFETY, of each call here: `new` has started the stack, pointers are to what is said and
-// are not kept, and `Avb` cannot leave the one thread there is
+// are not kept, there are the inputs and outputs that are asked about, as `check_index` sees to,
+// and `Avb` cannot leave the one thread there is
 impl Avb {
     pub fn new(reactor: &'static Reactor) -> Result<Self, Error> {
         let mut mac = [0; 6];
@@ -117,49 +143,41 @@ impl Avb {
         })
     }
 
+    /// Has the streams run, and what is played recorded in a file, if this has files.
+    pub fn start_audio(&self, recording: &CStr) {
+        unsafe { audio_start(recording.as_ptr()) }
+    }
+
     /// Runs the stack, calling `changed` whenever anything may have.
     pub async fn run(&self, mut changed: impl FnMut()) -> Result<(), Error> {
-        let mut frame = [0; 1514];
-        let mut was_up = false;
         loop {
-            let (mut len, mut received) = (0, 0);
             {
                 let tick = pin!(self.reactor.sleep(Duration::from_millis(10)));
-                let packet = pin!(self.packets.read_with(|| unsafe {
-                    packet_receive(frame.as_mut_ptr(), frame.len(), &mut received)
-                }));
-                if let Either::Left((result, _)) = select(packet, tick).await {
-                    len = result?;
+                let message = pin!(self.packets.read_with(|| unsafe { packet_receive() }));
+                if let Either::Left((result, _)) = select(message, tick).await {
+                    result?;
                 }
             }
-            let now = now(self.reactor);
-            let is_up = unsafe { packet_is_link_up() };
-            if is_up != was_up {
-                was_up = is_up;
-                unsafe { avb_set_link(is_up, now) };
-            }
-            if len > 0 {
-                unsafe { avb_receive(frame.as_ptr(), len, received, now) };
-            }
-            unsafe { avb_tick(now) };
+            unsafe { packet_tick() };
             changed();
         }
     }
 
-    pub fn bind(&self, talker: StreamID) -> Result<(), Refused> {
-        check(unsafe { avb_bind(talker.entity, talker.index, now(self.reactor)) })
+    pub fn bind(&self, input: u16, talker: StreamID) -> Result<(), Refused> {
+        let (entity, output) = (talker.entity, talker.index);
+        check(unsafe { avb_bind(check_index(input), entity, output, now(self.reactor)) })
     }
 
-    pub fn unbind(&self) -> Result<(), Refused> {
-        check(unsafe { avb_unbind(now(self.reactor)) })
+    pub fn unbind(&self, input: u16) -> Result<(), Refused> {
+        check(unsafe { avb_unbind(check_index(input), now(self.reactor)) })
     }
 
-    pub fn set_started(&self, started: bool) {
-        unsafe { avb_set_started(started) }
+    pub fn set_started(&self, input: u16, started: bool) {
+        unsafe { avb_set_started(check_index(input), started) }
     }
 
-    pub fn input(&self) -> Option<Binding> {
-        let input = unsafe { avb_get_input() };
+    pub fn input(&self, index: u16) -> Option<Binding> {
+        let input = unsafe { avb_get_input(check_index(index)) };
         let stream = input.stream.into();
         let progress = match input.progress {
             0 => return None,
@@ -183,23 +201,57 @@ impl Avb {
                 index: input.talker_output,
             },
             started: input.started,
-            // nothing here listens to the stream itself
-            is_locked: false,
+            is_locked: unsafe { audio_get_input(index) }.is_running,
             progress,
         })
     }
 
-    pub fn output(&self) -> Transport {
-        unsafe { avb_get_output() }.into()
+    pub fn output(&self, output: u16) -> Transport {
+        unsafe { avb_get_output(check_index(output)) }.into()
     }
 
-    pub fn is_output_wanted(&self) -> bool {
-        unsafe { avb_is_output_wanted() }
+    pub fn is_output_wanted(&self, output: u16) -> bool {
+        unsafe { avb_is_output_wanted(check_index(output)) }
+    }
+
+    /// Whether it is being sent.
+    pub fn is_output_running(&self, output: u16) -> bool {
+        unsafe { audio_get_output(check_index(output)) }.is_running
+    }
+
+    pub fn input_counts(&self, input: u16) -> [(CounterKind, u64); 10] {
+        let state = unsafe { audio_get_input(check_index(input)) };
+        [
+            (input_counter::MEDIA_LOCKED, state.starts),
+            (input_counter::MEDIA_UNLOCKED, state.stops),
+            (input_counter::STREAM_INTERRUPTED, state.interruptions),
+            (input_counter::SEQ_NUM_MISMATCH, state.gaps),
+            (input_counter::MEDIA_RESET, state.resets),
+            (input_counter::TIMESTAMP_UNCERTAIN, state.uncertain),
+            (input_counter::UNSUPPORTED_FORMAT, state.unsupported),
+            (input_counter::LATE_TIMESTAMP, state.late),
+            (input_counter::EARLY_TIMESTAMP, state.early),
+            (input_counter::FRAMES_RX, state.frames),
+        ]
+    }
+
+    pub fn output_counts(&self, output: u16) -> [(CounterKind, u64); 3] {
+        let state = unsafe { audio_get_output(check_index(output)) };
+        [
+            (output_counter::STREAM_START, state.starts),
+            (output_counter::STREAM_STOP, state.stops),
+            (output_counter::FRAMES_TX, state.frames),
+        ]
     }
 
     pub fn time(&self) -> Time {
         unsafe { avb_get_time() }
     }
+}
+
+fn check_index(index: u16) -> u16 {
+    assert!(index < STREAMS, "no such stream");
+    index
 }
 
 fn now(reactor: &Reactor) -> i64 {

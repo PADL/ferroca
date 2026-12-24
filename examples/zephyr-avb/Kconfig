@@ -1,0 +1,18 @@
+config FERROCA_AUDIO_STACK_SIZE
+	int "Stack size of the audio thread"
+	default 8192
+
+config FERROCA_AUDIO_PERIOD_US
+	int "How often the audio thread sends and plays what is due, in microseconds"
+	default 125
+	help
+	  Milan has a frame of each stream sent every 125 us. If this is longer, or is not a
+	  whole number of the kernel's ticks, several go at once.
+
+config FERROCA_PRESENTATION_OFFSET_US
+	int "How long after samples are made they are to be played, in microseconds"
+	default 2000
+	help
+	  By then they are to have got to every listener. Milan has it be 2 ms.
+
+source "Kconfig.zephyr"

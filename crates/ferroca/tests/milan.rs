@@ -3,8 +3,8 @@
 mod common;
 
 use common::{Controller, run};
-use ferroca::milan::{Binding, Description, Entity, Listener, Progress, SessionDetail, Stream};
-use ferroca::milan::{StreamID, Substate, Transport, aaf};
+use ferroca::milan::{Binding, Description, Endpoint, Entity, Listener, Progress, SessionDetail};
+use ferroca::milan::{Stream, StreamID, Substate, Transport, aaf, crf, input_counter};
 use ferroca::types::*;
 use ferroca::wire::{Decode, Encode};
 use ferroca::{Device, Status};
@@ -156,6 +156,47 @@ fn an_entity_is_described() {
         let missing: Result<MediaStreamEndpoint, _> =
             controller.call(APPLICATION, (3, 22), 1, 3u32).await;
         assert_eq!(missing.unwrap_err(), Status::ParameterOutOfRange);
+    });
+}
+
+#[test]
+fn a_clock_has_no_channels() {
+    run(async {
+        let device = Device::new();
+        let clock = |name: &str| Stream {
+            name: name.into(),
+            mode: crf(48000.0),
+        };
+        let description = Description {
+            inputs: vec![clock("Clock In")],
+            outputs: vec![clock("Clock Out")],
+            ..Default::default()
+        };
+        let entity = Entity::add(&device, &device.root(), INTERFACE, description).unwrap();
+        let mut controller = Controller::connect(&device);
+        let input: MediaStreamEndpoint = controller
+            .call(APPLICATION, (3, 22), 1, 1u32)
+            .await
+            .unwrap();
+        let format = input.current_stream_mode.frame_format;
+        assert_eq!(format, MediaFrameFormat::CRF_MILAN);
+        assert!(input.channel_map.is_empty());
+        // these are what SwiftOCA has too
+        let modes: Vec<MediaStreamModeCapability> =
+            controller.call(APPLICATION, (3, 15), 0, ()).await.unwrap();
+        assert_eq!(modes.len(), 1);
+        assert!(modes[0].encoding_type_list.is_empty());
+        assert_eq!(modes[0].channel_count_list, [0]);
+
+        let counts = [
+            (input_counter::MEDIA_LOCKED, 1),
+            (input_counter::FRAMES_RX, 500),
+        ];
+        entity.set_counters(Endpoint::Input(0), &counts);
+        entity.set_counters(Endpoint::Input(1), &counts);
+        let sets = entity.application.endpoint_counter_sets.borrow();
+        assert_eq!(sets.len(), 1, "there is no second input");
+        assert_eq!(sets[&1].counters[1].value, 500);
     });
 }
 

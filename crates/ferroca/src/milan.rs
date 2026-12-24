@@ -4,12 +4,14 @@
 //! bound to talkers, and let go, by a [`Listener`] that the device supplies: whatever speaks
 //! Milan's own protocols. The device says how that goes with [`Entity::set_input`].
 //!
-//! Three things in AES70-22 are left to the device: the media clocks, the counters, and
-//! changing which channel goes to which port.
+//! It says what they count with [`Entity::set_counters`].
+//!
+//! Two things in AES70-22 are left to the device: the media clocks, and changing which channel
+//! goes to which port.
 
 use crate::classes::{MediaTransportApplication, MediaTransportSessionAgent, NetworkInterface};
-pub use crate::cm4::Stream;
-use crate::cm4::{self, FIRST_INPUT, FIRST_OUTPUT, blob, index_of, refuse, set_entry};
+use crate::cm4::{self, FIRST_INPUT, LastCounts, blob, index_of, refuse, set_entry};
+pub use crate::cm4::{CounterKind, Endpoint, Stream, input_counter, output_counter};
 use crate::types::*;
 use crate::wire::Decode;
 use crate::{AddError, Device, classes::Block};
@@ -190,6 +192,17 @@ pub fn aaf(sampling_rate: Frequency, channel_count: u16) -> MediaStreamMode {
     }
 }
 
+/// A CRF stream: the times of a clock that other devices' samples may go by, and no sound.
+pub fn crf(sampling_rate: Frequency) -> MediaStreamMode {
+    MediaStreamMode {
+        frame_format: MediaFrameFormat::CRF_MILAN,
+        encoding_type: String::new(),
+        sampling_rate,
+        channel_count: 0,
+        packet_time: 125e-6,
+    }
+}
+
 /// What an entity is, for as long as the device is on.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Description {
@@ -208,6 +221,7 @@ pub struct Entity {
     pub interface: Rc<NetworkInterface>,
     pub application: Rc<MediaTransportApplication>,
     pub agent: Rc<SessionAgent>,
+    last_counts: Rc<LastCounts>,
 }
 
 impl Entity {
@@ -249,6 +263,7 @@ impl Entity {
             interface,
             application,
             agent,
+            last_counts: Rc::default(),
         })
     }
 
@@ -308,7 +323,7 @@ impl Entity {
     /// Says how an input stream is getting on, `None` being that it is bound to nothing.
     /// Controllers are told only of what is new.
     pub fn set_input(&self, input: u16, binding: Option<Binding>) {
-        let id = index_of(FIRST_INPUT, input.into());
+        let id = Endpoint::Input(input).id();
         let (session, status, transport) = represent(id, binding.as_ref());
         let state = session.connection_states[&CONNECTION].local_endpoint_state;
         self.set_endpoint(id, transport, state);
@@ -334,8 +349,17 @@ impl Entity {
     /// Says how an output stream goes over the network, `None` until it is known, and
     /// whether it is being sent.
     pub fn set_output(&self, output: u16, stream: Option<Transport>, is_streaming: bool) {
-        let id = index_of(FIRST_OUTPUT, output.into());
+        let id = Endpoint::Output(output).id();
         self.set_endpoint(id, stream, endpoint_state(stream.is_some(), is_streaming));
+    }
+
+    /// Says what an endpoint has counted since the device started: always the same kinds, and
+    /// what it cannot count left out. Controllers see how much that is since they reset it.
+    ///
+    /// They are told of it only as the [`CounterNotifier`](crate::classes::CounterNotifier)s
+    /// that they attach have it, of which the device adds as many as it likes.
+    pub fn set_counters(&self, endpoint: Endpoint, counts: &[(CounterKind, u64)]) {
+        cm4::set_counters(&self.application, &self.last_counts, endpoint, counts);
     }
 
     fn set_endpoint(

@@ -227,18 +227,3 @@ bool udp_send(int fd, const uint8_t *data, size_t size, const uint8_t to[4], uin
 	return zsock_sendto(fd, data, size, ZSOCK_MSG_DONTWAIT, (struct sockaddr *)&address,
 			    sizeof(address)) == size;
 }
-
-__weak void player_open(const char *name)
-{
-	ARG_UNUSED(name);
-}
-
-__weak void player_write(const int32_t *samples, size_t channels)
-{
-	ARG_UNUSED(samples);
-	ARG_UNUSED(channels);
-}
-
-__weak void player_tick(void)
-{
-}

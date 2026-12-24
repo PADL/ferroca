@@ -33,6 +33,9 @@ bool media_clock_follow_crf(struct media_clock *clock, uint64_t timestamp, uint3
 /* Which sample it is at a time. If a CRF stream stops, this goes on at the rate that it had. */
 uint64_t media_clock_at(const struct media_clock *clock, uint64_t time);
 
+/* When a sample is, to the nearest nanosecond: the reverse. It may be one that is still to come. */
+uint64_t media_clock_time(const struct media_clock *clock, uint64_t index);
+
 /* How long since the last timestamp, in nanoseconds, or zero if this is PTP's own clock. */
 uint64_t media_clock_age(const struct media_clock *clock, uint64_t time);
 

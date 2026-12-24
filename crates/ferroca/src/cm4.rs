@@ -6,6 +6,7 @@ use crate::types::*;
 use crate::wire::{Decode, Encode};
 use crate::{Property, Status};
 use alloc::{collections::BTreeMap, string::String, vec, vec::Vec};
+use core::cell::RefCell;
 use futures_util::future::ready;
 
 /// Inputs are numbered from here, and outputs from where there is room for a lot of inputs.
@@ -17,6 +18,71 @@ pub(crate) const FIRST_OUTPUT: MediaStreamEndpointID = 1001;
 pub struct Stream {
     pub name: String,
     pub mode: MediaStreamMode,
+}
+
+/// Something that an endpoint counts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CounterKind {
+    pub id: ID16,
+    pub role: &'static str,
+}
+
+macro_rules! counters {
+    ($($name:ident = $id:literal, $role:literal;)*) => {$(
+        pub const $name: super::CounterKind = super::CounterKind { id: $id, role: $role };
+    )*};
+}
+
+/// What an input counts.
+pub mod input_counter {
+    counters! {
+        MEDIA_LOCKED = 1, "Media Locked";
+        MEDIA_UNLOCKED = 2, "Media Unlocked";
+        STREAM_INTERRUPTED = 3, "Stream Interrupted";
+        SEQ_NUM_MISMATCH = 4, "Seq Num Mismatch";
+        MEDIA_RESET = 5, "Media Reset";
+        TIMESTAMP_UNCERTAIN = 6, "Timestamp Uncertain";
+        UNSUPPORTED_FORMAT = 9, "Unsupported Format";
+        LATE_TIMESTAMP = 10, "Late Timestamp";
+        EARLY_TIMESTAMP = 11, "Early Timestamp";
+        FRAMES_RX = 12, "Frames Rx";
+    }
+}
+
+/// What an output counts.
+pub mod output_counter {
+    counters! {
+        STREAM_START = 1, "Stream Start";
+        STREAM_STOP = 2, "Stream Stop";
+        MEDIA_RESET = 3, "Media Reset";
+        TIMESTAMP_UNCERTAIN = 4, "Timestamp Uncertain";
+        FRAMES_TX = 5, "Frames Tx";
+    }
+}
+
+/// Which of a device's streams, numbered from zero each way.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Endpoint {
+    Input(u16),
+    Output(u16),
+}
+
+impl Endpoint {
+    /// What controllers know it by.
+    pub fn id(self) -> MediaStreamEndpointID {
+        match self {
+            Self::Input(index) => FIRST_INPUT + u32::from(index),
+            Self::Output(index) => FIRST_OUTPUT + u32::from(index),
+        }
+    }
+
+    /// The reverse, for an ID that some endpoint has.
+    pub(crate) fn from_id(id: MediaStreamEndpointID) -> Self {
+        match id.checked_sub(FIRST_OUTPUT) {
+            Some(index) => Self::Output(index as u16),
+            None => Self::Input((id - FIRST_INPUT) as u16),
+        }
+    }
 }
 
 /// Answers methods with `NotImplemented` that otherwise the library would carry out.
@@ -46,6 +112,41 @@ pub(crate) fn set_entry<V: Encode + Decode + Clone + PartialEq + 'static>(
         map.update(PropertyChangeType::ItemChanged, |map| {
             map.insert(key, value)
         });
+    }
+}
+
+/// By endpoint and counter: how far the device's own had got when it last said.
+pub(crate) type LastCounts = RefCell<BTreeMap<(MediaStreamEndpointID, ID16), u64>>;
+
+/// Says what an endpoint, if there is one, has counted since the device started.
+pub(crate) fn set_counters(
+    application: &MediaTransportApplication,
+    last_counts: &LastCounts,
+    endpoint: Endpoint,
+    counts: &[(CounterKind, u64)],
+) {
+    let id = endpoint.id();
+    if !application.endpoint_statuses.borrow().contains_key(&id) {
+        return;
+    }
+    let sets = &application.endpoint_counter_sets;
+    let mut set = sets.borrow().get(&id).cloned().unwrap_or_default();
+    let known = core::mem::take(&mut set.counters);
+    let mut last_counts = last_counts.borrow_mut();
+    for &(kind, count) in counts {
+        let counter = known.iter().find(|counter| counter.id == kind.id);
+        let mut counter = counter.cloned().unwrap_or_else(|| Counter {
+            id: kind.id,
+            role: kind.role.into(),
+            ..Default::default()
+        });
+        let last = last_counts.insert((id, kind.id), count).unwrap_or(0);
+        counter.value += count.saturating_sub(last);
+        set.counters.push(counter);
+    }
+    drop(last_counts);
+    if sets.borrow().get(&id) != Some(&set) {
+        sets.update(PropertyChangeType::ItemChanged, |sets| sets.insert(id, set));
     }
 }
 
@@ -161,7 +262,10 @@ pub(crate) fn describe(
                 id,
                 direction,
                 frame_format_list: vec![mode.frame_format],
-                encoding_type_list: vec![mode.encoding_type],
+                // a CRF stream has none
+                encoding_type_list: Vec::from_iter(
+                    Some(mode.encoding_type).filter(|encoding| !encoding.is_empty()),
+                ),
                 sampling_rate_list: vec![mode.sampling_rate],
                 channel_count_list: vec![mode.channel_count],
                 packet_time_list: vec![mode.packet_time],

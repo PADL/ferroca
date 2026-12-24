@@ -114,7 +114,8 @@ async fn run(reactor: &Reactor) -> Result<(), Error> {
         port: 5004,
         link_offset: LINK_OFFSET,
         channels: CHANNELS,
-        is_tone: false,
+        // a board may have headphones, and a test looks at which samples they are
+        is_tone: cfg!(target_os = "none"),
     };
     let engine = Rc::new(Engine::open(&config)?);
 

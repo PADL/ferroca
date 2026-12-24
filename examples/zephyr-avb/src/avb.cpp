@@ -1,5 +1,7 @@
 #include "avb.h"
 
+#include "streams.h"
+
 #include "statusbar/atdecc/atdecc_milan_acmp_sink.hpp"
 #include "statusbar/atdecc/atdecc_milan_acmp_talker.hpp"
 #include "statusbar/gptp/gptp_slave_port.hpp"
@@ -14,6 +16,7 @@
 #include <optional>
 #include <random>
 #include <span>
+#include <utility>
 
 namespace {
 
@@ -24,12 +27,11 @@ using ieee::Eui64;
 using sm::TimePoint;
 using tsn::StreamId;
 
-constexpr size_t HEADER = 14;
-constexpr uint16_t INPUT = 0;
-constexpr uint16_t OUTPUT = 0;
+constexpr uint16_t INPUTS = STREAM_KINDS;
+constexpr uint16_t OUTPUTS = STREAM_KINDS;
+/// What a frame of each output has in it.
+constexpr std::array<uint16_t, OUTPUTS> FRAME_SIZES{STREAM_AUDIO_SIZE, STREAM_CLOCK_SIZE};
 constexpr uint8_t GPTP_DOMAIN = 0;
-/// A 2-channel, 48 kHz, 32-bit AAF frame: its AVTP header and 6 samples of each.
-constexpr uint16_t MAX_FRAME_SIZE = 24 + 2 * 6 * 4;
 #if defined(CONFIG_PTP_CLOCK)
 constexpr bool HAS_CLOCK = true;
 #else
@@ -66,10 +68,12 @@ auto describe(Eui64 const& entity) -> aem::DescriptorEntity
     // not AEM_SUPPORTED: nothing here answers AECP, as OCA is how it is controlled
     descriptor.entity_capabilities =
         entity_capabilities::CLASS_A_SUPPORTED | (HAS_CLOCK ? entity_capabilities::GPTP_SUPPORTED : 0U);
-    descriptor.talker_stream_sources = 1;
-    descriptor.talker_capabilities = talker_capabilities::IMPLEMENTED | talker_capabilities::AUDIO_SOURCE;
-    descriptor.listener_stream_sinks = 1;
-    descriptor.listener_capabilities = listener_capabilities::IMPLEMENTED | listener_capabilities::AUDIO_SINK;
+    descriptor.talker_stream_sources = OUTPUTS;
+    descriptor.talker_capabilities =
+        talker_capabilities::IMPLEMENTED | talker_capabilities::AUDIO_SOURCE | talker_capabilities::MEDIA_CLOCK_SOURCE;
+    descriptor.listener_stream_sinks = INPUTS;
+    descriptor.listener_capabilities =
+        listener_capabilities::IMPLEMENTED | listener_capabilities::AUDIO_SINK | listener_capabilities::MEDIA_CLOCK_SINK;
     return descriptor;
 }
 
@@ -115,10 +119,13 @@ class Entity
         , msrp_{srp::msrp::MsrpConfig{}}
         , mvrp_{srp::mvrp::MvrpConfig{}}
     {
-        // MAAP would find an address that nobody else has. This is from the range that it
-        // leaves alone, and unique among entities whose MACs end differently.
-        output_.stream_dest_mac = Eui48{0x91, 0xe0, 0xf0, 0x00, 0xfe, mac.value.back()};
-        output_.stream_id.from_uint64(mac.to_uint64() << 16U | OUTPUT);
+        for (uint16_t i = 0; i < OUTPUTS; ++i) {
+            // MAAP would find addresses that nobody else has. These are from the range that it
+            // leaves alone, and unique among entities whose MACs end differently in 7 bits.
+            outputs_[i].stream_dest_mac =
+                Eui48{0x91, 0xe0, 0xf0, 0x00, 0xfe, static_cast<uint8_t>(mac.value.back() * OUTPUTS + i)};
+            outputs_[i].stream_id.from_uint64(mac.to_uint64() << 16U | i);
+        }
 
         listener_.my_id = id_;
         listener_.tx_command = [this](AcmpCommandResponse const& pdu) { return send(pdu); };
@@ -129,11 +136,17 @@ class Entity
             }
             return send(pdu);
         };
-        listener_.start_srp = [this](uint16_t, MilanSrpParameters const& stream, TimePoint const at) {
-            attached_ = stream_id(stream.stream_id);
-            (void)msrp_.listener_attach(attached_, at, match(stream));
+        listener_.start_srp = [this](uint16_t const input, MilanSrpParameters const& stream, TimePoint const at) {
+            attached_[input] = stream_id(stream.stream_id);
+            (void)msrp_.listener_attach(attached_[input], at, match(stream));
         };
-        listener_.stop_srp = [this](uint16_t, TimePoint const at) { msrp_.listener_withdraw(attached_, at); };
+        listener_.stop_srp = [this](uint16_t const input, TimePoint const at) {
+            auto const stream = std::exchange(attached_[input], {});
+            // both inputs may be bound to the one stream
+            if (std::ranges::find(attached_, stream) == attached_.end()) {
+                msrp_.listener_withdraw(stream, at);
+            }
+        };
         listener_.random_delay = [this] {
             return std::chrono::milliseconds{random_() % MILAN_TMR_DELAY_MAX.count()};
         };
@@ -142,7 +155,9 @@ class Entity
             return !talker ? MilanTalkerRegistration::None
                 : talker->failed ? MilanTalkerRegistration::Failed : MilanTalkerRegistration::Advertise;
         };
-        input_.attach(listener_, INPUT);
+        for (uint16_t i = 0; i < INPUTS; ++i) {
+            inputs_[i].attach(listener_, i);
+        }
         advertiser_.use_milan_advertise();
         advertiser_.set_callbacks({.send_adpdu = [this](AdpDu const& pdu) {
             return send(ieee::protocols::ATDECC_MULTICAST_MAC, ieee::protocols::ETHERTYPE_AVTP,
@@ -157,14 +172,19 @@ class Entity
         });
         (void)msrp_.set_mrp_timers(nanoavb::MILAN_MRP_TIMERS);
         (void)mvrp_.set_mrp_timers(nanoavb::MILAN_MRP_TIMERS);
-        msrp_.keep_talker_records(1);
-        msrp_.keep_input_records(1);
+        msrp_.keep_talker_records(OUTPUTS);
+        msrp_.keep_input_records(INPUTS);
         msrp_.set_adopt_domain(true);
         msrp_.set_instant_leave(true);
         msrp_.set_listener_waits_for_talker(true);
-        msrp_.set_on_remote_talker([this](StreamId const&, TimePoint const at) { input_.on_srp_changed(at); });
-        msrp_.set_on_talker_listener(
-            [this](StreamId const&, bool const ready, TimePoint) { is_output_wanted_ = ready; });
+        msrp_.set_on_remote_talker([this](StreamId const&, TimePoint const at) { srp_changed(at); });
+        msrp_.set_on_talker_listener([this](StreamId const& stream, bool const ready, TimePoint) {
+            for (uint16_t i = 0; i < OUTPUTS; ++i) {
+                if (stream_id(outputs_[i].stream_id) == stream) {
+                    is_output_wanted_[i] = ready;
+                }
+            }
+        });
         msrp_.set_on_domain_adopted([this](nanoavb::DomainInfo const&, TimePoint const at) { declare(at); });
         if constexpr (HAS_CLOCK) {
             clock_.emplace(clock_config(id_), clock_ops());
@@ -201,18 +221,18 @@ class Entity
                 clock_->on_link_down(now);
             }
             advertiser_.link_down(now);
-            input_.on_srp_changed(now);
+            srp_changed(now);
         }
     }
 
-    void receive(std::span<uint8_t const> const frame, int64_t const received, TimePoint const now)
+    void receive(Eui48 const& from, uint16_t const type, std::span<uint8_t const> const payload,
+                 int64_t const received, TimePoint const now)
     {
-        // some of what is sent comes back
-        if (frame.size() <= HEADER || std::ranges::equal(frame.subspan(6, 6), mac_.value)) {
+        // on some networks what is sent comes back
+        if (payload.empty() || from == mac_) {
             return;
         }
-        auto const payload = frame.subspan(HEADER);
-        switch (frame[12] << 8U | frame[13]) {
+        switch (type) {
             case ieee::protocols::ETHERTYPE_MSRP:
                 msrp_.receive_packet(payload, now);
                 break;
@@ -239,29 +259,35 @@ class Entity
             clock_->tick(now);
             follow_grandmaster();
         }
-        input_.tick(now);
+        for (auto& input : inputs_) {
+            input.tick(now);
+        }
         advertiser_.tick(now);
         msrp_.tick(now);
         mvrp_.tick(now);
     }
 
-    /// Binds the input to `talker`, as an AVDECC controller would.
-    auto bind(Eui64 const& talker, uint16_t const talker_output, TimePoint const now) -> uint8_t
+    /// Binds an input to `talker`, as an AVDECC controller would.
+    auto bind(uint16_t const input, Eui64 const& talker, uint16_t const talker_output, TimePoint const now) -> uint8_t
     {
         AcmpCommandResponse command{};
         command.talker_entity_id = talker;
         command.talker_unique_id = talker_output;
         command.flags = acmp_flags::STREAMING_WAIT;
-        return ask(command, ACMP_MESSAGE_TYPE_CONNECT_RX_COMMAND, now);
+        return ask(input, command, ACMP_MESSAGE_TYPE_CONNECT_RX_COMMAND, now);
     }
 
-    auto unbind(TimePoint const now) -> uint8_t { return ask({}, ACMP_MESSAGE_TYPE_DISCONNECT_RX_COMMAND, now); }
-
-    void set_started(bool const started) { (void)input_.set_streaming_wait(!started); }
-
-    [[nodiscard]] auto input() const -> avb_input
+    auto unbind(uint16_t const input, TimePoint const now) -> uint8_t
     {
-        auto const& sink = input_.context();
+        return ask(input, {}, ACMP_MESSAGE_TYPE_DISCONNECT_RX_COMMAND, now);
+    }
+
+    void set_started(uint16_t const input, bool const started) { (void)inputs_[input].set_streaming_wait(!started); }
+
+    [[nodiscard]] auto input(uint16_t const index) const -> avb_input
+    {
+        auto const& machine = inputs_[index];
+        auto const& sink = machine.context();
         avb_input input{};
         if (!sink.binding) {
             return input;
@@ -270,8 +296,8 @@ class Entity
         input.talker_output = sink.binding->talker_unique_id;
         input.started = !sink.binding->streaming_wait;
         input.acmp_status = sink.acmp_status;
-        input.progress = input_.state() == MilanSinkState::PrbWAvail ? AVB_AWAITING_TALKER : AVB_PROBING;
-        if (input_.is_settled()) {
+        input.progress = machine.state() == MilanSinkState::PrbWAvail ? AVB_AWAITING_TALKER : AVB_PROBING;
+        if (machine.is_settled()) {
             input.stream = represent(sink.srp);
             auto const talker = registered(sink.srp);
             input.progress = talker && !talker->failed ? AVB_RESERVED : AVB_UNRESERVED;
@@ -284,14 +310,17 @@ class Entity
         return input;
     }
 
-    [[nodiscard]] auto output() const -> avb_stream
+    [[nodiscard]] auto output(uint16_t const index) const -> avb_stream
     {
-        auto stream = output_;
-        stream.stream_vlan_id = msrp_.domain().sr_class_vid;
-        return represent(stream);
+        auto stream = represent(talker_stream(index));
+        stream.offset = AVB_PRESENTATION_OFFSET;
+        return stream;
     }
 
-    [[nodiscard]] auto is_output_wanted() const -> bool { return is_output_wanted_; }
+    [[nodiscard]] auto is_output_wanted(uint16_t const index) const -> bool
+    {
+        return is_up_ && is_output_wanted_[index];
+    }
 
     [[nodiscard]] auto time_state() const -> avb_time
     {
@@ -316,25 +345,40 @@ class Entity
     template <typename Stream>
     static auto represent(Stream const& stream) -> avb_stream
     {
-        avb_stream result{.id = stream.stream_id.to_uint64(), .mac = {}, .vlan = stream.stream_vlan_id};
+        avb_stream result{.id = stream.stream_id.to_uint64(), .mac = {}, .vlan = stream.stream_vlan_id, .offset = 0};
         std::ranges::copy(stream.stream_dest_mac.value, result.mac);
         return result;
     }
 
-    /// What the network says of the stream that the input has settled on.
+    /// An output's stream, as the network now carries it.
+    [[nodiscard]] auto talker_stream(uint16_t const index) const -> MilanTalkerStream
+    {
+        auto stream = outputs_[index];
+        stream.stream_vlan_id = msrp_.domain().sr_class_vid;
+        return stream;
+    }
+
+    void srp_changed(TimePoint const now)
+    {
+        for (auto& input : inputs_) {
+            input.on_srp_changed(now);
+        }
+    }
+
+    /// What the network says of the stream that an input has settled on.
     [[nodiscard]] auto registered(MilanSrpParameters const& stream) const -> std::optional<nanoavb::RegisteredTalker>
     {
         return is_up_ ? msrp_.registered_talker(stream_id(stream.stream_id), match(stream)) : std::nullopt;
     }
 
-    auto ask(AcmpCommandResponse command, uint8_t const type, TimePoint const now) -> uint8_t
+    auto ask(uint16_t const input, AcmpCommandResponse command, uint8_t const type, TimePoint const now) -> uint8_t
     {
         command.init_command(type);
         command.controller_entity_id = id_;
         command.listener_entity_id = id_;
-        command.listener_unique_id = INPUT;
+        command.listener_unique_id = input;
         own_status_ = ACMP_STATUS_LISTENER_MISBEHAVING;
-        input_.on_command(command, false, now);
+        inputs_[input].on_command(command, false, now);
         return own_status_;
     }
 
@@ -344,7 +388,9 @@ class Entity
             auto const pdu = read<AdpDu>(payload, AdpDu::LENGTH);
             if (pdu && pdu->is_valid()) {
                 advertiser_.receive_adpdu(*pdu, now);
-                input_.on_adp(*pdu, {.grandmaster_id = grandmaster_, .domain_number = GPTP_DOMAIN}, now);
+                for (auto& input : inputs_) {
+                    input.on_adp(*pdu, {.grandmaster_id = grandmaster_, .domain_number = GPTP_DOMAIN}, now);
+                }
             }
         } else if (payload.front() == AvtpSubtype::acmp) {
             // the later, longer form has the earlier one at its start
@@ -360,20 +406,21 @@ class Entity
 
     void receive_as_listener(AcmpCommandResponse const& pdu, TimePoint const now)
     {
-        bool const is_input = pdu.listener_unique_id.get() == INPUT;
+        uint16_t const index = pdu.listener_unique_id.get();
+        bool const is_input = index < INPUTS;
         switch (pdu.message_type()) {
             case ACMP_MESSAGE_TYPE_CONNECT_RX_COMMAND:
             case ACMP_MESSAGE_TYPE_DISCONNECT_RX_COMMAND:
             case ACMP_MESSAGE_TYPE_GET_RX_STATE_COMMAND:
                 if (is_input) {
-                    input_.on_command(pdu, false, now);
+                    inputs_[index].on_command(pdu, false, now);
                 } else {
                     (void)send(milan_unknown_sink_response(pdu));
                 }
                 break;
             case ACMP_MESSAGE_TYPE_CONNECT_TX_RESPONSE:
                 if (is_input) {
-                    input_.on_probe_response(pdu, now);
+                    inputs_[index].on_probe_response(pdu, now);
                 }
                 break;
             default:
@@ -383,12 +430,14 @@ class Entity
 
     void answer_as_talker(AcmpCommandResponse const& command)
     {
-        auto stream = output_;
-        stream.stream_vlan_id = msrp_.domain().sr_class_vid;
-        MilanTalkerSource const source{
-            .stream = command.talker_unique_id.get() == OUTPUT ? &stream : nullptr,
-            .registering_failed = msrp_.talker_listener_asking_failed(stream_id(stream.stream_id)),
-        };
+        uint16_t const index = command.talker_unique_id.get();
+        MilanTalkerStream stream{};
+        MilanTalkerSource source{};
+        if (index < OUTPUTS) {
+            stream = talker_stream(index);
+            source.stream = &stream;
+            source.registering_failed = msrp_.talker_listener_asking_failed(stream_id(stream.stream_id));
+        }
         if (auto const reply = milan_talker_response(command, source)) {
             (void)send(*reply);
         }
@@ -404,20 +453,22 @@ class Entity
         }
     }
 
-    /// Declares what the network needs to know to carry the output. Milan would have this
+    /// Declares what the network needs to know to carry the outputs. Milan would have this
     /// wait until a listener asks after the stream, and stop when none wants it.
     void declare(TimePoint const now)
     {
         (void)mvrp_.register_vlan(msrp_.domain().sr_class_vid, now);
-        (void)msrp_.talker_advertise(
-            {
-                .stream_id = stream_id(output_.stream_id),
-                .dest_address = output_.stream_dest_mac,
-                .vlan_id = msrp_.domain().sr_class_vid,
-                .max_frame_size = MAX_FRAME_SIZE,
-                .max_interval_frames = 1,
-            },
-            now);
+        for (uint16_t i = 0; i < OUTPUTS; ++i) {
+            (void)msrp_.talker_advertise(
+                {
+                    .stream_id = stream_id(outputs_[i].stream_id),
+                    .dest_address = outputs_[i].stream_dest_mac,
+                    .vlan_id = msrp_.domain().sr_class_vid,
+                    .max_frame_size = FRAME_SIZES[i],
+                    .max_interval_frames = 1,
+                },
+                now);
+        }
     }
 
     auto send(AcmpCommandResponse const& pdu) -> bool
@@ -427,36 +478,27 @@ class Entity
                     acmp_serialize_2016(pdu, buffer));
     }
 
-    auto send(Eui48 const& to, uint16_t const type, std::span<uint8_t const> const payload) -> bool
+    static auto send(Eui48 const& to, uint16_t const type, std::span<uint8_t const> const payload) -> bool
     {
-        std::array<uint8_t, 1514> frame;
-        if (payload.size() > frame.size() - HEADER) {
-            return false;
-        }
-        auto out = std::ranges::copy(to.value, frame.begin()).out;
-        out = std::ranges::copy(mac_.value, out).out;
-        *out++ = static_cast<uint8_t>(type >> 8U);
-        *out++ = static_cast<uint8_t>(type);
-        std::ranges::copy(payload, out);
-        avb_send(frame.data(), HEADER + payload.size());
+        avb_send(to.value.data(), type, payload.data(), payload.size());
         return true;
     }
 
     Eui48 mac_;
     Eui64 id_;
-    MilanTalkerStream output_{};
-    bool is_output_wanted_{false};
+    std::array<MilanTalkerStream, OUTPUTS> outputs_{};
+    std::array<bool, OUTPUTS> is_output_wanted_{};
     bool is_up_{false};
-    /// The stream that the input's reservation is for.
-    StreamId attached_{};
-    /// How the input answered the last that OCA asked of it.
+    /// The stream that each input's reservation is for.
+    std::array<StreamId, INPUTS> attached_{};
+    /// How an input answered the last that OCA asked of it.
     uint8_t own_status_{};
     std::minstd_rand random_;
     /// Zero when there is none, or no telling.
     tsn::ClockIdentity grandmaster_{};
     std::optional<gptp::GptpSlavePort> clock_{};
     MilanListenerEnv listener_{};
-    MilanSink input_{};
+    std::array<MilanSink, INPUTS> inputs_{};
     nanoavb::NanoAvbAdpAdvertiser advertiser_;
     nanoavb::MsrpHandler<> msrp_;
     nanoavb::MvrpHandler mvrp_;
@@ -479,9 +521,12 @@ void avb_set_link(bool const is_up, int64_t const now)
     entity->set_link(is_up, time(now));
 }
 
-void avb_receive(uint8_t const* const frame, size_t const len, int64_t const received, int64_t const now)
+void avb_receive(uint8_t const from[6], uint16_t const type, uint8_t const* const payload, size_t const len,
+                 int64_t const received, int64_t const now)
 {
-    entity->receive({frame, len}, received, time(now));
+    Eui48 address;
+    std::copy_n(from, address.value.size(), address.value.begin());
+    entity->receive(address, type, {payload, len}, received, time(now));
 }
 
 void avb_tick(int64_t const now)
@@ -489,36 +534,36 @@ void avb_tick(int64_t const now)
     entity->tick(time(now));
 }
 
-uint8_t avb_bind(uint64_t const talker, uint16_t const talker_output, int64_t const now)
+uint8_t avb_bind(uint16_t const input, uint64_t const talker, uint16_t const talker_output, int64_t const now)
 {
     Eui64 id;
     id.from_uint64(talker);
-    return entity->bind(id, talker_output, time(now));
+    return entity->bind(input, id, talker_output, time(now));
 }
 
-uint8_t avb_unbind(int64_t const now)
+uint8_t avb_unbind(uint16_t const input, int64_t const now)
 {
-    return entity->unbind(time(now));
+    return entity->unbind(input, time(now));
 }
 
-void avb_set_started(bool const started)
+void avb_set_started(uint16_t const input, bool const started)
 {
-    entity->set_started(started);
+    entity->set_started(input, started);
 }
 
-avb_input avb_get_input()
+avb_input avb_get_input(uint16_t const input)
 {
-    return entity->input();
+    return entity->input(input);
 }
 
-avb_stream avb_get_output()
+avb_stream avb_get_output(uint16_t const output)
 {
-    return entity->output();
+    return entity->output(output);
 }
 
-bool avb_is_output_wanted()
+bool avb_is_output_wanted(uint16_t const output)
 {
-    return entity->is_output_wanted();
+    return entity->is_output_wanted(output);
 }
 
 avb_time avb_get_time()

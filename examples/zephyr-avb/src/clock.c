@@ -9,6 +9,7 @@
 #include <zephyr/net/phy.h>
 
 #include "avb.h"
+#include "packet.h"
 
 /* The hardware takes microseconds. A peer waits this long at the most for its answer. */
 #define SENT_TIMEOUT K_MSEC(10)
@@ -61,17 +62,10 @@ bool clock_send(const uint8_t *message, size_t len, int64_t *sent)
 	struct net_if *iface = net_if_get_default();
 	/* the others only say when these went */
 	bool is_event = (message[0] & 0x0f) < 8;
-	struct net_pkt *packet =
-		net_pkt_alloc_with_buffer(iface, len, AF_UNSPEC, 0, K_NO_WAIT);
+	struct net_pkt *packet = packet_make(neighbour, NET_ETH_PTYPE_PTP, message, len);
 	bool is_known = false;
 
 	if (packet == NULL) {
-		return false;
-	}
-	net_pkt_set_ll_proto_type(packet, NET_ETH_PTYPE_PTP);
-	(void)net_linkaddr_set(net_pkt_lladdr_dst(packet), neighbour, sizeof(neighbour));
-	if (net_pkt_write(packet, message, len) < 0) {
-		net_pkt_unref(packet);
 		return false;
 	}
 	if (!is_event) {

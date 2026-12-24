@@ -32,8 +32,11 @@ codec then runs at the rate that the sound comes at, whatever clock that is by. 
 of sound.
 
 `sound/media_clock.h` says which sample it is at a given time. It goes by PTP's own time, as AES67
-does, or by a CRF stream's timestamps, as Milan may. **Nothing uses it yet:** the AES67 example has
-the same from its own engine, and the Milan one has no audio.
+does, or by a CRF stream's timestamps, as Milan may. The Milan example uses it, and the AES67 one has
+the same from its own engine.
+
+Both play through `sound/player.h`, which does nothing where there is no codec. Built for Linux it is
+`test/recorder.c` instead, and what is played goes to a file.
 
 That the PLL can be adjusted while it runs, and without a click, is also still to be seen on a
 board.

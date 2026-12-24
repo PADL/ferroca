@@ -3,6 +3,8 @@
 #include "engine.h"
 #include "system.h"
 
+#include <player.h>
+
 #include <algorithm>
 #include <new>
 #include <string_view>

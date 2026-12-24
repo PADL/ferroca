@@ -6,11 +6,14 @@ extern crate alloc;
 
 mod avb;
 
-use alloc::{boxed::Box, format, vec};
-use avb::{Avb, Refused, Time};
+use alloc::{boxed::Box, ffi::CString, format, vec};
+use avb::{Avb, Refused, STREAMS, Time};
 use core::cell::Cell;
 use core::time::Duration;
-use ferroca::milan::{Binding, Description, Entity, Listener, Stream, StreamID, aaf};
+use ferroca::classes::CounterNotifier;
+use ferroca::milan::{
+    Binding, Description, Endpoint, Entity, Listener, Stream, StreamID, aaf, crf,
+};
 use ferroca::types::{Manufacturer, ModelGUID, ONo, Product};
 use ferroca::{Clock, Config, Device, Status};
 use zephyr_port::{Board, Controls, Reactor, Socket, println};
@@ -18,6 +21,7 @@ use zephyr_port::{Board, Controls, Reactor, Socket, println};
 const PORT: u16 = 65000;
 /// Where the network interface is, and next the application and the session agent.
 const FIRST_ONO: ONo = 4096;
+const NOTIFIER: ONo = 4099;
 
 /// Answers what controllers ask, by asking it of the AVB stack.
 struct Streams {
@@ -35,25 +39,39 @@ fn refused(Refused(status): Refused) -> Status {
 
 impl Streams {
     fn report(&self) {
-        self.entity.set_input(0, self.avb.input());
+        for index in 0..STREAMS {
+            self.entity.set_input(index, self.avb.input(index));
+            let is_sent = self.avb.is_output_running(index);
+            let stream = self.avb.output(index);
+            self.entity.set_output(index, Some(stream), is_sent);
+        }
+    }
+
+    fn count(&self) {
+        for index in 0..STREAMS {
+            let counts = self.avb.input_counts(index);
+            self.entity.set_counters(Endpoint::Input(index), &counts);
+            let counts = self.avb.output_counts(index);
+            self.entity.set_counters(Endpoint::Output(index), &counts);
+        }
     }
 }
 
 impl Listener for Streams {
-    async fn bind(&self, _: u16, talker: StreamID) -> Result<(), Status> {
-        self.avb.bind(talker).map_err(refused)?;
+    async fn bind(&self, input: u16, talker: StreamID) -> Result<(), Status> {
+        self.avb.bind(input, talker).map_err(refused)?;
         self.report();
         Ok(())
     }
 
-    async fn unbind(&self, _: u16) -> Result<(), Status> {
-        self.avb.unbind().map_err(refused)?;
+    async fn unbind(&self, input: u16) -> Result<(), Status> {
+        self.avb.unbind(input).map_err(refused)?;
         self.report();
         Ok(())
     }
 
-    async fn set_started(&self, _: u16, started: bool) -> Result<(), Status> {
-        self.avb.set_started(started);
+    async fn set_started(&self, input: u16, started: bool) -> Result<(), Status> {
+        self.avb.set_started(input, started);
         self.report();
         Ok(())
     }
@@ -62,8 +80,8 @@ impl Listener for Streams {
 /// What was last said on the console.
 #[derive(Default)]
 struct Said {
-    input: Cell<Option<Binding>>,
-    is_wanted: Cell<bool>,
+    inputs: [Cell<Option<Binding>>; STREAMS as usize],
+    are_wanted: [Cell<bool>; STREAMS as usize],
     time: Cell<Time>,
     /// When, for how far out the clock is.
     timed: Cell<Duration>,
@@ -72,25 +90,31 @@ struct Said {
 impl Said {
     /// Says how the streams and the clock are, when that is new.
     fn say(&self, avb: &Avb, now: Duration) {
-        let input = avb.input();
-        if input != self.input.replace(input) {
-            match input {
-                None => println!("input: unbound"),
-                Some(Binding {
-                    talker,
-                    started,
-                    progress,
-                    ..
-                }) => {
-                    let started = if started { "started" } else { "stopped" };
-                    println!("input: {talker}, {started}, {progress:x?}");
-                }
+        for (index, last) in (0..).zip(&self.inputs) {
+            let (input, number) = (avb.input(index), index + 1);
+            if input == last.replace(input) {
+                continue;
             }
+            let Some(binding) = input else {
+                println!("input {number}: unbound");
+                continue;
+            };
+            let Binding {
+                talker, progress, ..
+            } = binding;
+            let started = match (binding.started, binding.is_locked) {
+                (_, true) => "receiving",
+                (true, false) => "started",
+                (false, false) => "stopped",
+            };
+            println!("input {number}: {talker}, {started}, {progress:x?}");
         }
-        let is_wanted = avb.is_output_wanted();
-        if is_wanted != self.is_wanted.replace(is_wanted) {
-            let whether = if is_wanted { "a" } else { "no" };
-            println!("output: {whether} listener is ready");
+        for (index, last) in (0..).zip(&self.are_wanted) {
+            let is_wanted = avb.is_output_wanted(index);
+            if is_wanted != last.replace(is_wanted) {
+                let whether = if is_wanted { "a" } else { "no" };
+                println!("output {}: {whether} listener is ready", index + 1);
+            }
         }
         let time = avb.time();
         let is_news = |old: Time| {
@@ -148,21 +172,38 @@ fn run(reactor: &'static Reactor) -> Result<(), zephyr_port::Error> {
         name: "Milan endpoint".into(),
         ..Default::default()
     });
-    let stream = |name: &str| Stream {
-        name: name.into(),
-        mode: aaf(48000.0, 2),
+    // in the order that `enum stream_kind` has them
+    let streams = |sound: &str, clock: &str| {
+        vec![
+            Stream {
+                name: sound.into(),
+                mode: aaf(48000.0, 2),
+            },
+            Stream {
+                name: clock.into(),
+                mode: crf(48000.0),
+            },
+        ]
     };
     let description = Description {
         entity: avb.entity,
         model_name: "Milan Streams".into(),
-        entity_name: name,
+        entity_name: name.clone(),
         mac_address: avb.mac,
         certification_version: 0,
-        inputs: vec![stream("Input 1")],
-        outputs: vec![stream("Output 1")],
+        inputs: streams("Input", "Clock Input"),
+        outputs: streams("Output", "Clock Output"),
     };
     let entity = Entity::add(&device, &device.root(), FIRST_ONO, description)
         .expect("the numbers are all different");
+    // for controllers to attach to whichever counters they like
+    device
+        .add_at(
+            &device.root(),
+            NOTIFIER,
+            CounterNotifier::new("Counter Notifier"),
+        )
+        .expect("nor is this one's taken");
     let controls = Controls::add(&device, &board).expect("and so are these");
     let streams = || Streams {
         avb,
@@ -170,18 +211,25 @@ fn run(reactor: &'static Reactor) -> Result<(), zephyr_port::Error> {
     };
     entity.listen(streams());
 
+    let recording = CString::new(format!("{name}.raw")).expect("a name has no zeros");
+    avb.start_audio(&recording);
+
     // a binding may be changed by any controller of Milan's, and by the network
     let said = Said::default();
     let streams = streams();
     let changed = || {
         streams.report();
-        // no audio is sent, listener or not
-        streams.entity.set_output(0, Some(avb.output()), false);
         said.say(avb, reactor.now());
+    };
+    let counting = async {
+        loop {
+            reactor.sleep(Duration::from_millis(100)).await;
+            streams.count();
+        }
     };
     reactor.block_on(ferroca::net::try_both(
         ferroca::net::try_both(serve(&device, reactor), controls.run(reactor)),
-        avb.run(changed),
+        ferroca::net::try_both(avb.run(changed), counting),
     ))
 }
 

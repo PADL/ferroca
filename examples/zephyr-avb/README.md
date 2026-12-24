@@ -1,8 +1,18 @@
 # A Milan device on Zephyr
 
-An endpoint with one stream input and one output, whose connections are made over OCA (AES70's
-CM4, as adapted to Milan). It runs beside [statusbar](https://github.com/PADL/statusbar-avb)'s
+An endpoint that sends and receives sound, and the clock that its samples go by, whose connections
+are made over OCA (AES70's CM4, as adapted to Milan). It runs beside [statusbar](https://github.com/PADL/statusbar-avb)'s
 AVB stack, which does ADP, ACMP, MSRP, MVRP and, on a board with a PTP clock, gPTP.
+
+| Stream | | |
+|---|---|---|
+| 0 | Input, Output | AAF: 2 channels at 48 kHz, of 32-bit samples |
+| 1 | Clock Input, Clock Output | CRF at 48 kHz |
+
+Samples are counted by gPTP's own clock, or by a CRF stream's while the clock input has one. If that
+goes silent they go on at the rate that it had. What is sent is 1 kHz at -20 dBFS and, built for
+Linux, samples that say which they are. What is received is played by a board that has a codec: see
+[the examples' module](../zephyr/module/README.md), which has the controls of its sound too.
 
 No AVDECC controller is involved. The device is itself the Milan listener, so what OCA asks of it
 is what an AVDECC controller would have:
@@ -16,6 +26,8 @@ is what an AVDECC controller would have:
 AVDECC controllers can bind it too, and OCA controllers are told when one does.
 
 - `src/avb.cpp` puts the AVB stack behind `src/avb.h`. It does no I/O.
+- `src/streams.cpp` is what the streams carry, and which sample is which. Nor does it do any I/O.
+- `src/audio.c` has the thread that sends and plays, every 125 us.
 - `src/packet.c` is raw Ethernet, beside Zephyr's own IP.
 - `src/clock.c` is the board's PTP clock, which gPTP sets to the grandmaster's time.
 - `rust/src/lib.rs` joins that to `ferroca::milan`, on one thread.
@@ -32,7 +44,8 @@ west build -b mps2/an385 -d /tmp/ferroca-avb <path to this directory>
 ./pair.sh /tmp/ferroca-avb        # ctrl-c ends it
 ```
 
-They are on ports 65010 and 65011. Connect the first's input to the second's output, whose
+There is no PTP clock there, so streams are connected but nothing is sent. They are on ports 65010
+and 65011. Connect the first's input to the second's output, whose
 `get-endpoints` says what it is called:
 
 ```sh
@@ -42,6 +55,8 @@ ocacli -h localhost -p 65010 -c 'cd "Milan Sessions"' \
 ocacli -h localhost -p 65010 -c 'cd "Milan Sessions"' -c get-sessions
 ocacli -h localhost -p 65010 -c 'cd "Milan Sessions"' -c 'reset-session 1'
 ```
+
+Session 2 is the clock input's, to be connected to a stream 1 such as `525400fffe000002:1`.
 
 Controllers find a device by mDNS, as `_oca._tcp`, but not on QEMU's own network. To
 have them on this machine's, join them to a bridge, by QEMU's `qemu-bridge-helper`:
@@ -65,6 +80,9 @@ west build -b native_sim/native/64 -d /tmp/ferroca-avb-linux <path to this direc
 unshare -rn test/gptp.py /tmp/ferroca-avb-linux
 ```
 
+`test/streams.py` runs three. Two send each other sound, by gPTP's clock and then by the third's, which
+is 80 ppm fast, and every sample that they play is looked at.
+
 On a NUCLEO-H753ZI, plugged into an AVB switch or another grandmaster:
 
 ```sh
@@ -80,14 +98,15 @@ been run on any of them.
 
 ## What it is not
 
-This manages connections and carries no audio. On the MaaXBoard it has the headphones' gain, mute and
-meters, but nothing plays: for that it would need AAF, and CRF for a clock that is not gPTP's. What
-follows a CRF stream's clock is there, in `../zephyr/module/sound`.
-
 - It follows a gPTP grandmaster and cannot be one, so two of them on their own have no common time.
 - There is no AECP, so AVDECC controllers see it but cannot read its descriptors.
 - The output's address is made from the MAC address, where MAAP should find a free one.
 - The output is always declared, where Milan waits for a listener to ask.
 - A talker that goes silent is noticed when the bridge withdraws it. With no bridge between
   them, as here, it is not.
+- Sound is only played properly if its talker goes by the same clock. Otherwise samples are lost
+  each time that the two have drifted another two apart.
+- Each input takes the one format, and what is in another is counted as unsupported.
+- Nothing shapes what it sends. A frame of each stream goes every 125 us, by the kernel's timer.
+- The clock has no object of its own in OCA, only its streams.
 - It has run only in simulation, and nothing here has been tried on hardware.

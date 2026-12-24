@@ -43,11 +43,6 @@ target_sources(app PRIVATE
   ${aes67}/sdp/sdp_parser.cpp
   ${aes67}/sdp/sdp_writer.cpp
 )
-if(CONFIG_FERROCA_SOUND)
-  target_sources(app PRIVATE src/player.c)
-elseif(CONFIG_NATIVE_LIBC)
-  target_sources(app PRIVATE test/recorder.c)
-endif()
 # Zephyr's PTP stack has no public way of asking it anything: its own sample does this too
 target_include_directories(app PRIVATE ${ZEPHYR_BASE}/subsys/net/lib)
 if(CONFIG_NATIVE_LIBC)

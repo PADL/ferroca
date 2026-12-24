@@ -1,6 +1,7 @@
-/* A Milan entity with one input stream and one output, on statusbar's AVB stack. It does no
- * I/O: it is given frames and the time, and hands frames to avb_send(). `now` is in
- * milliseconds, and the PTP clock's times in nanoseconds. Everything is called on one thread. `rust/src/avb.rs` says all this again. */
+/* A Milan entity whose inputs and outputs are what `enum stream_kind` has, on statusbar's AVB stack.
+ * It does no I/O: it is given messages and the time, and hands messages to avb_send(). `now` is in
+ * milliseconds, and the PTP clock's times in nanoseconds. Everything is called on one thread, and an
+ * input or output is always one that there is. `rust/src/avb.rs` says some of this again. */
 
 #pragma once
 
@@ -24,7 +25,12 @@ struct avb_stream {
 	uint64_t id;
 	uint8_t mac[6];
 	uint16_t vlan;
+	/* how long after samples are made they are to be played, in nanoseconds, if that is known */
+	uint32_t offset;
 };
+
+/* What it is for the outputs. */
+#define AVB_PRESENTATION_OFFSET (CONFIG_FERROCA_PRESENTATION_OFFSET_US * 1000U)
 
 struct avb_input {
 	uint64_t talker;
@@ -53,24 +59,26 @@ struct avb_time {
  * Returns the entity's ID. */
 uint64_t avb_start(const uint8_t mac[6], int64_t now);
 void avb_set_link(bool is_up, int64_t now);
-/* `received` is when by the PTP clock, or zero if that is not known. */
-void avb_receive(const uint8_t *frame, size_t len, int64_t received, int64_t now);
+/* Takes what an Ethernet frame of a `type` had in it. `received` is when by the PTP clock, or zero if
+ * that is not known. */
+void avb_receive(const uint8_t from[6], uint16_t type, const uint8_t *payload, size_t len,
+		 int64_t received, int64_t now);
 /* Runs whatever timers are due: at least every 10 ms. */
 void avb_tick(int64_t now);
 
 /* These return an ACMP status, zero being success. */
-uint8_t avb_bind(uint64_t talker, uint16_t talker_output, int64_t now);
-uint8_t avb_unbind(int64_t now);
-void avb_set_started(bool started);
+uint8_t avb_bind(uint16_t input, uint64_t talker, uint16_t talker_output, int64_t now);
+uint8_t avb_unbind(uint16_t input, int64_t now);
+void avb_set_started(uint16_t input, bool started);
 
-struct avb_input avb_get_input(void);
-struct avb_stream avb_get_output(void);
-/* Whether a listener is ready for the output, and so whether it would be sent. */
-bool avb_is_output_wanted(void);
+struct avb_input avb_get_input(uint16_t input);
+struct avb_stream avb_get_output(uint16_t output);
+/* Whether a listener is ready for an output, and so whether it is to be sent. */
+bool avb_is_output_wanted(uint16_t output);
 struct avb_time avb_get_time(void);
 
-/* The application's: puts a whole Ethernet frame on the network. */
-void avb_send(const uint8_t *frame, size_t len);
+/* The application's: sends an Ethernet frame, or not if there is no room. On any thread. */
+void avb_send(const uint8_t to[6], uint16_t type, const uint8_t *payload, size_t len);
 
 /* The application's too, if CONFIG_PTP_CLOCK: the clock that frames are timed by. */
 int64_t clock_now(void);
