@@ -1,0 +1,609 @@
+//! AES70-21's connection management, with streams that only say what they were asked.
+
+mod common;
+
+use common::{Controller, run};
+use ferroca::aes67::*;
+use ferroca::types::*;
+use ferroca::wire::{Decode, Encode};
+use ferroca::{Device, Status};
+use std::cell::{Cell, RefCell};
+use std::collections::BTreeMap;
+use std::net::Ipv4Addr;
+use std::rc::Rc;
+use std::time::Duration;
+
+const INTERFACE: ONo = 4096;
+const APPLICATION: ONo = 4097;
+const INPUT: u32 = 1;
+const OUTPUT: u32 = 1001;
+
+const SDP: &str = "v=0\r\no=- 1 1 IN IP4 192.0.2.1\r\ns=Desk\r\nt=0 0\r\n\
+    m=audio 5004 RTP/AVP 96\r\nc=IN IP4 239.1.2.3/32\r\na=rtpmap:96 L24/48000/2\r\n";
+/// What the output says it sends, once it is connected.
+const OURS: &str = "v=0\r\ns=Ours\r\nm=audio 5004 RTP/AVP 96\r\n";
+
+/// What the fake is told to do wrong, and what it was asked.
+#[derive(Default)]
+struct Asked {
+    calls: RefCell<Vec<String>>,
+    /// The method, by its first word here, that is to fail.
+    failing: Cell<Option<(&'static str, Status)>>,
+}
+
+impl Asked {
+    fn take(&self) -> Vec<String> {
+        self.calls.take()
+    }
+}
+
+struct Fake(Rc<Asked>);
+
+impl Fake {
+    fn ask(&self, call: String) -> Result<(), Status> {
+        let failing = self.0.failing.get();
+        let failing = failing.filter(|(method, _)| call.starts_with(method));
+        self.0.calls.borrow_mut().push(call);
+        failing.map_or(Ok(()), |(_, status)| Err(status))
+    }
+}
+
+impl Streams for Fake {
+    async fn configure(&self, endpoint: Endpoint, sdp: &str, media: usize) -> Result<Flow, Status> {
+        self.ask(format!("configure {endpoint:?} {media}"))?;
+        assert!(sdp.starts_with("v=0"));
+        Ok(flow([239, 1, 2, 3 + media as u8]))
+    }
+
+    async fn clear(&self, endpoint: Endpoint) -> Result<(), Status> {
+        self.ask(format!("clear {endpoint:?}"))
+    }
+
+    async fn connect(&self, endpoint: Endpoint) -> Result<Option<String>, Status> {
+        self.ask(format!("connect {endpoint:?}"))?;
+        Ok(matches!(endpoint, Endpoint::Output(_)).then(|| OURS.into()))
+    }
+
+    async fn set_started(&self, endpoint: Endpoint, started: bool) -> Result<(), Status> {
+        self.ask(format!("set_started {endpoint:?} {started}"))
+    }
+
+    async fn disconnect(&self, endpoint: Endpoint) -> Result<(), Status> {
+        self.ask(format!("disconnect {endpoint:?}"))
+    }
+}
+
+fn flow(destination: [u8; 4]) -> Flow {
+    Flow {
+        mode: l24(48000.0, 2, 125e-6),
+        source: Ipv4Addr::UNSPECIFIED,
+        source_port: 0,
+        destination: destination.into(),
+        destination_port: 5004,
+        time_to_live: 32,
+        payload_type: 96,
+        timestamp_offset: 7,
+    }
+}
+
+fn device() -> (Device, Endpoints, Rc<Asked>) {
+    let device = Device::new();
+    let stream = |name: &str| Stream {
+        name: name.into(),
+        mode: l24(48000.0, 2, 1e-3),
+    };
+    let description = Description {
+        name: "Box".into(),
+        interface: "eth0".into(),
+        inputs: vec![stream("In 1"), stream("In 2")],
+        outputs: vec![stream("Out")],
+        transmission_capabilities: TransmissionCapabilities::MULTICAST,
+        presentation_time_offset: 5e-3,
+        ..Default::default()
+    };
+    let endpoints = Endpoints::add(&device, &device.root(), INTERFACE, description).unwrap();
+    let asked = Rc::new(Asked::default());
+    endpoints.control(Fake(asked.clone()));
+    (device, endpoints, asked)
+}
+
+type Configure<'a> = (u32, &'a str, MediaIDType, &'a str);
+
+async fn configure(controller: &mut Controller, id: u32, sdp: &str) -> Result<(), Status> {
+    let parameters: Configure<'_> = (id, sdp, MediaIDType::None, "");
+    controller.call(APPLICATION, (4, 5), 4, parameters).await
+}
+
+async fn apply(
+    controller: &mut Controller,
+    id: u32,
+    command: MediaStreamEndpointCommand,
+) -> Result<(), Status> {
+    controller
+        .call(APPLICATION, (3, 27), 2, (id, command))
+        .await
+}
+
+async fn state(controller: &mut Controller, id: u32) -> (MediaStreamEndpointState, u16) {
+    let status: MediaStreamEndpointStatus =
+        controller.call(APPLICATION, (3, 24), 1, id).await.unwrap();
+    (status.state, status.error_code)
+}
+
+async fn endpoint(controller: &mut Controller, id: u32) -> (MediaStreamEndpoint, EndpointData) {
+    let endpoint: MediaStreamEndpoint = controller.call(APPLICATION, (3, 22), 1, id).await.unwrap();
+    let data = EndpointData::from_bytes(&endpoint.adaptation_data).unwrap();
+    (endpoint, data)
+}
+
+use MediaStreamEndpointCommand as Command;
+use MediaStreamEndpointState::*;
+
+#[test]
+fn the_streams_are_described() {
+    run(async {
+        let (device, _, _) = device();
+        let mut controller = Controller::connect(&device);
+        let application = device.object(APPLICATION).unwrap();
+        assert_eq!(
+            application.class().id.to_string(),
+            "1.7.1.65535.0.2910.2100"
+        );
+        let adaptation: String = controller.call(APPLICATION, (2, 7), 0, ()).await.unwrap();
+        assert_eq!(adaptation, ADAPTATION);
+        let interface: String = controller.call(INTERFACE, (2, 13), 0, ()).await.unwrap();
+        assert_eq!(interface, "OcaIP4");
+
+        let (input, data) = endpoint(&mut controller, 2).await;
+        assert_eq!(input.user_label, "In 2");
+        assert_eq!(input.id_external, b"In 2");
+        assert_eq!(input.current_stream_mode.encoding_type, "audio/L24");
+        assert_eq!(data.presentation_time_offset, 5e-3);
+        assert_eq!(
+            data.transmission_capabilities,
+            TransmissionCapabilities::MULTICAST
+        );
+        assert_eq!(data.active_sdp, "");
+        assert_eq!(state(&mut controller, 2).await, (NotReady, 0));
+
+        type Offsets = (Interval<f32>, Vec<f32>);
+        let mode = input.current_stream_mode;
+        let (range, list): Offsets = controller
+            .call(APPLICATION, (4, 2), 2, (INPUT, &mode))
+            .await
+            .unwrap();
+        assert_eq!((range.min, range.max, list), (5e-3, 5e-3, vec![5e-3]));
+        let missing: Result<Offsets, _> =
+            controller.call(APPLICATION, (4, 2), 2, (3u32, &mode)).await;
+        assert_eq!(missing.unwrap_err(), Status::ParameterOutOfRange);
+        let registry: ONo = controller.call(APPLICATION, (4, 3), 0, ()).await.unwrap();
+        assert_eq!(registry, 0);
+        let refused: Result<(), _> = controller.call(APPLICATION, (4, 4), 1, 9u32).await;
+        assert_eq!(refused, Err(Status::NotImplemented));
+    });
+}
+
+#[test]
+fn the_adaptation_data_is_laid_out_as_others_have_it() {
+    let data = EndpointData {
+        ip_parameters: vec![IPParameters {
+            network_assignment_id: 1,
+            destination_address: "239.1.2.3".into(),
+            time_to_live: 32,
+            destination_port: 5004,
+            dscp: -1,
+            cos: -1,
+            ..Default::default()
+        }],
+        payload_type: 96,
+        presentation_time_offset: 1.0,
+        active_sdp: "v=0".into(),
+        media_id_type: MediaIDType::Mid,
+        media_id: "a".into(),
+        ..Default::default()
+    };
+    let expected: Vec<&[u8]> = vec![
+        &[0, 1],             // one network
+        &[0, 1],             // its assignment
+        &[0, 0],             // source address
+        b"\0\x09239.1.2.3",  // destination address
+        &[32],               // time to live
+        &[0, 0, 0x13, 0x8c], // ports
+        &[0xff, 0xff],       // DSCP and COS
+        &[96],               // payload type
+        &[0, 0, 0, 0],       // timestamp offset
+        &[0, 0, 0, 0],       // skew
+        &[0, 0],             // remote name
+        &[0, 0],             // remote control
+        &[0, 0],             // capabilities
+        &[0x3f, 0x80, 0, 0], // presentation time offset
+        &[0, 0],             // media information
+        b"\0\x03v=0",
+        &[3],
+        b"\0\x01a",
+    ];
+    assert_eq!(data.to_bytes().unwrap(), expected.concat());
+}
+
+#[test]
+fn an_input_is_configured_connected_and_started() {
+    run(async {
+        let (device, _, asked) = device();
+        let mut controller = Controller::connect(&device);
+        configure(&mut controller, INPUT, SDP).await.unwrap();
+        assert_eq!(asked.take(), ["configure Input(0) 0"]);
+        assert_eq!(state(&mut controller, INPUT).await, (Ready, 0));
+        let (input, data) = endpoint(&mut controller, INPUT).await;
+        assert_eq!(input.current_stream_mode.packet_time, 125e-6);
+        assert_eq!(input.stream_cast_mode, MediaStreamCastMode::Multicast);
+        assert_eq!(data.active_sdp, SDP);
+        assert_eq!((data.payload_type, data.rtp_timestamp_offset), (96, 7));
+        let network = &data.ip_parameters[0];
+        assert_eq!(network.destination_address, "239.1.2.3");
+        assert_eq!(
+            (network.destination_port, network.source_address.as_str()),
+            (5004, "")
+        );
+        // what is not to do with the stream stays
+        assert_eq!(data.presentation_time_offset, 5e-3);
+
+        for (command, expected, calls) in [
+            (Command::SetReady, Ready, vec![]),
+            (Command::Connect, Connected, vec!["connect Input(0)"]),
+            (Command::Connect, Connected, vec![]),
+            (Command::Start, Running, vec!["set_started Input(0) true"]),
+            (Command::Start, Running, vec![]),
+            (Command::ConnectAndStart, Running, vec![]),
+            (Command::Connect, Running, vec![]),
+            (Command::Stop, Connected, vec!["set_started Input(0) false"]),
+            (Command::Stop, Connected, vec![]),
+            (
+                Command::ConnectAndStart,
+                Running,
+                vec!["set_started Input(0) true"],
+            ),
+            (Command::Disconnect, Ready, vec!["disconnect Input(0)"]),
+            (Command::Disconnect, Ready, vec![]),
+            (Command::Stop, Ready, vec![]),
+            (
+                Command::ConnectAndStart,
+                Running,
+                vec!["connect Input(0)", "set_started Input(0) true"],
+            ),
+            (
+                Command::StopAndDisconnect,
+                Ready,
+                vec!["disconnect Input(0)"],
+            ),
+            (Command::Connect, Connected, vec!["connect Input(0)"]),
+            (Command::SetReady, Ready, vec!["disconnect Input(0)"]),
+            (Command::None, Ready, vec![]),
+        ] {
+            assert_eq!(
+                apply(&mut controller, INPUT, command).await,
+                Ok(()),
+                "{command:?}"
+            );
+            assert_eq!(
+                state(&mut controller, INPUT).await,
+                (expected, 0),
+                "{command:?}"
+            );
+            assert_eq!(asked.take(), calls, "{command:?}");
+        }
+        // its SDP is still there to connect to again
+        assert_eq!(endpoint(&mut controller, INPUT).await.1.active_sdp, SDP);
+
+        configure(&mut controller, INPUT, "").await.unwrap();
+        assert_eq!(asked.take(), ["clear Input(0)"]);
+        assert_eq!(state(&mut controller, INPUT).await, (NotReady, 0));
+        let (_, data) = endpoint(&mut controller, INPUT).await;
+        assert_eq!(
+            (data.active_sdp.as_str(), data.ip_parameters.len()),
+            ("", 0)
+        );
+        // the other input has nothing to do with it
+        assert_eq!(state(&mut controller, 2).await, (NotReady, 0));
+    });
+}
+
+#[test]
+fn an_output_has_an_sdp_while_it_is_connected() {
+    run(async {
+        let (device, endpoints, asked) = device();
+        let mut controller = Controller::connect(&device);
+        endpoints.set_flow(Endpoint::Output(0), Some(flow([192, 0, 2, 9])));
+        assert_eq!(state(&mut controller, OUTPUT).await, (Ready, 0));
+        let (output, data) = endpoint(&mut controller, OUTPUT).await;
+        assert_eq!(output.stream_cast_mode, MediaStreamCastMode::Unicast);
+        assert_eq!(data.active_sdp, "");
+
+        apply(&mut controller, OUTPUT, Command::Connect)
+            .await
+            .unwrap();
+        assert_eq!(asked.take(), ["connect Output(0)"]);
+        assert_eq!(endpoint(&mut controller, OUTPUT).await.1.active_sdp, OURS);
+        apply(&mut controller, OUTPUT, Command::Disconnect)
+            .await
+            .unwrap();
+        let (_, data) = endpoint(&mut controller, OUTPUT).await;
+        assert_eq!(data.active_sdp, "");
+        assert_eq!(data.ip_parameters[0].destination_address, "192.0.2.9");
+    });
+}
+
+#[test]
+fn what_cannot_be_done_is_refused_and_changes_nothing() {
+    run(async {
+        let (device, endpoints, asked) = device();
+        let mut controller = Controller::connect(&device);
+        for command in [
+            Command::SetReady,
+            Command::Connect,
+            Command::Start,
+            Command::ConnectAndStart,
+            Command::Stop,
+            Command::Disconnect,
+        ] {
+            let result = apply(&mut controller, INPUT, command).await;
+            assert_eq!(
+                result,
+                Err(Status::InvalidRequest),
+                "{command:?} when not ready"
+            );
+        }
+        let missing = Err(Status::ParameterOutOfRange);
+        for id in [0, 3, 1000, 1002] {
+            assert_eq!(configure(&mut controller, id, SDP).await, missing);
+            assert_eq!(apply(&mut controller, id, Command::Connect).await, missing);
+        }
+        assert!(asked.take().is_empty());
+
+        configure(&mut controller, INPUT, SDP).await.unwrap();
+        let result = apply(&mut controller, INPUT, Command::Start).await;
+        assert_eq!(result, Err(Status::InvalidRequest), "not connected");
+
+        // by the device, having got half way
+        asked.take();
+        asked
+            .failing
+            .set(Some(("set_started", Status::ProcessingFailed)));
+        let result = apply(&mut controller, INPUT, Command::ConnectAndStart).await;
+        assert_eq!(result, Err(Status::ProcessingFailed));
+        assert_eq!(state(&mut controller, INPUT).await, (Ready, 0));
+        assert_eq!(asked.take().last().unwrap(), "disconnect Input(0)");
+
+        asked.failing.set(None);
+        apply(&mut controller, INPUT, Command::ConnectAndStart)
+            .await
+            .unwrap();
+        asked.take();
+        let before = endpoint(&mut controller, INPUT).await;
+        for (sdp, status) in [
+            ("What?", Status::BadFormat),
+            ("v=0\r\ns=-\r\n", Status::BadFormat),
+        ] {
+            assert_eq!(configure(&mut controller, INPUT, sdp).await, Err(status));
+        }
+        assert!(asked.take().is_empty());
+        asked
+            .failing
+            .set(Some(("configure", Status::ParameterError)));
+        let result = configure(&mut controller, INPUT, SDP).await;
+        assert_eq!(result, Err(Status::ParameterError));
+        assert_eq!(endpoint(&mut controller, INPUT).await, before);
+        assert_eq!(state(&mut controller, INPUT).await, (Running, 0));
+
+        // and if it cannot disconnect, it has not
+        asked
+            .failing
+            .set(Some(("disconnect", Status::ProcessingFailed)));
+        let result = apply(&mut controller, INPUT, Command::Disconnect).await;
+        assert_eq!(result, Err(Status::ProcessingFailed));
+        assert_eq!(state(&mut controller, INPUT).await, (Running, 0));
+
+        // a new stream has to be started too
+        asked.failing.set(None);
+        configure(&mut controller, INPUT, SDP).await.unwrap();
+        assert_eq!(state(&mut controller, INPUT).await, (Ready, 0));
+
+        endpoints.halt(Endpoint::Input(0), 5);
+        assert_eq!(state(&mut controller, INPUT).await, (ErrorHalt, 5));
+        let result = apply(&mut controller, INPUT, Command::ConnectAndStart).await;
+        assert_eq!(result, Err(Status::InvalidRequest));
+        apply(&mut controller, INPUT, Command::SetReady)
+            .await
+            .unwrap();
+        assert_eq!(state(&mut controller, INPUT).await, (Ready, 0));
+    });
+}
+
+#[test]
+fn a_stream_is_picked_out_of_several() {
+    let several = "v=0\r\no=- 1 1 IN IP4 192.0.2.1\r\ns=Two\r\nc=IN IP4 239.1.2.3/32\r\nt=0 0\r\n\
+        m=audio 5004 RTP/AVP 96\r\na=mid:p\r\na=label:left\r\n\
+        m=audio 5006/1 RTP/AVP 97\r\nc=IN IP4 239.1.2.4/32\r\na=mid:s\r\na=label:left\r\n";
+    // some have only line feeds
+    let unix = several.replace('\r', "");
+    run(async {
+        let (device, _, asked) = device();
+        let mut controller = Controller::connect(&device);
+        let error = Err(Status::ParameterError);
+        for (kind, id, expected) in [
+            (MediaIDType::None, "", error),
+            (MediaIDType::Ordinal, "1", Ok(0)),
+            (MediaIDType::Ordinal, "2", Ok(1)),
+            (MediaIDType::Ordinal, "02", Ok(1)),
+            (MediaIDType::Ordinal, "0", error),
+            (MediaIDType::Ordinal, "3", error),
+            (MediaIDType::Ordinal, "two", error),
+            (MediaIDType::Mid, "s", Ok(1)),
+            (MediaIDType::Mid, "x", error),
+            (MediaIDType::Label, "left", error), // there are two
+            (MediaIDType::PortNo, "5006", Ok(1)),
+            (MediaIDType::PortNo, "", error),
+            (MediaIDType::TransportAddress4, "239.1.2.3:5004", Ok(0)),
+            (MediaIDType::TransportAddress4, "239.1.2.4:5006", Ok(1)),
+            (MediaIDType::TransportAddress4, "239.1.2.3:5006", error),
+            (MediaIDType::TransportAddress4, "239.1.2.3", error),
+            (MediaIDType::TransportAddress6, "[ff02::1]:5004", error),
+        ] {
+            for sdp in [several, &unix] {
+                let parameters: Configure<'_> = (INPUT, sdp, kind, id);
+                let result: Result<(), _> =
+                    controller.call(APPLICATION, (4, 5), 4, parameters).await;
+                assert_eq!(result, expected.map(|_| ()), "{kind:?} {id}");
+                let calls =
+                    expected.map(|index: usize| vec![format!("configure Input(0) {index}")]);
+                assert_eq!(asked.take(), calls.unwrap_or_default());
+            }
+        }
+        let (_, data) = endpoint(&mut controller, INPUT).await;
+        let chosen = (data.media_id_type, data.media_id.as_str());
+        assert_eq!(chosen, (MediaIDType::TransportAddress4, "239.1.2.4:5006"));
+    });
+}
+
+#[test]
+fn controllers_are_told_what_becomes_of_a_stream() {
+    run(async {
+        let (device, endpoints, _) = device();
+        let mut controller = Controller::connect(&device);
+        let mut other = Controller::connect(&device);
+        controller.subscribe(APPLICATION).await;
+        type Statuses = BTreeMap<u32, MediaStreamEndpointStatus>;
+
+        configure(&mut other, INPUT, SDP).await.unwrap();
+        let (_, all, change) = controller.change::<Vec<MediaStreamEndpoint>>().await;
+        assert_eq!(change, PropertyChangeType::ItemChanged);
+        let data = EndpointData::from_bytes(&all[0].adaptation_data).unwrap();
+        assert_eq!(data.active_sdp, SDP);
+        let (_, statuses, _) = controller.change::<Statuses>().await;
+        assert_eq!(statuses[&INPUT].state, Ready);
+
+        // both steps at once are told of once
+        apply(&mut other, INPUT, Command::ConnectAndStart)
+            .await
+            .unwrap();
+        let (_, statuses, _) = controller.change::<Statuses>().await;
+        assert_eq!(statuses[&INPUT].state, Running);
+        assert!(controller.is_quiet().await);
+
+        endpoints.set_error(Endpoint::Input(0), 3);
+        endpoints.set_error(Endpoint::Input(0), 3);
+        let (_, statuses, _) = controller.change::<Statuses>().await;
+        let status = &statuses[&INPUT];
+        assert_eq!((status.state, status.error_code), (Running, 3));
+        assert!(controller.is_quiet().await);
+        endpoints.set_error(Endpoint::Input(0), 0);
+        let (_, statuses, _) = controller.change::<Statuses>().await;
+        assert_eq!(statuses[&INPUT].error_code, 0);
+
+        // nor of what an endpoint counts, nor one that there is not
+        endpoints.set_counters(Endpoint::Input(0), &[(input_counter::FRAMES_RX, 5)]);
+        endpoints.set_error(Endpoint::Input(9), 1);
+        endpoints.halt(Endpoint::Output(9), 1);
+        assert!(controller.is_quiet().await);
+    });
+}
+
+#[test]
+fn counters_are_reset() {
+    run(async {
+        let (device, endpoints, _) = device();
+        let mut controller = Controller::connect(&device);
+        let count = |frames| {
+            let counts = [
+                (input_counter::FRAMES_RX, frames),
+                (input_counter::LATE_TIMESTAMP, 2),
+            ];
+            endpoints.set_counters(Endpoint::Input(0), &counts);
+        };
+        count(100);
+        endpoints.set_counters(Endpoint::Output(0), &[(output_counter::FRAMES_TX, 50)]);
+        endpoints.set_counters(Endpoint::Output(9), &[(output_counter::FRAMES_TX, 50)]);
+
+        async fn read(controller: &mut Controller) -> [u64; 3] {
+            let sets: BTreeMap<u32, CounterSet> =
+                controller.call(APPLICATION, (3, 34), 0, ()).await.unwrap();
+            assert_eq!(sets.keys().copied().collect::<Vec<_>>(), [INPUT, OUTPUT]);
+            let owner = CounterSetOwner::from_bytes(&sets[&OUTPUT].id).unwrap();
+            assert_eq!((owner.owner_ono, owner.endpoint_id), (APPLICATION, OUTPUT));
+            assert_eq!(owner.property_id, PropertyID::new(3, 12));
+            let of = |id, index: usize| sets[&id].counters[index].value;
+            [of(INPUT, 0), of(INPUT, 1), of(OUTPUT, 0)]
+        }
+        async fn reset(controller: &mut Controller, endpoint: u32, id: u16) -> Result<(), Status> {
+            controller
+                .call(APPLICATION, (3, 39), 2, (endpoint, id))
+                .await
+        }
+        assert_eq!(read(&mut controller).await, [100, 2, 50]);
+        let counter: Counter = controller
+            .call(APPLICATION, (3, 36), 2, (INPUT, 12u16))
+            .await
+            .unwrap();
+        assert_eq!((counter.role.as_str(), counter.value), ("Frames Rx", 100));
+
+        reset(&mut controller, INPUT, 12).await.unwrap();
+        assert_eq!(read(&mut controller).await, [0, 2, 50]);
+        count(130);
+        assert_eq!(read(&mut controller).await, [30, 2, 50]);
+        reset(&mut controller, INPUT, 0).await.unwrap();
+        count(131);
+        assert_eq!(read(&mut controller).await, [1, 0, 50]);
+        // of whichever endpoints have it
+        reset(&mut controller, 0, 5).await.unwrap();
+        assert_eq!(read(&mut controller).await, [1, 0, 0]);
+        reset(&mut controller, 0, 0).await.unwrap();
+        assert_eq!(read(&mut controller).await, [0, 0, 0]);
+
+        let missing = Err(Status::ParameterOutOfRange);
+        for (endpoint, id) in [(INPUT, 5), (0, 9), (2, 0), (7, 0)] {
+            assert_eq!(reset(&mut controller, endpoint, id).await, missing);
+        }
+    });
+}
+
+/// A device that never answers the first time.
+struct Slow(Cell<bool>, Rc<Asked>);
+
+impl Streams for Slow {
+    async fn configure(&self, _: Endpoint, _: &str, _: usize) -> Result<Flow, Status> {
+        Ok(flow([239, 1, 2, 3]))
+    }
+    async fn clear(&self, _: Endpoint) -> Result<(), Status> {
+        Ok(())
+    }
+    async fn connect(&self, _: Endpoint) -> Result<Option<String>, Status> {
+        self.1.calls.borrow_mut().push("connect".into());
+        if !self.0.replace(true) {
+            tokio::time::sleep(Duration::from_secs(3600)).await;
+        }
+        Ok(None)
+    }
+    async fn set_started(&self, _: Endpoint, _: bool) -> Result<(), Status> {
+        Ok(())
+    }
+    async fn disconnect(&self, _: Endpoint) -> Result<(), Status> {
+        Ok(())
+    }
+}
+
+#[test]
+fn one_that_takes_too_long_can_be_asked_again() {
+    run(async {
+        let (device, endpoints, asked) = device();
+        endpoints.control(Slow(Cell::new(false), asked.clone()));
+        let mut controller = Controller::connect(&device);
+        configure(&mut controller, INPUT, SDP).await.unwrap();
+        let result = apply(&mut controller, INPUT, Command::Connect).await;
+        assert_eq!(result, Err(Status::DeviceError));
+        assert_eq!(state(&mut controller, INPUT).await, (Ready, 0));
+        apply(&mut controller, INPUT, Command::Connect)
+            .await
+            .unwrap();
+        assert_eq!(state(&mut controller, INPUT).await, (Connected, 0));
+        assert_eq!(asked.take(), ["connect", "connect"]);
+    });
+}

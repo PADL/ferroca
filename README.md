@@ -38,9 +38,13 @@ theirs, such as a gain.
 ## Status
 
 This is early work, and the API will change. Properties, locks, subscriptions (EV1 and EV2),
-blocks and searches work. So does connection management (CM4) for Milan devices, with
-`ferroca::milan`; the [Zephyr AVB example](examples/zephyr-avb) uses it. It follows a draft of
-the Milan adaptation. Every other method answers `NotImplemented` unless the device handles it.
+blocks and searches work. So does connection management (CM4), following drafts of its
+adaptations:
+
+- `ferroca::milan`, which the [Zephyr AVB example](examples/zephyr-avb) uses.
+- `ferroca::aes67`, by SDP. The [AES67 example](examples/aes67) does not use it yet.
+
+Every other method answers `NotImplemented` unless the device handles it.
 There is no TLS, WebSocket or mDNS.
 
 ## The model

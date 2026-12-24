@@ -32,6 +32,7 @@ extern crate std;
 #[macro_use]
 mod macros;
 
+pub mod aes67;
 mod behaviour;
 pub mod classes;
 mod cm4;

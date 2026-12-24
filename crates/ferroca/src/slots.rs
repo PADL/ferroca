@@ -117,6 +117,11 @@ impl<T: Encode + Decode + Clone + PartialEq + 'static> Property<T> {
         result
     }
 
+    /// Changes a collection without telling subscribers: one that the model keeps private.
+    pub(crate) fn edit_quietly<R>(&self, edit: impl FnOnce(&mut T) -> R) -> R {
+        edit(&mut self.value.borrow_mut())
+    }
+
     /// Has a controller's new value go to `handler` before it is stored. The controller is
     /// answered once the handler is done: with the handler's error, the property then left
     /// as it was, or else having stored the value that the handler returned, which need not
