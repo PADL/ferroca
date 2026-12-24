@@ -135,6 +135,8 @@ pub fn build(
     let endpoints = Endpoints::add(device, &device.root(), FIRST_ONO, description)?;
     endpoints.control(Audio(engine.clone()));
     endpoints.set_flow(OUTPUT, engine.flow(End::Output));
+    let this = engine.clone();
+    endpoints.on_count(move |endpoint| counts(&this, endpoint));
     let registry = Registry::add(device, &device.root(), REGISTRY)?;
     endpoints.set_registry(&registry);
     let others = possible_rates(config.channels).filter(|&rate| rate != config.rate);
@@ -158,13 +160,11 @@ pub fn build(
     Ok((endpoints, registry, clock))
 }
 
-/// Passes on what the engine has counted, and whether the input's stream still comes. Returns the
-/// input's.
-pub fn count(engine: &Engine, endpoints: &Endpoints) -> engine::Status {
-    let input = engine.status(End::Input);
-    endpoints.set_counters(
-        INPUT,
-        &[
+/// What the engine has counted.
+fn counts(engine: &Engine, endpoint: Endpoint) -> Vec<(CounterKind, u64)> {
+    if endpoint == INPUT {
+        let input = engine.status(End::Input);
+        vec![
             (input_counter::MEDIA_LOCKED, input.starts),
             (input_counter::MEDIA_UNLOCKED, input.stops),
             (input_counter::STREAM_INTERRUPTED, input.interruptions),
@@ -173,17 +173,20 @@ pub fn count(engine: &Engine, endpoints: &Endpoints) -> engine::Status {
             (input_counter::LATE_TIMESTAMP, input.late),
             (input_counter::EARLY_TIMESTAMP, input.early),
             (input_counter::FRAMES_RX, input.packets),
-        ],
-    );
-    endpoints.set_error(INPUT, if input.is_interrupted { INTERRUPTED } else { 0 });
-    let output = engine.status(End::Output);
-    endpoints.set_counters(
-        OUTPUT,
-        &[
+        ]
+    } else {
+        let output = engine.status(End::Output);
+        vec![
             (output_counter::STREAM_START, output.starts),
             (output_counter::STREAM_STOP, output.stops),
             (output_counter::FRAMES_TX, output.packets),
-        ],
-    );
+        ]
+    }
+}
+
+/// Passes on whether the input's stream still comes. Returns how the input is.
+pub fn check_input(engine: &Engine, endpoints: &Endpoints) -> engine::Status {
+    let input = engine.status(End::Input);
+    endpoints.set_error(INPUT, if input.is_interrupted { INTERRUPTED } else { 0 });
     input
 }

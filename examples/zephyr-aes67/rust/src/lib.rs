@@ -85,14 +85,14 @@ async fn follow(engine: &Engine, clock: &Clock, endpoints: &Endpoints, reactor: 
     }
 }
 
-/// Passes on what the engine has counted, and which streams there are.
+/// Passes on whether the input's stream still comes, and which streams there are.
 async fn watch(engine: &Engine, endpoints: &Endpoints, mut sources: Sources, reactor: &Reactor) {
     loop {
         reactor.sleep(Duration::from_millis(100)).await;
         for heard in engine.poll() {
             sources.hear(heard);
         }
-        device::count(engine, endpoints);
+        device::check_input(engine, endpoints);
     }
 }
 

@@ -22,20 +22,27 @@ configure_file(${core}/logging/logging_config.hpp.in
 
 # what samples are made of and kept in is the AES67 example's
 set(engine ../aes67/cpp)
+# with one Ethernet port, there is no room kept for Milan's secondary network
+target_compile_definitions(app PRIVATE STATUSBAR_MAX_AVB_INTERFACES=1)
 target_include_directories(app PRIVATE ${engine}
   ${STATUSBAR_DIR}/core ${STATUSBAR_DIR}/avb ${generated})
 target_sources(app PRIVATE
   src/audio.c
   src/avb.cpp
+  src/model.cpp
   src/packet.c
   ${core}/buffer/buffer_error.cpp
   ${core}/tsn/tsn_error.cpp
   ${avb}/atdecc/atdecc_acmp.cpp
   ${avb}/atdecc/atdecc_adp.cpp
+  ${avb}/atdecc/atdecc_aecp.cpp
+  ${avb}/atdecc/atdecc_aem_control_values.cpp
+  ${avb}/atdecc/atdecc_aem_descriptor.cpp
   ${avb}/atdecc/atdecc_milan_acmp_listener_sm.cpp
   ${avb}/atdecc/atdecc_milan_acmp_sink.cpp
   ${avb}/atdecc/atdecc_milan_acmp_talker.cpp
   ${avb}/atdecc/atdecc_milan_adp_discovery_sm.cpp
+  ${avb}/atdecc/atdecc_milan_mvu_stream_input.cpp
   ${avb}/gptp/gptp_base.cpp
   ${avb}/gptp/gptp_config.cpp
   ${avb}/gptp/gptp_error.cpp
@@ -46,7 +53,10 @@ target_sources(app PRIVATE
   ${avb}/gptp/gptp_servo.cpp
   ${avb}/gptp/gptp_slave_port.cpp
   ${avb}/nanoavb/nanoavb_adp.cpp
+  ${avb}/nanoavb/nanoavb_aem_blob_writer.cpp
+  ${avb}/nanoavb/nanoavb_aem_entity_model.cpp
   ${avb}/nanoavb/nanoavb_base.cpp
+  ${avb}/nanoavb/nanoavb_entity.cpp
   ${avb}/nanoavb/nanoavb_srp.cpp
   ${avb}/srp/srp_mrp.cpp
   ${avb}/srp/srp_mrp_applicant_sm.cpp

@@ -517,6 +517,42 @@ fn objects_come_and_go() {
 }
 
 #[test]
+fn a_block_tells_of_what_leaves_it() {
+    run(async {
+        let (device, gain, _) = device();
+        let channel = gain.owner.get();
+        let mut c = Controller::connect(&device);
+        // a controller cannot itself have anything deleted, unless the device sees to that
+        for (block, member) in [(100, channel), (channel, GAIN)] {
+            let deleted = c.call::<()>(block, (3, 4), 1, member).await;
+            assert_eq!(deleted, Err(Status::NotImplemented));
+        }
+        assert_eq!(c.call(GAIN, (1, 5), 0, ()).await, Ok("Gain".to_string()));
+
+        for ono in [100, channel] {
+            c.subscribe(ono).await;
+        }
+        let left =
+            |objects: Vec<ObjectIdentification>| Vec::from_iter(objects.iter().map(|o| o.ono));
+        assert!(device.remove(GAIN));
+        let (block, objects, change) = c.change().await;
+        assert_eq!((block, left(objects)), (channel, vec![MUTE]));
+        assert_eq!(change, PropertyChangeType::ItemDeleted);
+        // what is in a block goes with it, and is told of first
+        assert!(device.remove(channel));
+        let (block, objects, change) = c.change().await;
+        assert_eq!((block, left(objects)), (channel, vec![]));
+        assert_eq!(change, PropertyChangeType::ItemDeleted);
+        let (block, objects, change) = c.change().await;
+        assert_eq!((block, left(objects)), (100, vec![]));
+        assert_eq!(change, PropertyChangeType::ItemDeleted);
+        let (kind, pdu) = c.receive().await;
+        assert_eq!((kind, message(&pdu)[8]), (5, 1), "its subscription is over");
+        assert!(c.is_quiet().await);
+    });
+}
+
+#[test]
 fn notifications_can_be_held_back() {
     run(async {
         let (device, gain, _) = device();

@@ -125,6 +125,10 @@ impl Emitter {
         self.ono.get()
     }
 
+    pub(crate) fn device(&self) -> Option<Rc<Inner>> {
+        self.device.borrow().upgrade()
+    }
+
     pub(crate) fn attach(&self, ono: ONo, device: Weak<Inner>) {
         self.ono.set(ono);
         self.device.replace(device);
@@ -133,8 +137,7 @@ impl Emitter {
     /// Tells the event's subscribers; for a change of property, only those of that property
     /// or of all.
     pub(crate) fn emit(&self, event_id: EventID, property: Option<PropertyID>, data: &[u8]) {
-        let device = self.device.borrow().upgrade();
-        if let Some(device) = device {
+        if let Some(device) = self.device() {
             device.notify(
                 Event {
                     emitter_ono: self.ono(),

@@ -105,8 +105,7 @@ async fn follow(
     }
 }
 
-/// Passes on what the engine has counted, whether the input's stream still comes, and which
-/// streams there are.
+/// Passes on whether the input's stream still comes, and which streams there are.
 async fn watch(engine: &Engine, endpoints: &Endpoints, mut sources: Sources) {
     let mut ticks = every(100);
     let mut unrecorded = 0;
@@ -115,7 +114,7 @@ async fn watch(engine: &Engine, endpoints: &Endpoints, mut sources: Sources) {
         for heard in engine.poll() {
             sources.hear(heard);
         }
-        let input = device::count(engine, endpoints);
+        let input = device::check_input(engine, endpoints);
         if input.unrecorded != unrecorded {
             unrecorded = input.unrecorded;
             eprintln!("{unrecorded} samples could not be recorded in time");

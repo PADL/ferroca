@@ -53,16 +53,19 @@ struct stream_state {
  * if that is zero, when they are to. */
 void streams_start(uint32_t offset, uint32_t lead, bool is_tone);
 
-/* Has sound be of this many samples in a second, STREAM_FIRST_RATE or STREAM_MOST_RATE, each way
- * and in what is played. That is for when there is none, as what is there breaks off. */
+/* Has the clock count this many samples in a second, STREAM_FIRST_RATE or STREAM_MOST_RATE, which is
+ * what is played. Sound that comes at another rate is let go by, and an output that has another is not
+ * sent, until the two are the same. */
 void streams_set_rate(uint32_t rate);
 
-/* Has an input take the stream with an ID, or none if that is zero. Samples are counted by gPTP's
- * own clock until something comes for STREAM_CLOCK, and again once it has none to take. If that goes
- * silent, they go on at the rate that it had. */
-void streams_listen(enum stream_kind kind, uint64_t id);
+/* Has an input take the stream with an ID, or none if that is zero, which has this many samples in a
+ * second. Samples are counted by gPTP's own clock until something comes for STREAM_CLOCK, and again
+ * once it has none to take. If that goes silent, they go on at the rate that it had. */
+void streams_listen(enum stream_kind kind, uint64_t id, uint32_t rate);
+/* Or they always go by gPTP's own clock, if this is false. */
+void streams_use_clock_input(bool is_used);
 /* Has an output be sent, with an ID, or not if that is zero. */
-void streams_talk(enum stream_kind kind, uint64_t id);
+void streams_talk(enum stream_kind kind, uint64_t id, uint32_t rate);
 
 /* Takes what one frame had in it. `len` may be less than there was, which is `whole`, but only if
  * that is more than any of these streams has. */

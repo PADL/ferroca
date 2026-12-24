@@ -116,11 +116,26 @@ impl Clock {
         self.media_clock.current_rate.borrow().nominal_rate
     }
 
+    /// Says that it has another of the rates that it was added with, if something other than this
+    /// clock's own controllers has changed it.
+    pub fn set_sampling_rate(&self, rate: Frequency) {
+        let supported = self.media_clock.supported_rates.borrow();
+        let mut rates = supported.values().flatten();
+        let rate = rates.find(|has| has.nominal_rate == rate).cloned();
+        drop(supported);
+        if let Some(rate) = rate {
+            self.media_clock.current_rate.set(rate);
+        }
+    }
+
     /// Lets controllers choose among the rates that the clock was added with. `handler` is given
-    /// one that it does not have now, and it has that once this succeeds. The handler is to refuse
-    /// while there are streams that would be broken off, with
-    /// [`InvalidRequest`](Status::InvalidRequest), and otherwise to have the streams be of that
-    /// rate, and say so with `set_sampling_rate` of theirs.
+    /// one that it does not have now, and it has that once this succeeds.
+    ///
+    /// What becomes of the streams depends on what they are. AES67's have the clock's rate, so its
+    /// handler is to refuse while there are any that would be broken off, with
+    /// [`InvalidRequest`](Status::InvalidRequest), and otherwise to call
+    /// [`aes67::Endpoints::set_sampling_rate`](crate::aes67::Endpoints::set_sampling_rate). Milan's
+    /// have rates of their own, and only play while that is the clock's.
     pub fn on_set_rate<F>(&self, handler: impl Fn(Frequency) -> F + 'static)
     where
         F: Future<Output = Result<(), Status>> + 'static,

@@ -1,11 +1,12 @@
 //! The AVB stack and its streams, as `src/avb.h`, `src/packet.h` and `src/audio.h` have them.
 
+use alloc::{ffi::CString, format, string::String};
 use core::ffi::{CStr, c_char};
 use core::fmt;
 use core::pin::pin;
 use core::time::Duration;
 use ferroca::Clock;
-use ferroca::milan::{Binding, CounterKind, Progress, StreamID, Transport};
+use ferroca::milan::{Binding, CounterKind, Endpoint, Progress, StreamID, Transport};
 use ferroca::milan::{input_counter, output_counter};
 use futures_util::future::{Either, select};
 use zephyr_port::{Error, Reactor, Socket};
@@ -79,14 +80,17 @@ unsafe extern "C" {
     fn packet_receive() -> i32;
     fn packet_tick();
     fn audio_start(recording: *const c_char);
-    fn audio_set_rate(rate: u32) -> i32;
     fn audio_get_input(input: u16) -> State;
     fn audio_get_output(output: u16) -> State;
-    fn avb_start(mac: *const u8, now: i64) -> u64;
+    fn avb_start(mac: *const u8, name: *const c_char, now: i64) -> u64;
     fn avb_bind(input: u16, talker: u64, talker_output: u16, now: i64) -> u8;
     fn avb_unbind(input: u16, now: i64) -> u8;
-    fn avb_set_started(input: u16, started: bool);
-    fn avb_set_rate(rate: u32, now: i64);
+    fn avb_set_started(input: u16, started: bool) -> u8;
+    fn avb_set_rate(rate: u32, now: i64) -> u8;
+    fn avb_set_stream_rate(is_output: bool, index: u16, rate: u32, now: i64) -> u8;
+    fn avb_get_rate() -> u32;
+    fn avb_get_stream_rate(is_output: bool, index: u16) -> u32;
+    fn avb_is_clock_input_used() -> bool;
     fn avb_get_input(input: u16) -> Input;
     fn avb_get_output(output: u16) -> Stream;
     fn avb_is_output_wanted(output: u16) -> bool;
@@ -107,12 +111,17 @@ impl From<Stream> for Transport {
 
 /// Says why, by its number, a command of Milan's was refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Refused(pub u8);
+pub enum Refused {
+    /// To connect or disconnect a stream: an ACMP status.
+    Connection(u8),
+    /// To change how something is: an AECP status.
+    Change(u8),
+}
 
-fn check(status: u8) -> Result<(), Refused> {
+fn check(status: u8, refused: fn(u8) -> Refused) -> Result<(), Refused> {
     match status {
         0 => Ok(()),
-        status => Err(Refused(status)),
+        status => Err(refused(status)),
     }
 }
 
@@ -123,23 +132,25 @@ pub struct Avb {
     /// What can be read when there is a message for the stack.
     packets: Socket<'static>,
     pub mac: [u8; 6],
+    pub name: String,
     pub entity: u64,
 }
 
 /// Each way: `enum stream_kind` has them.
 pub const STREAMS: u16 = 2;
 /// Which of them is of sound, and not of a clock's times.
-const SOUND: u16 = 0;
-/// How many samples of sound there can be in a second. The first is what there is at first.
+pub const SOUND: u16 = 0;
+/// How many samples there can be in a second, of the device's own clock and of streams of sound. The
+/// first is what there is at first.
 pub const RATES: [f32; 2] = [48_000.0, 96_000.0];
 
-/// Why the rate is not another.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RateError {
-    /// Sound is connected.
-    Connected,
-    /// The codec has a reason, which is this errno.
-    Failed(i32),
+/// How many samples each has in a second. A stream is only played, or sent, while it has as many as
+/// the clock.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Rates {
+    pub clock: f32,
+    pub input: f32,
+    pub output: f32,
 }
 
 // SAFETY, of each call here: `new` has started the stack, pointers are to what is said and
@@ -149,11 +160,14 @@ impl Avb {
     pub fn new(reactor: &'static Reactor) -> Result<Self, Error> {
         let mut mac = [0; 6];
         let packets = Socket::from_fd(reactor, unsafe { packet_open(mac.as_mut_ptr()) })?;
-        let entity = unsafe { avb_start(mac.as_ptr(), now(reactor)) };
+        let name = format!("ferroca-{:02x}", mac[5]);
+        let text = CString::new(name.as_str()).expect("a name has no zeros");
+        let entity = unsafe { avb_start(mac.as_ptr(), text.as_ptr(), now(reactor)) };
         Ok(Self {
             reactor,
             packets,
             mac,
+            name,
             entity,
         })
     }
@@ -180,31 +194,49 @@ impl Avb {
 
     pub fn bind(&self, input: u16, talker: StreamID) -> Result<(), Refused> {
         let (entity, output) = (talker.entity, talker.index);
-        check(unsafe { avb_bind(check_index(input), entity, output, now(self.reactor)) })
+        let status = unsafe { avb_bind(check_index(input), entity, output, now(self.reactor)) };
+        check(status, Refused::Connection)
     }
 
     pub fn unbind(&self, input: u16) -> Result<(), Refused> {
-        check(unsafe { avb_unbind(check_index(input), now(self.reactor)) })
+        let status = unsafe { avb_unbind(check_index(input), now(self.reactor)) };
+        check(status, Refused::Connection)
     }
 
-    pub fn set_started(&self, input: u16, started: bool) {
-        unsafe { avb_set_started(check_index(input), started) }
+    pub fn set_started(&self, input: u16, started: bool) -> Result<(), Refused> {
+        let status = unsafe { avb_set_started(check_index(input), started) };
+        check(status, Refused::Change)
     }
 
-    /// Has sound be of another of the [`RATES`], if none is connected either way.
-    pub fn set_rate(&self, rate: f32) -> Result<(), RateError> {
-        if self.input(SOUND).is_some()
-            || self.is_output_wanted(SOUND)
-            || self.is_output_running(SOUND)
-        {
-            return Err(RateError::Connected);
+    /// Has the device's own clock have another of the [`RATES`].
+    pub fn set_rate(&self, rate: f32) -> Result<(), Refused> {
+        let status = unsafe { avb_set_rate(rate as u32, now(self.reactor)) };
+        check(status, Refused::Change)
+    }
+
+    /// Has a stream of sound that is not connected have another of them.
+    pub fn set_stream_rate(&self, stream: Endpoint, rate: f32) -> Result<(), Refused> {
+        let (is_output, index) = place(stream);
+        let now = now(self.reactor);
+        let status = unsafe { avb_set_stream_rate(is_output, index, rate as u32, now) };
+        check(status, Refused::Change)
+    }
+
+    pub fn rates(&self) -> Rates {
+        let of_sound = |stream| {
+            let (is_output, index) = place(stream);
+            unsafe { avb_get_stream_rate(is_output, index) as f32 }
+        };
+        Rates {
+            clock: unsafe { avb_get_rate() } as f32,
+            input: of_sound(Endpoint::Input(SOUND)),
+            output: of_sound(Endpoint::Output(SOUND)),
         }
-        let error = unsafe { audio_set_rate(rate as u32) };
-        if error < 0 {
-            return Err(RateError::Failed(-error));
-        }
-        unsafe { avb_set_rate(rate as u32, now(self.reactor)) }
-        Ok(())
+    }
+
+    /// Whether the clock goes by the clock input, when that has a stream, and not by gPTP.
+    pub fn is_clock_input_used(&self) -> bool {
+        unsafe { avb_is_clock_input_used() }
     }
 
     pub fn input(&self, index: u16) -> Option<Binding> {
@@ -277,6 +309,14 @@ impl Avb {
 
     pub fn time(&self) -> Time {
         unsafe { avb_get_time() }
+    }
+}
+
+/// Whether it is an output, and which.
+fn place(stream: Endpoint) -> (bool, u16) {
+    match stream {
+        Endpoint::Input(index) => (false, check_index(index)),
+        Endpoint::Output(index) => (true, check_index(index)),
     }
 }
 

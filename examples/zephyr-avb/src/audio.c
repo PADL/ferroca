@@ -76,6 +76,9 @@ int audio_set_rate(uint32_t rate)
 void audio_follow(void)
 {
 	atomic_set(&is_certain, avb_get_time().is_synchronized);
+	k_mutex_lock(&lock, K_FOREVER);
+	streams_use_clock_input(avb_is_clock_input_used());
+	k_mutex_unlock(&lock);
 	for (uint16_t i = 0; i < STREAM_KINDS; i++) {
 		const struct avb_input input = avb_get_input(i);
 		const struct avb_stream output = avb_get_output(i);
@@ -84,8 +87,8 @@ void audio_follow(void)
 
 		k_mutex_lock(&lock, K_FOREVER);
 		outputs[i] = output;
-		streams_listen(i, is_coming ? input.stream.id : 0);
-		streams_talk(i, is_wanted ? output.id : 0);
+		streams_listen(i, is_coming ? input.stream.id : 0, avb_get_stream_rate(false, i));
+		streams_talk(i, is_wanted ? output.id : 0, avb_get_stream_rate(true, i));
 		k_mutex_unlock(&lock);
 	}
 }

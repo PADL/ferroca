@@ -60,6 +60,36 @@ impl Listener for Finder {
     }
 }
 
+/// Streams that nobody connects, but whose modes can be changed: once each, or else it panics.
+struct Changer {
+    entity: Entity,
+}
+
+impl Listener for Changer {
+    async fn bind(&self, _: u16, _: StreamID) -> Result<(), Status> {
+        unreachable!()
+    }
+
+    async fn unbind(&self, _: u16) -> Result<(), Status> {
+        unreachable!()
+    }
+
+    async fn set_started(&self, _: u16, _: bool) -> Result<(), Status> {
+        unreachable!()
+    }
+
+    async fn set_mode(&self, endpoint: Endpoint, mode: MediaStreamMode) -> Result<(), Status> {
+        let endpoints = self.entity.application.endpoints.get();
+        assert_eq!(endpoints[0].id_internal, endpoint.id());
+        assert_ne!(
+            endpoints[0].current_stream_mode, mode,
+            "it is only told of changes"
+        );
+        self.entity.set_mode(endpoint, mode);
+        Ok(())
+    }
+}
+
 fn reserved(started: bool) -> Binding {
     Binding {
         talker: TALKER,
@@ -202,7 +232,7 @@ fn a_clock_has_no_channels() {
 }
 
 #[test]
-fn a_clock_has_a_rate_that_its_sound_goes_by() {
+fn a_clock_and_a_stream_have_rates_of_their_own() {
     run(async {
         const TIME_SOURCE: ONo = 5000;
         const MEDIA_CLOCK: ONo = 5001;
@@ -242,7 +272,10 @@ fn a_clock_has_a_rate_that_its_sound_goes_by() {
         let modes = entity.application.media_stream_mode_capabilities.get();
         assert_eq!(modes[0].sampling_rate_list, rates);
         assert_eq!(modes[1].sampling_rate_list, [48000.0], "a CRF stream's");
-        entity.set_sampling_rate(96000.0);
+        clock.set_sampling_rate(96000.0);
+        assert_eq!(clock.sampling_rate(), 96000.0);
+        clock.set_sampling_rate(44100.0);
+        assert_eq!(clock.sampling_rate(), 96000.0, "it has no other");
         let endpoints = entity.application.endpoints.get();
         let has = |index: usize| {
             let endpoint = &endpoints[index];
@@ -251,8 +284,35 @@ fn a_clock_has_a_rate_that_its_sound_goes_by() {
                 endpoint.current_stream_mode.sampling_rate,
             )
         };
-        assert_eq!(has(0), (MEDIA_CLOCK, 96000.0));
+        assert_eq!(has(0), (MEDIA_CLOCK, 48000.0));
         assert_eq!(has(1), (MEDIA_CLOCK, 48000.0));
+
+        let mut controller = Controller::connect(&device);
+        let fast = aaf(96000.0, 2);
+        let parameters = (1u32, fast.clone());
+        let status: Result<(), _> = controller.call(APPLICATION, (3, 29), 2, parameters).await;
+        assert_eq!(status.unwrap_err(), Status::NotImplemented);
+        entity.listen(Changer {
+            entity: entity.clone(),
+        });
+        for (endpoint, mode, expected) in [
+            (1, fast.clone(), Ok(())),
+            (1, fast.clone(), Ok(())),
+            (1, aaf(44100.0, 2), Err(Status::ParameterOutOfRange)),
+            (1, aaf(48000.0, 8), Err(Status::ParameterOutOfRange)),
+            (1, crf(48000.0), Err(Status::ParameterOutOfRange)),
+            (1001, crf(48000.0), Ok(())),
+            (1001, crf(96000.0), Err(Status::ParameterOutOfRange)),
+            (2, fast.clone(), Err(Status::ParameterOutOfRange)),
+        ] {
+            let status: Result<(), _> = controller
+                .call(APPLICATION, (3, 29), 2, (endpoint as u32, mode.clone()))
+                .await;
+            assert_eq!(status, expected, "{endpoint} {mode:?}");
+        }
+        let endpoints = entity.application.endpoints.get();
+        assert_eq!(endpoints[0].current_stream_mode, fast);
+        assert_eq!(clock.sampling_rate(), 96000.0, "which is not the stream's");
     });
 }
 

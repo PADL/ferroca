@@ -133,11 +133,18 @@ def try_rate(boards):
     check("another gain can be set", board.set(GAIN, "f", -10) == OK)
     check("and reaches the codec", soon(lambda: board.register(VOLUME) == 0x2C2C), board.register(VOLUME))
     for each in boards:
-        # a Milan talker first has to hear that nobody listens
-        check("it can have 96 kHz", soon(lambda: each.device.set_rate(96000) == OK, 8), each.device.rate())
+        check("it can have 96 kHz", each.device.set_rate(96000) == OK, each.device.rate())
         check("and so has its codec", soon(lambda: each.register(RATE) == 0x000C), each.register(RATE))
     check("whose gain is as it was", (board.gain(), board.register(VOLUME)) == (-10, 0x2C2C), board.register(VOLUME))
     check("and it is still not muted", not board.register(ANALOGUE) & BOTH_MUTED, board.register(ANALOGUE))
+
+
+def set_stream_rates(devices):
+    """Milan's streams have rates of their own."""
+    for device in devices:
+        for endpoint in streams.SOUND + 1, 1001 + streams.SOUND:
+            # a talker first has to hear that nobody listens
+            check("its sound can be sent so too", soon(lambda: device.set_mode(endpoint, 96000) == OK, 8), device.modes())
 
 
 def try_sound(boards, within=10):
@@ -184,9 +191,13 @@ def main(folder):
         (connect_aes67 if is_aes67 else connect_milan)(devices)
         try_sound(boards)
         disconnect(devices, is_aes67)
+        silent = [-120, -120]
+        check("which silences it", soon(lambda: board.levels() == silent), board.levels())
         try_rate(boards)
+        if not is_aes67:
+            set_stream_rates(devices)
         (connect_aes67 if is_aes67 else connect_milan)(devices)
-        try_sound(boards, 45)  # a Milan talker is slow to be declared again: see `avb_set_rate`
+        try_sound(boards, 45)  # a Milan talker is slow to be declared again: see `avb_set_stream_rate`
     finally:
         for device in devices:
             device.stop()

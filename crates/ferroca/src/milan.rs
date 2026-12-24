@@ -4,10 +4,12 @@
 //! bound to talkers, and let go, by a [`Listener`] that the device supplies: whatever speaks
 //! Milan's own protocols. The device says how that goes with [`Entity::set_input`].
 //!
-//! It says what they count with [`Entity::set_counters`].
+//! It says what they count to [`Entity::on_count`].
 //!
 //! A [`Clock`] is optional: it says how the device keeps to gPTP, and may let controllers choose
-//! the sample rate. Changing which channel goes to which port is left to the device.
+//! the sample rate. That is an AVDECC audio unit's sampling rate, and is not its streams': each has a
+//! mode of its own, as it has an AVDECC stream format, and the device can only play or send it while
+//! the two rates are the same. Changing which channel goes to which port is left to the device.
 
 use crate::classes::{MediaTransportApplication, MediaTransportSessionAgent, NetworkInterface};
 use crate::cm4::{self, FIRST_INPUT, LastCounts, blob, nth_endpoint, refuse, set_entry};
@@ -180,6 +182,14 @@ pub trait Listener {
 
     /// Starts or stops a bound input.
     async fn set_started(&self, input: u16, started: bool) -> Result<(), Status>;
+
+    /// Has a stream be of another of the modes that it can have: Milan's `SET_STREAM_FORMAT`. As
+    /// there, one that is bound, or being sent, is to be refused this, with
+    /// [`InvalidRequest`](Status::InvalidRequest). The outcome is reported with
+    /// [`Entity::set_mode`]. A device whose streams have one mode each has no need of this.
+    async fn set_mode(&self, _endpoint: Endpoint, _mode: MediaStreamMode) -> Result<(), Status> {
+        Err(Status::NotImplemented)
+    }
 }
 
 /// An AAF stream of 32-bit samples.
@@ -268,7 +278,7 @@ impl Entity {
         })
     }
 
-    /// Has `listener` do what controllers ask of the input streams.
+    /// Has `listener` do what controllers ask of the streams.
     pub fn listen(&self, listener: impl Listener + 'static) {
         let listener = Rc::new(listener);
         let find = {
@@ -281,6 +291,22 @@ impl Entity {
                 Ok::<_, Status>(((session - FIRST_INPUT) as u16, status.state))
             }
         };
+
+        let this = listener.clone();
+        let application = Rc::downgrade(&self.application);
+        self.application.set_endpoint_media_stream_mode.on_call(
+            move |(id, mode): (MediaStreamEndpointID, MediaStreamMode)| {
+                let application = application.upgrade().ok_or(Status::ProcessingFailed);
+                let is_new = application.and_then(|application| is_new(&application, id, &mode));
+                let this = this.clone();
+                async move {
+                    match is_new? {
+                        true => this.set_mode(Endpoint::from_id(id), mode).await,
+                        false => Ok(()),
+                    }
+                }
+            },
+        );
 
         let (this, sessions) = (listener.clone(), find.clone());
         self.agent.configure_connection.on_call(
@@ -341,9 +367,11 @@ impl Entity {
         }
     }
 
-    /// Says that the clock's rate is another, and so each stream's of sound.
-    pub fn set_sampling_rate(&self, rate: Frequency) {
-        cm4::set_sampling_rate(&self.application, rate);
+    /// Says which mode a stream has, if that is another.
+    pub fn set_mode(&self, endpoint: Endpoint, mode: MediaStreamMode) {
+        cm4::edit_endpoint(&self.application, endpoint.id(), |endpoint| {
+            endpoint.current_stream_mode = mode
+        });
     }
 
     /// Says how an input stream is getting on, `None` being that it is bound to nothing.
@@ -379,11 +407,17 @@ impl Entity {
         self.set_endpoint(id, stream, endpoint_state(stream.is_some(), is_streaming));
     }
 
-    /// Says what an endpoint has counted since the device started: always the same kinds, and
-    /// what it cannot count left out. Controllers see how much that is since they reset it.
-    ///
-    /// They are told of it only as the [`CounterNotifier`](crate::classes::CounterNotifier)s
-    /// that they attach have it, of which the device adds as many as it likes.
+    /// Has `count` say what an endpoint has counted since the device started: always the same
+    /// kinds, and what it cannot count left out. It is only asked when a controller wants to know,
+    /// or has attached a [`CounterNotifier`](crate::classes::CounterNotifier) that does, and is to
+    /// answer at once. Controllers see how much it is since they reset it, and are told of it only
+    /// as their notifiers have it, of which the device adds as many as it likes.
+    pub fn on_count(&self, count: impl Fn(Endpoint) -> Vec<(CounterKind, u64)> + 'static) {
+        cm4::on_count(&self.application, &self.last_counts, count);
+    }
+
+    /// Says what an endpoint has counted, as [`on_count`](Self::on_count) has it, for a device that
+    /// cannot say at once when it is asked.
     pub fn set_counters(&self, endpoint: Endpoint, counts: &[(CounterKind, u64)]) {
         cm4::set_counters(&self.application, &self.last_counts, endpoint, counts);
     }
@@ -402,6 +436,34 @@ impl Entity {
             error_code: 0,
         };
         set_entry(&self.application.endpoint_statuses, id, status);
+    }
+}
+
+/// Whether a mode is other than an endpoint has. It fails if the endpoint cannot have it, or there
+/// is no such endpoint.
+fn is_new(
+    application: &MediaTransportApplication,
+    id: MediaStreamEndpointID,
+    mode: &MediaStreamMode,
+) -> Result<bool, Status> {
+    let endpoints = application.endpoints.borrow();
+    let endpoint = endpoints.iter().find(|e| e.id_internal == id);
+    let endpoint = endpoint.ok_or(Status::ParameterOutOfRange)?;
+    let capabilities = application.media_stream_mode_capabilities.borrow();
+    let is_possible = capabilities.iter().any(|capability| {
+        let encodings = &capability.encoding_type_list;
+        endpoint.stream_mode_capability_ids.contains(&capability.id)
+            && capability.frame_format_list.contains(&mode.frame_format)
+            // a CRF stream has none
+            && (encodings.contains(&mode.encoding_type)
+                || encodings.is_empty() && mode.encoding_type.is_empty())
+            && capability.sampling_rate_list.contains(&mode.sampling_rate)
+            && capability.channel_count_list.contains(&mode.channel_count)
+            && capability.packet_time_list.contains(&mode.packet_time)
+    });
+    match is_possible {
+        true => Ok(*mode != endpoint.current_stream_mode),
+        false => Err(Status::ParameterOutOfRange),
     }
 }
 

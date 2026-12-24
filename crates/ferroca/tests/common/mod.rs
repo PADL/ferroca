@@ -6,6 +6,7 @@ use ferroca::net::tokio::TokioClock;
 use ferroca::types::*;
 use ferroca::wire::{Command, *};
 use ferroca::{Device, ServeError, Status};
+use std::any::Any;
 use std::future::Future;
 use std::io::ErrorKind;
 use std::time::Duration;
@@ -31,12 +32,17 @@ impl Controller {
     }
 
     pub fn with_buffer(device: &Device, len: usize) -> Self {
+        Self::identified(device, len, ())
+    }
+
+    pub fn identified(device: &Device, len: usize, identity: impl Any) -> Self {
         let (stream, theirs) = tokio::io::duplex(len);
         let device = device.clone();
         let served = spawn_local(async move {
             let (reader, writer) = split(theirs);
             device
-                .serve(
+                .serve_controller(
+                    identity,
                     FromTokio::new(reader),
                     FromTokio::new(writer),
                     &TokioClock::default(),

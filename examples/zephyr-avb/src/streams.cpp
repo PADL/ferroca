@@ -44,6 +44,7 @@ static_assert(STREAM_CLOCK_SIZE <= STREAM_MOST_SIZE);
 struct Stream
 {
     uint64_t id{0};
+    uint32_t rate{STREAM_FIRST_RATE};  ///< of its samples, or its clock's
     uint8_t sequence{0};  ///< the last that came, or the next to send
     bool is_reset{false};
     bool is_heard{false};  ///< since the last tick
@@ -104,28 +105,40 @@ class Streams
         // a CRF stream has it again from its next time on
         media_clock_follow_ptp(&clock_, rate);
         begin_again();
+        // which only the new rate can be heard at
+        (void)inputs_[STREAM_AUDIO].run(false);
+        run_output(STREAM_AUDIO);
     }
 
-    void listen(stream_kind const kind, uint64_t const id)
+    void listen(stream_kind const kind, uint64_t const id, uint32_t const rate)
     {
         auto& input = inputs_[kind];
-        if (id == input.id) {
+        if (id == input.id && rate == input.rate) {
             return;
         }
         (void)input.run(false);
         input.id = id;
+        input.rate = rate;
         if (kind == STREAM_AUDIO) {
             expected_.reset();
-        } else if (id == 0 && clock_.period != 0) {
-            media_clock_follow_ptp(&clock_, rate_);
-            begin_again();
+        } else if (id == 0) {
+            follow_ptp();
         }
     }
 
-    void talk(stream_kind const kind, uint64_t const id)
+    void use_clock_input(bool const is_used)
+    {
+        if (is_clock_input_used_ != is_used) {
+            is_clock_input_used_ = is_used;
+            follow_ptp();
+        }
+    }
+
+    void talk(stream_kind const kind, uint64_t const id, uint32_t const rate)
     {
         outputs_[kind].id = id;
-        (void)outputs_[kind].run(id != 0);
+        outputs_[kind].rate = rate;
+        run_output(kind);
     }
 
     void receive(std::span<uint8_t const> const frame, size_t const whole, uint64_t const now)
@@ -194,6 +207,21 @@ class Streams
     /// running: 100 ms. Beyond that it is time that has jumped, and this goes on from there.
     [[nodiscard]] auto most_due() const -> int64_t { return rate_ / 10; }
 
+    void run_output(stream_kind const kind)
+    {
+        auto& output = outputs_[kind];
+        (void)output.run(output.id != 0 && (kind == STREAM_CLOCK || output.rate == rate_));
+    }
+
+    /// Goes back to gPTP's own clock, if it is a stream's that samples are counted by.
+    void follow_ptp()
+    {
+        if (clock_.period != 0) {
+            media_clock_follow_ptp(&clock_, rate_);
+            begin_again();
+        }
+    }
+
     /// Goes on from whatever sample it now is.
     void begin_again()
     {
@@ -205,12 +233,16 @@ class Streams
     auto receive_audio(avtp::AafPdu const& pdu, std::span<uint8_t const> const frame, uint64_t const now) -> bool
     {
         auto const payload = avtp::aaf_get_audio_payload(pdu, frame);
-        if (pdu.get_format() != avtp::AafFormat::int_32bit || avtp::aaf_sample_rate_hz(pdu.nsr()) != rate_ ||
+        auto& input = inputs_[STREAM_AUDIO];
+        if (pdu.get_format() != avtp::AafFormat::int_32bit || avtp::aaf_sample_rate_hz(pdu.nsr()) != input.rate ||
             pdu.channels_per_frame() != CHANNELS || payload.empty() || payload.size() % (CHANNELS * SAMPLE_SIZE) != 0 ||
             !pdu.tv()) {
             return false;
         }
-        inputs_[STREAM_AUDIO].hear(pdu);
+        if (input.rate != rate_) {
+            return true;  // it is what was expected, but cannot be played
+        }
+        input.hear(pdu);
         uint64_t const index = place(avtp::reconstruct_avtp_timestamp(pdu.get_avtp_timestamp(), now));
         playout_.keep(index, payload);
         expected_ = index + payload.size() / (CHANNELS * SAMPLE_SIZE);
@@ -240,6 +272,9 @@ class Streams
             return false;
         }
         inputs_[STREAM_CLOCK].hear(pdu);
+        if (!is_clock_input_used_) {
+            return true;
+        }
         for (size_t i = 0; i < pdu.timestamp_count(); ++i) {
             auto const time = avtp::crf_get_timestamp(times, i);
             if (time && !media_clock_follow_crf(&clock_, *time, pdu.timestamp_interval() * (rate_ / CLOCK_RATE))) {
@@ -255,7 +290,7 @@ class Streams
         uint64_t const time = media_clock_time(&clock_, index) + offset_;
         // when the last of them is
         uint64_t const launch = lead_ == 0 ? 0 : media_clock_time(&clock_, index + samples_ - 1);
-        if (auto& output = outputs_[STREAM_AUDIO]; output.id != 0) {
+        if (auto& output = outputs_[STREAM_AUDIO]; output.state.is_running) {
             avtp::AafPdu pdu;
             pdu.init(to_stream_id(output.id), avtp::AafFormat::int_32bit, *avtp::aaf_sample_rate_from_hz(rate_), CHANNELS, BIT_DEPTH);
             pdu.set_dimensions(samples_, CHANNELS);
@@ -269,7 +304,7 @@ class Streams
                 }
             });
         }
-        if (auto& output = outputs_[STREAM_CLOCK]; output.id != 0 && index % (CLOCK_INTERVAL * (rate_ / CLOCK_RATE)) == 0) {
+        if (auto& output = outputs_[STREAM_CLOCK]; output.state.is_running && index % (CLOCK_INTERVAL * (rate_ / CLOCK_RATE)) == 0) {
             avtp::CrfPdu pdu;
             pdu.init_audio_sample(to_stream_id(output.id), CLOCK_RATE, avtp::CrfPull::multiply_1_0, CLOCK_INTERVAL, 1);
             send(STREAM_CLOCK, STREAM_CLOCK_SIZE, pdu, is_certain, launch, [&](std::span<uint8_t> const payload) {
@@ -298,6 +333,7 @@ class Streams
     uint32_t rate_{};
     uint16_t samples_{};  ///< of each channel, in a frame: as Milan has it, 125 us' worth
     media_clock clock_{};
+    bool is_clock_input_used_{true};
     std::array<Stream, STREAM_KINDS> inputs_{};
     std::array<Stream, STREAM_KINDS> outputs_{};
     /// What is played, by the sample that it is to be played as.
@@ -322,14 +358,19 @@ void streams_set_rate(uint32_t const rate)
     streams->set_rate(rate);
 }
 
-void streams_listen(stream_kind const kind, uint64_t const id)
+void streams_listen(stream_kind const kind, uint64_t const id, uint32_t const rate)
 {
-    streams->listen(kind, id);
+    streams->listen(kind, id, rate);
 }
 
-void streams_talk(stream_kind const kind, uint64_t const id)
+void streams_use_clock_input(bool const is_used)
 {
-    streams->talk(kind, id);
+    streams->use_clock_input(is_used);
+}
+
+void streams_talk(stream_kind const kind, uint64_t const id, uint32_t const rate)
+{
+    streams->talk(kind, id, rate);
 }
 
 void streams_receive(uint8_t const* const avtp, size_t const len, size_t const whole, uint64_t const now)

@@ -5,8 +5,8 @@ use crate::classes::MediaTransportApplication;
 use crate::media_clock::Clock;
 use crate::types::*;
 use crate::wire::{Decode, Encode};
-use crate::{Property, Status};
-use alloc::{collections::BTreeMap, string::String, vec, vec::Vec};
+use crate::{Object, Property, Status};
+use alloc::{collections::BTreeMap, rc::Rc, string::String, vec, vec::Vec};
 use core::cell::RefCell;
 use futures_util::future::ready;
 
@@ -127,7 +127,7 @@ pub(crate) fn set_counters(
     counts: &[(CounterKind, u64)],
 ) {
     let id = endpoint.id();
-    if !application.endpoint_statuses.borrow().contains_key(&id) {
+    if counts.is_empty() || !application.endpoint_statuses.borrow().contains_key(&id) {
         return;
     }
     let sets = &application.endpoint_counter_sets;
@@ -149,6 +149,27 @@ pub(crate) fn set_counters(
     if sets.borrow().get(&id) != Some(&set) {
         sets.update(PropertyChangeType::ItemChanged, |sets| sets.insert(id, set));
     }
+}
+
+/// Has `count` say what an endpoint has counted since the device started, whenever that is wanted.
+pub(crate) fn on_count(
+    application: &MediaTransportApplication,
+    last_counts: &Rc<LastCounts>,
+    count: impl Fn(Endpoint) -> Vec<(CounterKind, u64)> + 'static,
+) {
+    let root = application.root();
+    let Some(device) = root.emitter().device() else {
+        return; // it has gone, and its controllers with it
+    };
+    let last_counts = last_counts.clone();
+    device.on_recount(root.ono(), move |object| {
+        if let Some(application) = object.cast::<MediaTransportApplication>() {
+            let ids = Vec::from_iter(application.endpoint_statuses.borrow().keys().copied());
+            for endpoint in ids.into_iter().map(Endpoint::from_id) {
+                set_counters(application, &last_counts, endpoint, &count(endpoint));
+            }
+        }
+    });
 }
 
 /// Changes an endpoint, if there is one with that ID and `edit` makes it different.
@@ -187,18 +208,6 @@ pub(crate) fn set_clock(application: &MediaTransportApplication, clock: &Clock) 
                 .contains(&MediaFrameFormat::CRF_MILAN)
             {
                 capability.sampling_rate_list = rates.clone();
-            }
-        }
-    });
-}
-
-/// Has every endpoint be of streams with this rate, but for those of a clock's times.
-pub(crate) fn set_sampling_rate(application: &MediaTransportApplication, rate: Frequency) {
-    let changed = PropertyChangeType::CurrentChanged;
-    application.endpoints.update(changed, |all| {
-        for mode in all.iter_mut().map(|e| &mut e.current_stream_mode) {
-            if mode.frame_format != MediaFrameFormat::CRF_MILAN {
-                mode.sampling_rate = rate;
             }
         }
     });

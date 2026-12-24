@@ -1,7 +1,8 @@
-/* A Milan entity whose inputs and outputs are what `enum stream_kind` has, on statusbar's AVB stack.
- * It does no I/O: it is given messages and the time, and hands messages to avb_send(). `now` is in
- * milliseconds, and the PTP clock's times in nanoseconds. Everything is called on one thread, and an
- * input or output is always one that there is. `rust/src/avb.rs` says some of this again. */
+/* A Milan entity whose inputs and outputs are what `enum stream_kind` has, on statusbar's AVB
+ * stack. It does no I/O: it is given messages and the time, hands messages to avb_send(), and has
+ * the application's clock_*() and audio_*() do what AVDECC controllers ask. `now` is in
+ * milliseconds, and the PTP clock's times in nanoseconds. Everything is called on one thread, and
+ * an input or output is always one that there is. `rust/src/avb.rs` says some of this again. */
 
 #pragma once
 
@@ -55,9 +56,9 @@ struct avb_time {
 	bool is_synchronized;
 };
 
-/* What the others need is called once, first, and then avb_set_link() when there is one.
- * Returns the entity's ID. */
-uint64_t avb_start(const uint8_t mac[6], int64_t now);
+/* What the others need is called once, first, and then avb_set_link() when there is one. AVDECC
+ * controllers see the name. Returns the entity's ID. */
+uint64_t avb_start(const uint8_t mac[6], const char *name, int64_t now);
 void avb_set_link(bool is_up, int64_t now);
 /* Takes what an Ethernet frame of a `type` had in it. `received` is when by the PTP clock, or zero if
  * that is not known. */
@@ -69,13 +70,25 @@ void avb_tick(int64_t now);
 /* These return an ACMP status, zero being success. */
 uint8_t avb_bind(uint16_t input, uint64_t talker, uint16_t talker_output, int64_t now);
 uint8_t avb_unbind(uint16_t input, int64_t now);
-void avb_set_started(uint16_t input, bool started);
 
-/* Says that sound has this many samples in a second, where it had STREAM_FIRST_RATE, and so needs
- * more or less of the network. An output is not declared again until the bridge has forgotten what
- * it was, as IEEE 802.1Q has it: that takes 20 to 30 s, and nobody can listen meanwhile. */
-void avb_set_rate(uint32_t rate, int64_t now);
+/* These return an AECP status, zero being success, and tell AVDECC controllers what is new. While one
+ * of those has the entity locked, they are refused. */
+uint8_t avb_set_started(uint16_t input, bool started);
+/* How many samples in a second the device's own clock has: an AVDECC audio unit's sampling rate. It is
+ * STREAM_FIRST_RATE to begin with, or can be STREAM_MOST_RATE. Streams stay as they are, but sound is
+ * only sent and played while its stream has the same rate. */
+uint8_t avb_set_rate(uint32_t rate, int64_t now);
+/* The same of a stream of sound, which is an AVDECC stream's format. This is refused while an input is
+ * bound, or somebody listens to an output. An output with another rate needs more or less of the
+ * network, and is not declared again until the bridge has forgotten what it was, as IEEE 802.1Q has it:
+ * that takes 20 to 30 s, and nobody can listen meanwhile. */
+uint8_t avb_set_stream_rate(bool is_output, uint16_t index, uint32_t rate, int64_t now);
 
+uint32_t avb_get_rate(void);
+uint32_t avb_get_stream_rate(bool is_output, uint16_t index);
+/* Whether the clock is to go by the clock input's stream, when it has one, and not by gPTP's. AVDECC
+ * controllers choose, and to begin with it is. */
+bool avb_is_clock_input_used(void);
 struct avb_input avb_get_input(uint16_t input);
 struct avb_stream avb_get_output(uint16_t output);
 /* Whether a listener is ready for an output, and so whether it is to be sent. */

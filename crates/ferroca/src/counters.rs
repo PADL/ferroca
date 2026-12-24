@@ -19,6 +19,7 @@ use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::{rc::Rc, vec::Vec};
 use core::cell::RefCell;
 use core::convert::Infallible;
+use core::fmt;
 use core::ops::RangeInclusive;
 use core::pin::pin;
 use core::time::Duration;
@@ -27,6 +28,9 @@ use futures_util::future::{pending, select};
 /// The periods that a notifier takes, in seconds, other than zero for none. More often would
 /// flood its subscribers.
 const PERIODS: RangeInclusive<TimeInterval> = 0.1..=1e9;
+/// How often counters are looked at for a notifier that tells as soon as they have gone far
+/// enough.
+const LOOK_EVERY: Duration = Duration::from_millis(100);
 /// The most counters that a controller may give an agent.
 const MAX_COUNTERS: usize = 256;
 
@@ -47,6 +51,17 @@ type Attachment = (ONo, CounterSetID, ID16);
 /// By notifier.
 type Updates = BTreeMap<ONo, Vec<CounterUpdate>>;
 
+/// Brings an object's counters up to date with what the device has itself counted.
+#[derive(Clone)]
+struct Recount(Rc<RecountFn>);
+type RecountFn = dyn Fn(&dyn Object);
+
+impl fmt::Debug for Recount {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Recount")
+    }
+}
+
 /// What a device has told of its counters.
 #[derive(Debug, Default)]
 pub(crate) struct Counting {
@@ -54,6 +69,9 @@ pub(crate) struct Counting {
     /// when it was attached.
     told: RefCell<BTreeMap<ONo, BTreeMap<Attachment, u64>>>,
     last_updates: RefCell<Updates>,
+    /// By the counters' owner. They are only called when somebody is to see the outcome.
+    recounts: RefCell<BTreeMap<ONo, Recount>>,
+    /// Or there is something new to tell of.
     filters_changed: Signal,
     /// The sessions, the first of which keeps time for them all.
     timekeepers: Rc<Queue>,
@@ -169,6 +187,39 @@ impl Inner {
         self.object(ono)?.cast::<CounterNotifier>().map(look)
     }
 
+    /// Has `recount` bring an object's counters up to date, whenever that is wanted.
+    pub(crate) fn on_recount(&self, owner: ONo, recount: impl Fn(&dyn Object) + 'static) {
+        let recount = Recount(Rc::new(recount));
+        self.counting.recounts.borrow_mut().insert(owner, recount);
+        self.filter_changed();
+    }
+
+    fn recount(&self, owner: ONo) {
+        let recount = self.counting.recounts.borrow().get(&owner).cloned();
+        if let (Some(Recount(recount)), Some(object)) = (recount, self.object(owner)) {
+            recount(&*object);
+        }
+    }
+
+    /// Recounts if a command is to do with an application's counters.
+    pub(crate) fn recount_before(&self, object: &dyn Object, method: (u16, u16)) {
+        let is_counting = method.0 == 3 && (34..=39).contains(&method.1);
+        if is_counting && object.cast::<MediaTransportApplication>().is_some() {
+            self.recount(object.root().ono());
+        }
+    }
+
+    /// Those whose counters have a notifier attached that `is_wanted`, and are to be recounted.
+    fn uncounted(&self, is_wanted: impl Fn(ONo) -> bool) -> Vec<ONo> {
+        let told = self.counting.told.borrow();
+        let recounts = self.counting.recounts.borrow();
+        let is_attached = |owner: &&ONo| {
+            let attached = told.get(owner);
+            attached.is_some_and(|told| told.keys().any(|&(notifier, ..)| is_wanted(notifier)))
+        };
+        recounts.keys().filter(is_attached).copied().collect()
+    }
+
     /// Refuses what may not be set, or returns what is to be set instead.
     pub(crate) fn admit_counting(
         &self,
@@ -226,6 +277,7 @@ impl Inner {
             }
         })?;
         self.counters_changed(object);
+        self.filter_changed();
         Ok(())
     }
 
@@ -325,6 +377,9 @@ impl Inner {
         let Some(filter) = self.notifier(ono, |n| n.filter_parameters.get()) else {
             return;
         };
+        for owner in self.uncounted(|notifier| notifier == ono) {
+            self.recount(owner);
+        }
         let mut updates = Vec::new();
         for (owner, told) in &mut *self.counting.told.borrow_mut() {
             let Some(object) = self.object(*owner) else {
@@ -376,6 +431,7 @@ impl Inner {
     }
 
     pub(crate) fn stop_counting(&self, ono: ONo) {
+        self.counting.recounts.borrow_mut().remove(&ono);
         self.counting.last_updates.borrow_mut().remove(&ono);
         self.counting.told.borrow_mut().retain(|owner, told| {
             told.retain(|(notifier, ..), _| *notifier != ono);
@@ -383,15 +439,26 @@ impl Inner {
         });
     }
 
-    /// Has notifiers tell of their counters every so often, as their filters say. Each session
-    /// runs this, but one at a time does so: with none, there is nobody to tell.
+    /// Has notifiers tell of their counters every so often, as their filters say, or once they
+    /// have gone far enough, where the device has to be asked how far that is. Each session runs
+    /// this, but one at a time does so: with none, there is nobody to tell.
     pub(crate) async fn keep_time(&self, clock: &impl Clock) -> Infallible {
         let place = self.counting.timekeepers.join();
         place.turn().await;
         // how often each is due, and when it next is
         let mut due: BTreeMap<ONo, (Duration, Duration)> = BTreeMap::new();
+        let mut next_look = Duration::ZERO;
         loop {
             let now = clock.now();
+            let has_delta = |filter: &CounterNotifierFilterParameters| filter.count_delta > 0;
+            let watched = self.uncounted(|notifier| {
+                let watches = self.notifier(notifier, |n| has_delta(&n.filter_parameters.borrow()));
+                watches == Some(true)
+            });
+            if next_look <= now {
+                watched.iter().for_each(|&owner| self.recount(owner));
+                next_look = now + LOOK_EVERY;
+            }
             let mut next_due = BTreeMap::new();
             for object in self.all_objects() {
                 let ono = object.root().ono();
@@ -408,7 +475,8 @@ impl Inner {
                 next_due.insert(ono, (period, next));
             }
             due = next_due;
-            let next = due.values().map(|(_, next)| *next).min();
+            let look = (!watched.is_empty()).then_some(next_look);
+            let next = due.values().map(|(_, next)| *next).chain(look).min();
             let wait = pin!(async {
                 match next {
                     // no longer than a clock already has to be able to

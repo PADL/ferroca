@@ -48,13 +48,14 @@ async fn accept<S>(accept: impl AsyncFn() -> io::Result<S>) -> io::Result<S> {
 pub async fn serve_tcp(device: &Device, listener: &TcpListener) -> io::Result<()> {
     serve_accepted(
         async || accept(async || listener.accept().await).await,
-        async |(mut stream, _): (TcpStream, _)| {
+        async |(mut stream, address): (TcpStream, SocketAddr)| {
             // without this it is only slower
             let _ = stream.set_nodelay(true);
             let (reader, writer) = stream.split();
             // why a controller went is of no concern to the others
             let _ = device
-                .serve(
+                .serve_controller(
+                    address,
                     FromTokio::new(reader),
                     FromTokio::new(writer),
                     &TokioClock::default(),
@@ -71,9 +72,13 @@ pub async fn serve_unix(device: &Device, listener: &UnixListener) -> io::Result<
     serve_accepted(
         async || accept(async || listener.accept().await).await,
         async |(mut stream, _): (UnixStream, _)| {
+            let Ok(credentials) = stream.peer_cred() else {
+                return; // it has gone already
+            };
             let (reader, writer) = stream.split();
             let _ = device
-                .serve(
+                .serve_controller(
+                    credentials,
                     FromTokio::new(reader),
                     FromTokio::new(writer),
                     &TokioClock::default(),

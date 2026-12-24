@@ -39,7 +39,8 @@ theirs, such as a gain.
 ## Status
 
 This is early work, and the API will change. Properties, locks, subscriptions (EV1 and EV2),
-blocks, searches and counter notifiers work. So does connection management (CM4), following drafts of its
+blocks, searches and counter notifiers work, and a device can refuse a controller whatever it likes
+(`Device::on_access`). So does connection management (CM4), following drafts of its
 adaptations:
 
 - `ferroca::milan`, which the [Zephyr AVB example](examples/zephyr-avb) uses.
@@ -47,7 +48,8 @@ adaptations:
   send and receive audio, and [another](examples/zephyr-aes67) does on Zephyr, so far in simulation.
 
 Every other method answers `NotImplemented` unless the device handles it.
-There is no TLS or WebSocket.
+There is no TLS or WebSocket, so who a controller is can only be told from its address or, on a Unix
+socket, its user.
 
 ## The model
 

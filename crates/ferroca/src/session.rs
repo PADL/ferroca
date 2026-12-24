@@ -1,6 +1,7 @@
 //! Serving one controller, whatever it is connected by.
 
-use crate::device::{Device, Inner, Outbox, SessionId};
+use crate::access::Controller;
+use crate::device::{Device, Inner, Outbox};
 use crate::sync::{Signal, Ticket};
 use crate::types::Status;
 use crate::wire::{
@@ -8,6 +9,7 @@ use crate::wire::{
 };
 use crate::{Reply, wire::Parameters};
 use alloc::{collections::BTreeMap, collections::VecDeque, rc::Rc, vec::Vec};
+use core::any::Any;
 use core::cell::{Cell, RefCell};
 use core::convert::Infallible;
 use core::fmt;
@@ -104,7 +106,7 @@ impl<W: Write> Sink for StreamSink<W> {
 
 /// Lets go of the controller's locks and subscriptions however its session ends.
 struct Session {
-    id: SessionId,
+    controller: Controller,
     outbox: Rc<Outbox>,
     device: Rc<Inner>,
     heartbeat: Cell<Duration>,
@@ -123,10 +125,13 @@ impl Drop for Session {
 }
 
 impl Session {
-    fn open(device: &Device, clock: &impl Clock) -> Self {
-        let (id, outbox) = device.0.open_session();
+    fn open(device: &Device, identity: impl Any, clock: &impl Clock) -> Self {
+        let (session, outbox) = device.0.open_session();
         Self {
-            id,
+            controller: Controller {
+                session,
+                identity: Rc::new(identity),
+            },
             outbox,
             device: device.0.clone(),
             heartbeat: Cell::default(),
@@ -139,7 +144,7 @@ impl Session {
 
     fn close(&self) {
         self.outbox.close();
-        self.device.close_session(self.id);
+        self.device.close_session(self.controller.session);
     }
 
     fn send(&self, pdu: Vec<u8>, clock: &impl Clock) {
@@ -316,7 +321,7 @@ impl Session {
         let mut responses = Vec::with_capacity(commands.len());
         for (command, ticket) in commands.iter().zip(tickets) {
             let timeout = self.device.config.command_timeout;
-            let execute = pin!(self.device.execute(self.id, command, ticket));
+            let execute = pin!(self.device.execute(&self.controller, command, ticket));
             let result = match select(execute, pin!(clock.sleep(timeout))).await {
                 Either::Left((result, _)) => result,
                 // `Timeout` is only for methods that take one
@@ -361,12 +366,28 @@ impl Device {
         R: Read,
         W: Write<Error = R::Error>,
     {
+        self.serve_controller((), reader, writer, clock).await
+    }
+
+    /// Serves a controller as [`serve`](Self::serve) does. Who it is, in whatever type the device
+    /// tells them apart by, is for [`on_access`](Self::on_access) to go by.
+    pub async fn serve_controller<R, W>(
+        &self,
+        identity: impl Any,
+        reader: R,
+        writer: W,
+        clock: &impl Clock,
+    ) -> Result<(), ServeError<R::Error>>
+    where
+        R: Read,
+        W: Write<Error = R::Error>,
+    {
         let source = StreamSource {
             reader,
             received: Vec::new(),
             max_pdu_len: self.0.config.max_pdu_len,
         };
-        Session::open(self, clock)
+        Session::open(self, identity, clock)
             .run(source, StreamSink(writer), clock, false)
             .await
     }
@@ -408,7 +429,7 @@ impl Device {
             inbox.push(data, config.max_backlog);
             if !is_known {
                 sessions.push(alloc::boxed::Box::pin(async move {
-                    let session = Session::open(self, clock);
+                    let session = Session::open(self, address.clone(), clock);
                     // why it ended concerns nobody: there is no connection to close
                     let _ = session
                         .run(
@@ -427,7 +448,7 @@ impl Device {
 
 /// A socket that carries a PDU, or several, to a datagram.
 pub trait Datagrams {
-    type Address: Clone + Ord;
+    type Address: Clone + Ord + 'static;
     type Error;
 
     /// Receives a datagram: its length and who sent it. Dropping this must lose nothing.

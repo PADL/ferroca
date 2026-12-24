@@ -7,14 +7,14 @@ extern crate alloc;
 mod avb;
 
 use alloc::{boxed::Box, ffi::CString, format, vec};
-use avb::{Avb, RATES, RateError, Refused, STREAMS, Time};
+use avb::{Avb, RATES, Rates, Refused, SOUND, STREAMS, Time};
 use core::cell::Cell;
 use core::future::ready;
 use core::time::Duration;
 use ferroca::classes::CounterNotifier;
 use ferroca::milan::{self, Binding, Description, Endpoint, Entity, Listener};
 use ferroca::milan::{Ptp, Stream, StreamID, aaf, crf};
-use ferroca::types::{Frequency, Manufacturer, ModelGUID, ONo, Product};
+use ferroca::types::{Manufacturer, MediaStreamMode, ModelGUID, ONo, Product};
 use ferroca::types::{TimeDeliveryMechanism, TimeSourceSyncStatus};
 use ferroca::{Clock, Config, Device, Status};
 use zephyr_port::{Board, Controls, Reactor, Socket, println};
@@ -30,18 +30,32 @@ const CLOCK: ONo = 4100;
 struct Streams {
     avb: &'static Avb,
     entity: Entity,
+    clock: milan::Clock,
 }
 
-fn refused(Refused(status): Refused) -> Status {
-    println!("refused: ACMP status {status}");
-    match status {
-        16 => Status::Locked, // CONTROLLER_NOT_AUTHORIZED
+fn refused(refused: Refused) -> Status {
+    println!("refused: {refused:?}");
+    match refused {
+        // CONTROLLER_NOT_AUTHORIZED, ENTITY_LOCKED: an AVDECC controller has it to itself
+        Refused::Connection(16) | Refused::Change(3) => Status::Locked,
+        Refused::Change(12) => Status::InvalidRequest, // STREAM_IS_RUNNING
         _ => Status::DeviceError,
     }
 }
 
+/// A stream of sound.
+fn sound(rate: f32) -> MediaStreamMode {
+    aaf(rate, 2)
+}
+
 impl Streams {
+    /// Tells OCA's controllers what has changed, whoever changed it.
     fn report(&self) {
+        let rates = self.avb.rates();
+        self.clock.set_sampling_rate(rates.clock);
+        let set_mode = |stream, rate| self.entity.set_mode(stream, sound(rate));
+        set_mode(Endpoint::Input(SOUND), rates.input);
+        set_mode(Endpoint::Output(SOUND), rates.output);
         for index in 0..STREAMS {
             self.entity.set_input(index, self.avb.input(index));
             let is_sent = self.avb.is_output_running(index);
@@ -49,29 +63,6 @@ impl Streams {
             self.entity.set_output(index, Some(stream), is_sent);
         }
     }
-
-    fn count(&self) {
-        for index in 0..STREAMS {
-            let counts = self.avb.input_counts(index);
-            self.entity.set_counters(Endpoint::Input(index), &counts);
-            let counts = self.avb.output_counts(index);
-            self.entity.set_counters(Endpoint::Output(index), &counts);
-        }
-    }
-}
-
-/// Has sound be of another rate, if none is connected.
-fn set_rate(avb: &Avb, entity: &Entity, rate: Frequency) -> Result<(), Status> {
-    avb.set_rate(rate).map_err(|error| {
-        println!("the rate stays as it is: {error:?}");
-        match error {
-            RateError::Connected => Status::InvalidRequest,
-            RateError::Failed(_) => Status::DeviceError,
-        }
-    })?;
-    entity.set_sampling_rate(rate);
-    println!("{rate} samples a second");
-    Ok(())
 }
 
 /// How gPTP is doing, as the clock's object has it.
@@ -100,7 +91,15 @@ impl Listener for Streams {
     }
 
     async fn set_started(&self, input: u16, started: bool) -> Result<(), Status> {
-        self.avb.set_started(input, started);
+        self.avb.set_started(input, started).map_err(refused)?;
+        self.report();
+        Ok(())
+    }
+
+    async fn set_mode(&self, endpoint: Endpoint, mode: MediaStreamMode) -> Result<(), Status> {
+        // which is the only thing that any of them can change
+        let changed = self.avb.set_stream_rate(endpoint, mode.sampling_rate);
+        changed.map_err(refused)?;
         self.report();
         Ok(())
     }
@@ -111,6 +110,7 @@ impl Listener for Streams {
 struct Said {
     inputs: [Cell<Option<Binding>>; STREAMS as usize],
     are_wanted: [Cell<bool>; STREAMS as usize],
+    rates: Cell<Option<(Rates, bool)>>,
     time: Cell<Time>,
     /// When, for how far out the clock is.
     timed: Cell<Duration>,
@@ -144,6 +144,15 @@ impl Said {
                 let whether = if is_wanted { "a" } else { "no" };
                 println!("output {}: {whether} listener is ready", index + 1);
             }
+        }
+        let rates = (avb.rates(), avb.is_clock_input_used());
+        if self.rates.replace(Some(rates)) != Some(rates) {
+            let (of, by_input) = rates;
+            let clock = if by_input { "the clock input" } else { "gPTP" };
+            println!(
+                "samples a second: {} by {clock}, input {}, output {}",
+                of.clock, of.input, of.output
+            );
         }
         let time = avb.time();
         let is_news = |old: Time| {
@@ -180,7 +189,7 @@ async fn serve(device: &Device, reactor: &Reactor) -> Result<(), zephyr_port::Er
 fn run(reactor: &'static Reactor) -> Result<(), zephyr_port::Error> {
     let board = Board::open();
     let avb: &'static Avb = Box::leak(Box::new(Avb::new(reactor)?));
-    let name = format!("ferroca-{:02x}", avb.mac[5]);
+    let name = &avb.name;
     println!("{name}: entity {:016x}", avb.entity);
 
     let device = Device::with_config(Config::small());
@@ -202,14 +211,14 @@ fn run(reactor: &'static Reactor) -> Result<(), zephyr_port::Error> {
         ..Default::default()
     });
     // in the order that `enum stream_kind` has them
-    let streams = |sound: &str, clock: &str| {
+    let streams = |of_sound: &str, of_clock: &str| {
         vec![
             Stream {
-                name: sound.into(),
-                mode: aaf(RATES[0], 2),
+                name: of_sound.into(),
+                mode: sound(RATES[0]),
             },
             Stream {
-                name: clock.into(),
+                name: of_clock.into(),
                 // whichever sound has
                 mode: crf(48000.0),
             },
@@ -238,12 +247,16 @@ fn run(reactor: &'static Reactor) -> Result<(), zephyr_port::Error> {
     let clock =
         milan::Clock::add(&device, &device.root(), CLOCK, gptp, &RATES).expect("nor are these");
     entity.set_clock(&clock);
-    let of_sound = entity.clone();
-    clock.on_set_rate(move |rate| ready(set_rate(avb, &of_sound, rate)));
+    entity.on_count(move |endpoint| match endpoint {
+        Endpoint::Input(index) => avb.input_counts(index).into(),
+        Endpoint::Output(index) => avb.output_counts(index).into(),
+    });
+    clock.on_set_rate(move |rate| ready(avb.set_rate(rate).map_err(refused)));
     let controls = Controls::add(&device, &board).expect("and so are these");
     let streams = || Streams {
         avb,
         entity: entity.clone(),
+        clock: clock.clone(),
     };
     entity.listen(streams());
 
@@ -262,15 +275,9 @@ fn run(reactor: &'static Reactor) -> Result<(), zephyr_port::Error> {
         }
         said.say(avb, reactor.now());
     };
-    let counting = async {
-        loop {
-            reactor.sleep(Duration::from_millis(100)).await;
-            streams.count();
-        }
-    };
     reactor.block_on(ferroca::net::try_both(
         ferroca::net::try_both(serve(&device, reactor), controls.run(reactor)),
-        ferroca::net::try_both(avb.run(changed), counting),
+        avb.run(changed),
     ))
 }
 

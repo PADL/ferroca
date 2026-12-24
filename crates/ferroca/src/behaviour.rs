@@ -1,13 +1,14 @@
 //! The methods the library answers itself, unless the device does: those that concern the
 //! object tree, subscriptions, and items of a property that is a collection.
 
+use crate::access::Controller;
 use crate::classes::{
     Agent, Block, CounterNotifier, CounterSetAgent, MediaClock3, MediaTransportApplication,
     MediaTransportSessionAgent, NetworkApplication, NetworkInterface, SubscriptionManager, Switch,
     TimeSource, Worker,
 };
-use crate::device::{Inner, SessionId, Subscriber, Subscription};
-use crate::object::{Object, Root};
+use crate::device::{Inner, Subscriber, Subscription};
+use crate::object::{Access, Object, Root};
 use crate::slots::{Property, Reply};
 use crate::types::{
     ActionObjectSearchResult, ActionObjectSearchResultFlags as Flags, BlockMember, ClassID, Event,
@@ -31,7 +32,7 @@ const DONE: Answer = Ok(Reply {
 /// Answers `method`, given as its level and index, or `None` if the library cannot.
 pub(crate) fn answer(
     device: &Rc<Inner>,
-    session: SessionId,
+    controller: &Controller,
     object: &dyn Object,
     method: (u16, u16),
     parameters: Parameters<'_>,
@@ -81,7 +82,7 @@ pub(crate) fn answer(
         return position(switch, method, parameters);
     }
     if let Some(manager) = object.cast::<SubscriptionManager>() {
-        return subscribe(device, session, manager, method, parameters);
+        return subscribe(device, controller, manager, method, parameters);
     }
     None
 }
@@ -489,9 +490,14 @@ fn search(
     })
 }
 
+/// Whether a method only adds or removes a subscription of the controller's own.
+pub(crate) fn is_subscribing(object: &dyn Object, method: (u16, u16)) -> bool {
+    object.cast::<SubscriptionManager>().is_some() && matches!(method, (3, 1 | 2 | 5 | 6 | 8..=11))
+}
+
 fn subscribe(
     device: &Inner,
-    session: SessionId,
+    controller: &Controller,
     manager: &SubscriptionManager,
     method: (u16, u16),
     parameters: Parameters<'_>,
@@ -500,7 +506,7 @@ fn subscribe(
     let changed = Root::PROPERTY_CHANGED;
     let ev1 = |method, context| Subscriber::Ev1 { method, context };
     let new = |event: EventID, property, subscriber| Subscription {
-        session,
+        session: controller.session,
         event,
         property,
         subscriber,
@@ -530,6 +536,7 @@ fn subscribe(
             )| {
                 add(
                     device,
+                    controller,
                     event.emitter_ono,
                     new(event.event_id, None, ev1(method, context)),
                     mode,
@@ -568,6 +575,7 @@ fn subscribe(
             )| {
                 add(
                     device,
+                    controller,
                     emitter,
                     new(changed, Some(property), ev1(method, context)),
                     mode,
@@ -591,6 +599,7 @@ fn subscribe(
         (3, 8) => read_ev2().and_then(|(event, mode)| {
             add(
                 device,
+                controller,
                 event.emitter_ono,
                 new(event.event_id, None, Subscriber::Ev2),
                 mode,
@@ -606,6 +615,7 @@ fn subscribe(
         (3, 10) => read_property_ev2().and_then(|(emitter, property, mode)| {
             add(
                 device,
+                controller,
                 emitter,
                 new(changed, Some(property), Subscriber::Ev2),
                 mode,
@@ -624,6 +634,7 @@ fn subscribe(
 
 fn add(
     device: &Inner,
+    controller: &Controller,
     emitter: ONo,
     subscription: Subscription,
     mode: NotificationDeliveryMode,
@@ -636,9 +647,8 @@ fn add(
     {
         return Err(Status::ParameterOutOfRange);
     }
-    if device.object(emitter).is_none() {
-        return Err(Status::BadONo);
-    }
+    let object = device.object(emitter).ok_or(Status::BadONo)?;
+    device.check_access(controller, &*object, None, Access::Read)?;
     // a controller that has gone would never be forgotten
     if !device.is_open(subscription.session) {
         return Err(Status::InvalidRequest);

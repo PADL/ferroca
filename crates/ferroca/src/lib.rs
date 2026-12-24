@@ -32,6 +32,7 @@ extern crate std;
 #[macro_use]
 mod macros;
 
+mod access;
 pub mod aes67;
 mod behaviour;
 pub mod classes;
@@ -48,6 +49,7 @@ mod sync;
 pub mod types;
 pub mod wire;
 
+pub use access::Request;
 pub use device::{AddError, Config, Device};
 pub use object::{Access, Action, Class, Object, Slot, SlotRef};
 pub use session::{Clock, Datagrams, ServeError};

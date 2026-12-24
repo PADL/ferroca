@@ -52,11 +52,39 @@ class Device(network.Device):
             return True
         assert soon(is_connected, 15), "it does not answer"
 
+    def modes(self):
+        """The rates of the streams of sound: the input's and the output's."""
+        rates = []
+        for endpoint in 1, 1001:
+            reader = self.controller.call(4097, (3, 22), 1, struct.pack(">I", endpoint))[1]
+            reader.take("I")
+            reader.blob()
+            reader.take("B")
+            reader.blob()
+            for _ in range(2):  # networks, and modes that it can have
+                for _ in range(reader.take("H")):
+                    reader.take("H")
+            reader.take("IB")
+            for _ in range(reader.take("H")):
+                reader.take("HBH")
+            reader.take("fB")
+            reader.blob()
+            rates.append(reader.take("f"))
+        return tuple(rates)
+
+    def set_mode(self, endpoint, rate, channels=2):
+        mode = struct.pack(">BH9sfHf", 2, 9, b"audio/L32", rate, channels, 125e-6)
+        return self.controller.call(4097, (3, 29), 2, struct.pack(">I", endpoint) + mode)[0]
+
+    def try_to_bind(self, stream, other):
+        session = stream + 1
+        talker = struct.pack(">HQH", 10, other.port.entity, stream)
+        return self.controller.call(SESSIONS, (3, 14), 4, struct.pack(">III", session, 1, session) + talker)[0]
+
     def bind(self, stream, other):
         """Connects an input to the same of another's outputs, over OCA."""
         session = stream + 1
-        talker = struct.pack(">HQH", 10, other.port.entity, stream)
-        configured = self.controller.call(SESSIONS, (3, 14), 4, struct.pack(">III", session, 1, session) + talker)[0]
+        configured = self.try_to_bind(stream, other)
         started = self.controller.call(SESSIONS, (3, 8), 2, struct.pack(">IB", session, 1))[0]
         check(f"device {self.number}'s input {session} can be connected to device {other.number}",
               (configured, started) == (OK, OK), (configured, started))

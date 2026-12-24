@@ -1,12 +1,13 @@
 //! The device: its objects, who has subscribed to them, and the carrying out of commands.
 
+use crate::access::{AccessHook, Controller, Request};
 use crate::behaviour;
 use crate::classes::{
     Agent, Block, CounterNotifier, DeviceManager, Manager, NetworkApplication, NetworkInterface,
     NetworkManager, Root, SubscriptionManager, Worker,
 };
 use crate::counters::{self, Counting};
-use crate::object::{Emitter, Object};
+use crate::object::{Access, Emitter, Object};
 use crate::slots::Reply;
 use crate::sync::{Signal, Ticket};
 use crate::types::{
@@ -182,6 +183,7 @@ pub struct Inner {
     /// What has changed while notifications are disabled.
     pub(crate) unannounced: RefCell<BTreeSet<ONo>>,
     pub(crate) counting: Counting,
+    pub(crate) access_hook: RefCell<Option<AccessHook>>,
     root: Rc<Block>,
     device_manager: Rc<DeviceManager>,
     pub(crate) subscription_manager: Rc<SubscriptionManager>,
@@ -217,6 +219,7 @@ impl Device {
             subscriptions: RefCell::default(),
             unannounced: RefCell::default(),
             counting: Counting::default(),
+            access_hook: RefCell::default(),
             root: Rc::new(Block::new("")),
             device_manager: Rc::new(DeviceManager::new("Device Manager")),
             subscription_manager: Rc::new(SubscriptionManager::new("Subscription Manager")),
@@ -235,6 +238,31 @@ impl Device {
         inner.add_manager(inner.subscription_manager.clone());
         inner.add_manager(inner.network_manager.clone());
         device
+    }
+
+    /// Has `check` allow or refuse, usually with [`Status::PermissionDenied`], whatever a controller
+    /// asks to do, before anything is done. Without one every controller may do everything.
+    ///
+    /// A subscription is to read its emitter, and is only checked when it is made. What an object
+    /// says of others is not hidden: a block still lists members that a controller may not read.
+    ///
+    /// ```
+    /// use ferroca::{Access, Device, Status};
+    /// use std::net::SocketAddr;
+    ///
+    /// let device = Device::new();
+    /// // others on the network may look, but not touch
+    /// device.on_access(|request| {
+    ///     let address = request.controller::<SocketAddr>();
+    ///     let is_local = address.is_some_and(|address| address.ip().is_loopback());
+    ///     match request.access {
+    ///         Access::Write if !is_local => Err(Status::PermissionDenied),
+    ///         _ => Ok(()),
+    ///     }
+    /// });
+    /// ```
+    pub fn on_access(&self, check: impl Fn(&Request<'_>) -> Result<(), Status> + 'static) {
+        *self.0.access_hook.borrow_mut() = Some(AccessHook::new(check));
     }
 
     /// The block that holds all the others.
@@ -508,7 +536,7 @@ impl Inner {
     /// Carries out a command once those before it in the object's queue are done.
     pub(crate) async fn execute(
         self: &Rc<Self>,
-        session: SessionId,
+        controller: &Controller,
         command: &Command<'_>,
         ticket: Option<Ticket>,
     ) -> Result<Reply, Status> {
@@ -516,22 +544,34 @@ impl Inner {
             ticket.turn().await;
         }
         let object = self.object(command.target).ok_or(Status::BadONo)?;
-        let root = object.root();
+        let (root, session) = (object.root(), controller.session);
         let method = (command.method.def_level, command.method.method_index);
+        let check = |access| self.check_access(controller, &*object, Some(command.method), access);
         // what every object answers, whoever has locked it: a controller has to be able to
         // find out what it is and that it is locked
         if method.0 == 1 {
+            check(match method.1 {
+                3 | 4 | 6 => Access::Write,
+                _ => Access::Read,
+            })?;
             command.parameters.read::<()>(0)?;
             return self.answer_root(session, &*object, method.1);
         }
         let found = object.slot(method.0, method.1).ok_or(Status::BadMethod)?;
+        // which is to read another object, and is checked when that is known
+        let is_subscribing =
+            !found.slot.is_implemented() && behaviour::is_subscribing(&*object, method);
+        if !is_subscribing {
+            check(found.action.access())?;
+        }
         // locking the device manager locks the whole device
         for locked in [self.device_manager.root(), root] {
             locked.check_lock(session, found.action.access())?;
         }
+        self.recount_before(&*object, method);
         if !found.slot.is_implemented()
             && let Some(answer) =
-                behaviour::answer(self, session, &*object, method, command.parameters)
+                behaviour::answer(self, controller, &*object, method, command.parameters)
         {
             return answer;
         }

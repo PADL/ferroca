@@ -1,22 +1,28 @@
 #include "avb.h"
 
-#include "streams.h"
+#include "audio.h"
+#include "model.hpp"
 
 #include "statusbar/atdecc/atdecc_milan_acmp_sink.hpp"
 #include "statusbar/atdecc/atdecc_milan_acmp_talker.hpp"
 #include "statusbar/gptp/gptp_slave_port.hpp"
 #include "statusbar/ieee/ieee_protocols.hpp"
 #include "statusbar/nanoavb/nanoavb_adp.hpp"
+#include "statusbar/nanoavb/nanoavb_aem_descriptor_storage_handler.hpp"
+#include "statusbar/nanoavb/nanoavb_entity.hpp"
 #include "statusbar/nanoavb/nanoavb_srp.hpp"
 
 #include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstring>
+#include <limits>
 #include <optional>
 #include <random>
 #include <span>
+#include <string_view>
 #include <utility>
+#include <vector>
 
 namespace {
 
@@ -59,22 +65,6 @@ auto stream_id(Eui64 const& id) -> StreamId
     return std::bit_cast<StreamId>(id);
 }
 
-auto describe(Eui64 const& entity) -> aem::DescriptorEntity
-{
-    aem::DescriptorEntity descriptor{};
-    descriptor.entity_id = entity;
-    // not AEM_SUPPORTED: nothing here answers AECP, as OCA is how it is controlled
-    descriptor.entity_capabilities =
-        entity_capabilities::CLASS_A_SUPPORTED | (HAS_CLOCK ? entity_capabilities::GPTP_SUPPORTED : 0U);
-    descriptor.talker_stream_sources = OUTPUTS;
-    descriptor.talker_capabilities =
-        talker_capabilities::IMPLEMENTED | talker_capabilities::AUDIO_SOURCE | talker_capabilities::MEDIA_CLOCK_SOURCE;
-    descriptor.listener_stream_sinks = INPUTS;
-    descriptor.listener_capabilities =
-        listener_capabilities::IMPLEMENTED | listener_capabilities::AUDIO_SINK | listener_capabilities::MEDIA_CLOCK_SINK;
-    return descriptor;
-}
-
 auto clock_ops() -> gptp::GptpClockOps
 {
     if constexpr (HAS_CLOCK) {
@@ -109,11 +99,14 @@ auto clock_config(Eui64 const& id) -> gptp::GptpConfig
 class Entity
 {
   public:
-    explicit Entity(Eui48 const& mac)
+    Entity(Eui48 const& mac, aem::DescriptorEntity const& descriptor)
         : mac_{mac}
-        , id_{mac.to_modified_eui64()}
+        , id_{descriptor.entity_id}
         , random_{static_cast<uint32_t>(id_.to_uint64())}
-        , advertiser_{describe(id_)}
+        , advertiser_{descriptor}
+        , descriptors_{make_model(descriptor, mac)}
+        , model_{*aem::DescriptorStorage::create(descriptors_)}
+        , aem_{model_}
         , msrp_{srp::msrp::MsrpConfig{}}
         , mvrp_{srp::mvrp::MvrpConfig{}}
     {
@@ -187,6 +180,7 @@ class Entity
         if constexpr (HAS_CLOCK) {
             clock_.emplace(clock_config(id_), clock_ops());
         }
+        answer_controllers();
     }
 
     [[nodiscard]] auto id() const -> uint64_t { return id_.to_uint64(); }
@@ -238,7 +232,7 @@ class Entity
                 mvrp_.receive_packet(payload, now);
                 break;
             case ieee::protocols::ETHERTYPE_AVTP:
-                receive_avtp(payload, now);
+                receive_avtp(from, payload, now);
                 break;
             case ieee::protocols::ETHERTYPE_GPTP:
                 if (clock_) {
@@ -260,6 +254,11 @@ class Entity
         for (auto& input : inputs_) {
             input.tick(now);
         }
+        aem_.tick(now);
+        tell_controllers();
+        if (std::exchange(is_declared_anew_, false) && is_up_) {
+            declare(now);
+        }
         advertiser_.tick(now);
         msrp_.tick(now);
         mvrp_.tick(now);
@@ -280,14 +279,46 @@ class Entity
         return ask(input, {}, ACMP_MESSAGE_TYPE_DISCONNECT_RX_COMMAND, now);
     }
 
-    void set_started(uint16_t const input, bool const started) { (void)inputs_[input].set_streaming_wait(!started); }
-
-    void set_rate(uint32_t const rate, TimePoint const now)
+    auto set_started(uint16_t const input, bool const started) -> uint8_t
     {
-        frame_sizes_[STREAM_AUDIO] = static_cast<uint16_t>(STREAM_AUDIO_SIZE(rate));
-        if (is_up_) {
-            declare(now);
+        if (auto const refusal = aem_.local_change_refusal()) {
+            return *refusal;
         }
+        (void)inputs_[input].set_streaming_wait(!started);
+        return AEM_STATUS_SUCCESS;
+    }
+
+    auto set_rate(uint32_t const rate, TimePoint const now) -> uint8_t
+    {
+        return change(AEM_COMMAND_SET_SAMPLING_RATE,
+                      aem::AemSamplingRatePayload{
+                          .descriptor_type = aem::DESCRIPTOR_AUDIO_UNIT, .descriptor_index = 0, .sampling_rate = rate},
+                      now);
+    }
+
+    auto set_stream_rate(uint16_t const type, uint16_t const index, uint32_t const rate, TimePoint const now) -> uint8_t
+    {
+        if (is_stream_running(type, index)) {
+            return AEM_STATUS_STREAM_IS_RUNNING;
+        }
+        aem::AemStreamFormatPayload payload{.descriptor_type = type, .descriptor_index = index};
+        payload.stream_format = std::bit_cast<decltype(payload.stream_format)>(avtp::stream_format_bytes(sound_format(rate)));
+        return change(AEM_COMMAND_SET_STREAM_FORMAT, payload, now);
+    }
+
+    [[nodiscard]] auto rate() -> uint32_t
+    {
+        return model_.current_sampling_rate(descriptor(aem::DESCRIPTOR_AUDIO_UNIT, 0)).value_or(0);
+    }
+
+    [[nodiscard]] auto stream_rate(uint16_t const type, uint16_t const index) -> uint32_t
+    {
+        return sampling_rate(format(type, index).to_uint64());
+    }
+
+    [[nodiscard]] auto is_clock_input_used() const -> bool
+    {
+        return model_.current_clock_source(descriptor(aem::DESCRIPTOR_CLOCK_DOMAIN, 0)) == CLOCK_SOURCE_INPUT;
     }
 
     [[nodiscard]] auto input(uint16_t const index) const -> avb_input
@@ -325,7 +356,9 @@ class Entity
 
     [[nodiscard]] auto is_output_wanted(uint16_t const index) const -> bool
     {
-        return is_up_ && is_output_wanted_[index];
+        // one that is to be declared anew has room on the network only for what it was
+        return is_up_ && is_output_wanted_[index] && !is_declared_anew_ &&
+            !msrp_.talker_held(stream_id(outputs_[index].stream_id));
     }
 
     [[nodiscard]] auto time_state() const -> avb_time
@@ -343,6 +376,190 @@ class Entity
     }
 
   private:
+    static auto descriptor(uint16_t const type, uint16_t const index) -> nanoavb::DescriptorRef
+    {
+        return {.configuration_index = 0, .descriptor_type = type, .descriptor_index = index};
+    }
+
+    [[nodiscard]] auto format(uint16_t const type, uint16_t const index) -> Eui64
+    {
+        return model_.current_stream_format(descriptor(type, index)).value_or(Eui64{});
+    }
+
+    /// Has AVDECC controllers read what there is, change what can be, and know how streams are.
+    void answer_controllers()
+    {
+        using Handler = nanoavb::AemCommandHandler;
+        aem_.set_entity_id(id_);
+        aem_.set_profile(Handler::Profile::milan13);
+        aem_.set_milan_info(Handler::MilanInfo{});
+        aem_.set_counters_notification_hold(true);
+        aem_.set_send_response([this](Eui48 const& to, std::span<uint8_t const> const response) {
+            return send(to, ieee::protocols::ETHERTYPE_AVTP, response);
+        });
+        aem_.set_stream_running([this](uint16_t const type, uint16_t const index) { return is_stream_running(type, index); });
+        aem_.set_get_stream_info([this](uint16_t const type, uint16_t const index, aem::AemStreamInfoPayload& info) {
+            return is_stream(type, index) && (info = stream_info(type, index), true);
+        });
+        aem_.set_get_counters([](uint16_t const type, uint16_t const index, uint32_t& valid, std::array<uint32_t, 32>& counters) {
+            return is_stream(type, index) && (count(type, index, valid, counters), true);
+        });
+        aem_.set_get_avb_info([this](uint16_t const index, nanoavb::AvbInfo& info) {
+            return index == 0 && (info = avb_info(), true);
+        });
+
+        model_.set_on_sampling_rate_changed([](uint16_t, uint32_t const rate) {
+            return audio_set_rate(rate) == 0 ? AEM_STATUS_SUCCESS : AEM_STATUS_ENTITY_MISBEHAVING;
+        });
+        model_.set_on_stream_format_changed([this](uint16_t const type, uint16_t const index, uint64_t const format) {
+            if (type == aem::DESCRIPTOR_STREAM_OUTPUT && index == STREAM_AUDIO) {
+                frame_sizes_[index] = static_cast<uint16_t>(STREAM_AUDIO_SIZE(sampling_rate(format)));
+                is_declared_anew_ = true;
+            }
+            return AEM_STATUS_SUCCESS;
+        });
+        model_.set_on_streaming_changed([this](uint16_t const type, uint16_t const index, bool const is_started) {
+            if (type != aem::DESCRIPTOR_STREAM_INPUT) {
+                return AEM_STATUS_NOT_SUPPORTED;  // Milan's outputs cannot be stopped
+            }
+            (void)inputs_[index].set_streaming_wait(!is_started);
+            return AEM_STATUS_SUCCESS;
+        });
+    }
+
+    /// Does what an AVDECC controller's command would, and tells them.
+    template <typename Payload>
+    auto change(uint16_t const command, Payload const& payload, TimePoint const now) -> uint8_t
+    {
+        aem_.set_event_time(now);
+        return aem_.apply_local_descriptor_value(command, wire_bytes(payload));
+    }
+
+    template <typename Payload>
+    static auto wire_bytes(Payload const& payload) -> std::span<uint8_t const>
+    {
+        static_assert(sizeof(Payload) == Payload::LENGTH);
+        return {reinterpret_cast<uint8_t const*>(&payload), sizeof(payload)};
+    }
+
+    /// Tells the controllers that want to know what has become of streams since they were last told.
+    void tell_controllers()
+    {
+        if (aem_.unsolicited_registration_count() == 0) {
+            return;
+        }
+        for (uint16_t const type : {aem::DESCRIPTOR_STREAM_INPUT, aem::DESCRIPTOR_STREAM_OUTPUT}) {
+            for (uint16_t i = 0; i < STREAM_KINDS; ++i) {
+                auto& told = told_[type == aem::DESCRIPTOR_STREAM_OUTPUT][i];
+                if (auto const info = stream_info(type, i); std::exchange(told.info, info) != info) {
+                    (void)aem_.notify_stream_info_changed(type, i);
+                }
+                auto const state = stream_state_now(type, i);
+                if (auto const changes = state.starts + state.stops; std::exchange(told.changes, changes) != changes) {
+                    (void)aem_.notify_counters_changed(type, i);
+                }
+            }
+        }
+    }
+
+    static auto is_stream(uint16_t const type, uint16_t const index) -> bool
+    {
+        return (type == aem::DESCRIPTOR_STREAM_INPUT || type == aem::DESCRIPTOR_STREAM_OUTPUT) && index < STREAM_KINDS;
+    }
+
+    static auto stream_state_now(uint16_t const type, uint16_t const index) -> stream_state
+    {
+        return type == aem::DESCRIPTOR_STREAM_INPUT ? audio_get_input(index) : audio_get_output(index);
+    }
+
+    /// Whether a stream has to stay as it is.
+    [[nodiscard]] auto is_stream_running(uint16_t const type, uint16_t const index) const -> bool
+    {
+        if (!is_stream(type, index)) {
+            return false;
+        }
+        return type == aem::DESCRIPTOR_STREAM_INPUT ? inputs_[index].context().binding.has_value()
+                                                    : is_output_wanted(index) || audio_get_output(index).is_running;
+    }
+
+    [[nodiscard]] auto stream_info(uint16_t const type, uint16_t const index) -> aem::AemStreamInfoPayload
+    {
+        namespace flags = aem::stream_info_flags;
+        constexpr uint32_t KNOWN = flags::STREAM_ID_VALID | flags::STREAM_DEST_MAC_VALID | flags::STREAM_VLAN_ID_VALID;
+        aem::AemStreamInfoPayload info{.descriptor_type = type, .descriptor_index = index};
+        info.stream_format = std::bit_cast<decltype(info.stream_format)>(format(type, index));
+        uint32_t is = flags::STREAM_FORMAT_VALID;
+        avb_stream stream{};
+        if (type == aem::DESCRIPTOR_STREAM_OUTPUT) {
+            stream = output(index);
+            is |= KNOWN | flags::MSRP_ACC_LAT_VALID | (is_output_wanted(index) ? flags::CONNECTED : flags::NOT_REGISTERING_SRP);
+        } else if (auto const in = input(index); in.progress != AVB_UNBOUND) {
+            stream = in.stream;
+            is |= flags::BOUND | flags::FAST_CONNECT | flags::SAVED_STATE | (in.started ? 0U : flags::STREAMING_WAIT);
+            is |= stream.id != 0 ? KNOWN : 0U;
+            if (in.progress == AVB_RESERVED) {
+                is |= flags::MSRP_ACC_LAT_VALID;
+                info.msrp_accumulated_latency = in.latency;
+            } else if (in.failure_code != 0) {
+                is |= flags::SRP_REGISTRATION_FAILED | flags::MSRP_FAILURE_VALID;
+                info.msrp_failure_code = in.failure_code;
+                info.msrp_failure_bridge_id.from_uint64(in.failure_bridge);
+            } else {
+                is |= flags::NOT_REGISTERING_SRP;
+            }
+        }
+        info.stream_id.from_uint64(stream.id);
+        std::ranges::copy(stream.mac, info.stream_dest_mac.value.begin());
+        info.stream_vlan_id = stream.vlan;
+        info.flags = is;
+        return info;
+    }
+
+    /// In the places that IEEE 1722.1-2021 has for them.
+    static void count(uint16_t const type, uint16_t const index, uint32_t& valid, std::array<uint32_t, 32>& counters)
+    {
+        auto const state = stream_state_now(type, index);
+        auto const set = [&](size_t const place, uint64_t const value) {
+            valid |= 1U << place;
+            counters[place] = static_cast<uint32_t>(value);
+        };
+        set(0, state.starts);
+        set(1, state.stops);
+        if (type == aem::DESCRIPTOR_STREAM_OUTPUT) {
+            set(7, state.frames);
+            return;
+        }
+        set(2, state.interruptions);
+        set(3, state.gaps);
+        set(4, state.resets);
+        set(5, state.uncertain);
+        set(8, state.unsupported);
+        set(9, state.late);
+        set(10, state.early);
+        set(11, state.frames);
+    }
+
+    [[nodiscard]] auto avb_info() const -> nanoavb::AvbInfo
+    {
+        auto const time = time_state();
+        auto const domain = msrp_.domain();
+        nanoavb::AvbInfo info{};
+        info.gptp_grandmaster_id.from_uint64(time.grandmaster);
+        info.propagation_delay = static_cast<uint32_t>(std::clamp<int64_t>(time.link_delay, 0, std::numeric_limits<uint32_t>::max()));
+        info.gptp_domain_number = GPTP_DOMAIN;
+        info.flags = aem::avb_info_flags::SRP_ENABLED | (HAS_CLOCK ? aem::avb_info_flags::GPTP_ENABLED : 0U) |
+            (time.is_capable ? aem::avb_info_flags::AS_CAPABLE : 0U);
+        info.msrp_mappings.push_back({
+            .traffic_class = domain.sr_class_id, .priority = domain.sr_class_priority, .vlan_id = domain.sr_class_vid});
+        return info;
+    }
+
+    /// Whether an AVDECC controller has locked the entity, and so what another asks is refused.
+    [[nodiscard]] auto is_locked_out(Eui64 const& controller) const -> bool
+    {
+        return aem_.is_locked() && aem_.locking_controller() != controller;
+    }
+
     static auto match(MilanSrpParameters const& stream) -> nanoavb::TalkerMatch
     {
         return {.dest_address = stream.stream_dest_mac, .vlan_id = stream.stream_vlan_id};
@@ -384,13 +601,16 @@ class Entity
         command.listener_entity_id = id_;
         command.listener_unique_id = input;
         own_status_ = ACMP_STATUS_LISTENER_MISBEHAVING;
-        inputs_[input].on_command(command, false, now);
+        inputs_[input].on_command(command, is_locked_out(id_), now);
         return own_status_;
     }
 
-    void receive_avtp(std::span<uint8_t const> const payload, TimePoint const now)
+    void receive_avtp(Eui48 const& from, std::span<uint8_t const> const payload, TimePoint const now)
     {
-        if (payload.front() == AvtpSubtype::adp) {
+        if (payload.front() == AvtpSubtype::aecp) {
+            aem_.set_event_time(now);
+            (void)aem_.process_packet(from, payload, id_);
+        } else if (payload.front() == AvtpSubtype::adp) {
             auto const pdu = read<AdpDu>(payload, AdpDu::LENGTH);
             if (pdu && pdu->is_valid()) {
                 advertiser_.receive_adpdu(*pdu, now);
@@ -419,7 +639,7 @@ class Entity
             case ACMP_MESSAGE_TYPE_DISCONNECT_RX_COMMAND:
             case ACMP_MESSAGE_TYPE_GET_RX_STATE_COMMAND:
                 if (is_input) {
-                    inputs_[index].on_command(pdu, false, now);
+                    inputs_[index].on_command(pdu, is_locked_out(pdu.controller_entity_id), now);
                 } else {
                     (void)send(milan_unknown_sink_response(pdu));
                 }
@@ -496,6 +716,7 @@ class Entity
     std::array<bool, OUTPUTS> is_output_wanted_{};
     /// What a frame of each has in it.
     std::array<uint16_t, OUTPUTS> frame_sizes_{STREAM_AUDIO_SIZE(STREAM_FIRST_RATE), STREAM_CLOCK_SIZE};
+    bool is_declared_anew_{false};  ///< on the next tick, one of those having changed
     bool is_up_{false};
     /// The stream that each input's reservation is for.
     std::array<StreamId, INPUTS> attached_{};
@@ -510,17 +731,34 @@ class Entity
     nanoavb::NanoAvbAdpAdvertiser advertiser_;
     nanoavb::MsrpHandler<> msrp_;
     nanoavb::MvrpHandler mvrp_;
+    /// How AVDECC controllers were last told that a stream was.
+    struct Told
+    {
+        aem::AemStreamInfoPayload info{};
+        uint64_t changes{0};
+    };
+    std::array<std::array<Told, STREAM_KINDS>, 2> told_{};
+    std::vector<uint8_t> descriptors_;
+    /// What there is to read, and what of it has been changed: the rates that streams and the clock
+    /// have are here, whoever set them.
+    nanoavb::DescriptorStorageHandler model_;
+    nanoavb::AemCommandHandler aem_;
 };
 
 std::optional<Entity> entity;
 
+auto stream_type(bool const is_output) -> uint16_t
+{
+    return is_output ? aem::DESCRIPTOR_STREAM_OUTPUT : aem::DESCRIPTOR_STREAM_INPUT;
+}
+
 }  // namespace
 
-uint64_t avb_start(uint8_t const mac[6], int64_t const now)
+uint64_t avb_start(uint8_t const mac[6], char const* const name, int64_t const now)
 {
     Eui48 address;
     std::copy_n(mac, address.value.size(), address.value.begin());
-    entity.emplace(address).start(time(now));
+    entity.emplace(address, describe_entity(address, name)).start(time(now));
     return entity->id();
 }
 
@@ -554,14 +792,34 @@ uint8_t avb_unbind(uint16_t const input, int64_t const now)
     return entity->unbind(input, time(now));
 }
 
-void avb_set_started(uint16_t const input, bool const started)
+uint8_t avb_set_started(uint16_t const input, bool const started)
 {
-    entity->set_started(input, started);
+    return entity->set_started(input, started);
 }
 
-void avb_set_rate(uint32_t const rate, int64_t const now)
+uint8_t avb_set_rate(uint32_t const rate, int64_t const now)
 {
-    entity->set_rate(rate, time(now));
+    return entity->set_rate(rate, time(now));
+}
+
+uint8_t avb_set_stream_rate(bool const is_output, uint16_t const index, uint32_t const rate, int64_t const now)
+{
+    return entity->set_stream_rate(stream_type(is_output), index, rate, time(now));
+}
+
+uint32_t avb_get_rate()
+{
+    return entity->rate();
+}
+
+uint32_t avb_get_stream_rate(bool const is_output, uint16_t const index)
+{
+    return entity->stream_rate(stream_type(is_output), index);
+}
+
+bool avb_is_clock_input_used()
+{
+    return entity->is_clock_input_used();
 }
 
 avb_input avb_get_input(uint16_t const input)

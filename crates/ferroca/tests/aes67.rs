@@ -981,3 +981,89 @@ fn an_output_changes_its_sdp() {
         assert_eq!(data.active_sdp, "v=0 new");
     });
 }
+
+#[test]
+fn a_device_counts_only_when_somebody_wants_to_know() {
+    run(async {
+        const NOTIFIER: ONo = 5000;
+        const PERIOD: Duration = Duration::from_secs(10);
+        let (device, endpoints, _) = device();
+        let notifier = CounterNotifier::new("Notifier");
+        let notifier = device
+            .add_numbered(&device.root(), NOTIFIER, notifier)
+            .unwrap();
+        // how far the device has got, and how often it has been asked
+        let (frames, asked) = (Rc::new(Cell::new(7)), Rc::new(Cell::new(0)));
+        let (now, times) = (frames.clone(), asked.clone());
+        endpoints.on_count(move |endpoint| match endpoint {
+            Endpoint::Input(0) => {
+                times.set(times.get() + 1);
+                vec![(input_counter::FRAMES_RX, now.get())]
+            }
+            Endpoint::Input(_) => vec![],
+            Endpoint::Output(_) => vec![(output_counter::FRAMES_TX, 1)],
+        });
+        let mut controller = Controller::connect(&device);
+        let frames_rx = (INPUT, input_counter::FRAMES_RX.id);
+        async fn read(controller: &mut Controller, counter: (u32, u16)) -> u64 {
+            let read = controller.call(APPLICATION, (3, 36), 2, counter);
+            let counter: Counter = read.await.unwrap();
+            counter.value
+        }
+        assert_eq!(read(&mut controller, frames_rx).await, 7);
+        frames.set(9);
+        assert_eq!(read(&mut controller, frames_rx).await, 9);
+        let set: CounterSet = controller
+            .call(APPLICATION, (3, 35), 1, OUTPUT)
+            .await
+            .unwrap();
+        assert_eq!(set.counters[0].value, 1);
+        // what there was before a reset, though nobody saw it, is not there after
+        frames.set(20);
+        let reset: Result<(), _> = controller.call(APPLICATION, (3, 39), 2, frames_rx).await;
+        assert_eq!(reset, Ok(()));
+        frames.set(25);
+        let sets: BTreeMap<u32, CounterSet> =
+            controller.call(APPLICATION, (3, 34), 0, ()).await.unwrap();
+        assert_eq!(sets[&INPUT].counters[0].value, 5);
+        assert_eq!(sets.len(), 2, "one input counts nothing");
+        let so_far = asked.get();
+        assert_eq!(so_far, 5, "once each time");
+        tokio::time::sleep(PERIOD).await;
+        assert_eq!(asked.get(), so_far, "nobody has wanted to know");
+
+        // while one is to be told of each that comes, it is asked often enough for that
+        let filter = |period, count_delta| CounterNotifierFilterParameters {
+            period,
+            count_delta,
+            ..Default::default()
+        };
+        async fn last(controller: &mut Controller) -> Vec<u64> {
+            let last: Vec<CounterUpdate> = controller.call(NOTIFIER, (3, 1), 0, ()).await.unwrap();
+            last.iter().map(|update| update.value).collect()
+        }
+        notifier.filter_parameters.set(filter(0.0, 1));
+        let attachment = (frames_rx.0, frames_rx.1, NOTIFIER);
+        let attached: Result<(), _> = controller.call(APPLICATION, (3, 37), 3, attachment).await;
+        assert_eq!(attached, Ok(()));
+        frames.set(26);
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert_eq!(last(&mut controller).await, [6]);
+        // or only every so often, if that is what is wanted
+        notifier
+            .filter_parameters
+            .set(filter(PERIOD.as_secs_f32(), 0));
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let so_far = asked.get();
+        frames.set(30);
+        tokio::time::sleep(3 * PERIOD).await;
+        assert_eq!(last(&mut controller).await, [10]);
+        assert_eq!(asked.get(), so_far + 3);
+
+        let detached: Result<(), _> = controller.call(APPLICATION, (3, 38), 3, attachment).await;
+        assert_eq!(detached, Ok(()));
+        let so_far = asked.get();
+        tokio::time::sleep(PERIOD).await;
+        assert_eq!(asked.get(), so_far);
+    });
+}

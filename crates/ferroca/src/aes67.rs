@@ -3,7 +3,7 @@
 //! [`Endpoints`] are a device's AES67 streams as controllers see them. A controller gives an
 //! endpoint the SDP of a stream, and then has it connect and start; [`Streams`], which the
 //! device supplies, does so. The device says how that goes with [`Endpoints::set_error`],
-//! [`Endpoints::halt`] and [`Endpoints::set_counters`].
+//! [`Endpoints::halt`] and [`Endpoints::on_count`].
 //!
 //! Two more things are optional: a [`Registry`] of the streams that the device knows of, for
 //! controllers to choose from, and a [`Clock`] that says how it keeps to PTP.
@@ -295,7 +295,12 @@ impl Endpoints {
 
     /// Says that the clock's rate is another, and so each endpoint's.
     pub fn set_sampling_rate(&self, rate: Frequency) {
-        cm4::set_sampling_rate(&self.application, rate);
+        let changed = PropertyChangeType::CurrentChanged;
+        self.application.endpoints.update(changed, |all| {
+            for endpoint in all {
+                endpoint.current_stream_mode.sampling_rate = rate;
+            }
+        });
     }
 
     /// Says that the SDP of a connected output is no longer what it was, as when its clock
@@ -337,10 +342,17 @@ impl Endpoints {
         statuses.get(&endpoint.id()).cloned()
     }
 
-    /// Says what an endpoint has counted since the device started: always the same kinds, and
-    /// what it cannot count left out. Controllers see how much that is since they reset it.
-    /// They are told of it only as the [`CounterNotifier`](crate::classes::CounterNotifier)s
-    /// that they attach have it, of which the device adds as many as it likes.
+    /// Has `count` say what an endpoint has counted since the device started: always the same
+    /// kinds, and what it cannot count left out. It is only asked when a controller wants to know,
+    /// or has attached a [`CounterNotifier`](crate::classes::CounterNotifier) that does, and is to
+    /// answer at once. Controllers see how much it is since they reset it, and are told of it only
+    /// as their notifiers have it, of which the device adds as many as it likes.
+    pub fn on_count(&self, count: impl Fn(Endpoint) -> Vec<(CounterKind, u64)> + 'static) {
+        cm4::on_count(&self.application, &self.last_counts, count);
+    }
+
+    /// Says what an endpoint has counted, as [`on_count`](Self::on_count) has it, for a device that
+    /// cannot say at once when it is asked.
     pub fn set_counters(&self, endpoint: Endpoint, counts: &[(CounterKind, u64)]) {
         cm4::set_counters(&self.application, &self.last_counts, endpoint, counts);
     }
