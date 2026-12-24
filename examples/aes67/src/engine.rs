@@ -1,10 +1,12 @@
 //! The audio engine, as `cpp/engine.h` has it. This is the only unsafe code.
 
+use ferroca::aes67::{Flow, l24};
 use std::ffi::{CStr, CString, c_char};
 use std::fmt;
 use std::mem::MaybeUninit;
 use std::net::Ipv4Addr;
 use std::ptr::{self, NonNull};
+use std::time::Duration;
 
 const TEXT: usize = 256;
 
@@ -32,19 +34,31 @@ struct RawConfig {
     is_tone: bool,
 }
 
-/// How a stream goes over the network: see `cpp/engine.h`.
 #[repr(C)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Flow {
-    pub source: [u8; 4],
-    pub destination: [u8; 4],
-    pub sample_rate: u32,
-    pub frames_per_packet: u32,
-    pub timestamp_offset: u32,
-    pub destination_port: u16,
-    pub channels: u16,
-    pub time_to_live: u8,
-    pub payload_type: u8,
+#[derive(Clone, Copy)]
+struct RawFlow {
+    encoding: *const c_char,
+    source: [u8; 4],
+    destination: [u8; 4],
+    sample_rate: u32,
+    frames_per_packet: u32,
+    timestamp_offset: u32,
+    destination_port: u16,
+    channels: u16,
+    time_to_live: u8,
+    payload_type: u8,
+}
+
+#[repr(C)]
+struct RawSource {
+    session: *const c_char,
+    name: *const c_char,
+    sdp: *const c_char,
+    heard_at: u64,
+    flow: RawFlow,
+    origin: [u8; 4],
+    index: u16,
+    count: u16,
 }
 
 /// What has happened to a stream: see `cpp/engine.h`.
@@ -69,6 +83,10 @@ unsafe extern "C" {
     fn engine_close(engine: *mut RawEngine);
     fn engine_is_realtime(engine: *const RawEngine) -> bool;
     fn engine_recorded_from(engine: *const RawEngine) -> u64;
+    fn engine_knows_tai() -> bool;
+    fn engine_set_grandmaster(engine: *mut RawEngine, identity: *const u8, domain: u8);
+    fn engine_poll(engine: *mut RawEngine);
+    fn engine_next_source(engine: *mut RawEngine, source: *mut RawSource) -> bool;
     fn engine_get_address(engine: *const RawEngine, address: *mut u8, prefix: *mut u8);
     fn engine_configure(
         engine: *mut RawEngine,
@@ -77,13 +95,73 @@ unsafe extern "C" {
         length: usize,
         text: *mut c_char,
     ) -> i32;
-    fn engine_get_flow(engine: *const RawEngine, end: End, flow: *mut Flow) -> bool;
+    fn engine_get_flow(engine: *const RawEngine, end: End, flow: *mut RawFlow) -> bool;
     fn engine_clear(engine: *mut RawEngine, end: End);
     fn engine_connect(engine: *mut RawEngine, end: End, text: *mut c_char) -> i32;
     fn engine_set_started(engine: *mut RawEngine, end: End, is_started: bool) -> i32;
     fn engine_disconnect(engine: *mut RawEngine, end: End);
     fn engine_get_status(engine: *mut RawEngine, end: End) -> Status;
     fn engine_get_sdp(engine: *const RawEngine, sdp: *mut c_char, size: usize) -> usize;
+}
+
+/// What has been heard by SAP of another device's session, or this one's.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Heard {
+    /// One of its streams, new or changed.
+    Stream(Stream),
+    /// The session is no longer there.
+    Gone { session: String },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Stream {
+    /// The same for as long as the session is there, whatever changes in it.
+    pub session: String,
+    /// Its name, which others may have too.
+    pub name: String,
+    /// Which of the session's streams this is, and how many it has now.
+    pub index: u16,
+    pub count: u16,
+    pub flow: Flow,
+    /// Of this stream alone.
+    pub sdp: String,
+    /// Who said so.
+    pub origin: Ipv4Addr,
+    /// By TAI, since 1970.
+    pub heard_at: Duration,
+}
+
+/// Whether the system knows how far TAI is from UTC, without which its time is not PTP's.
+pub fn knows_tai() -> bool {
+    unsafe { engine_knows_tai() }
+}
+
+/// SAFETY: `s` is a string that ends with NUL.
+unsafe fn text(s: *const c_char) -> String {
+    let s = unsafe { CStr::from_ptr(s) };
+    s.to_string_lossy().into_owned()
+}
+
+impl RawFlow {
+    /// SAFETY: this is as the engine filled it in, whose encoding is a constant.
+    unsafe fn read(&self) -> Flow {
+        let mut mode = l24(
+            self.sample_rate as f32,
+            self.channels,
+            self.frames_per_packet as f32 / self.sample_rate as f32,
+        );
+        mode.encoding_type = format!("audio/{}", unsafe { text(self.encoding) });
+        Flow {
+            mode,
+            source: self.source.into(),
+            source_port: 0,
+            destination: self.destination.into(),
+            destination_port: self.destination_port,
+            time_to_live: self.time_to_live,
+            payload_type: self.payload_type,
+            timestamp_offset: self.timestamp_offset,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -195,8 +273,48 @@ impl Engine {
         (address.into(), prefix)
     }
 
-    /// Checks and remembers an SDP, whose first stream is the one meant, opening nothing. If it is refused, nothing changes;
-    /// otherwise a connected stream is disconnected.
+    /// Has the output's SDP name the PTP clock that this follows, and its domain.
+    pub fn set_grandmaster(&self, grandmaster: Option<([u8; 8], u8)>) {
+        let identity = grandmaster.as_ref();
+        let identity = identity.map_or(ptr::null(), |(identity, _)| identity.as_ptr());
+        let domain = grandmaster.map_or(0, |(_, domain)| domain);
+        unsafe { engine_set_grandmaster(self.0.as_ptr(), identity, domain) }
+    }
+
+    /// Announces the connected output by SAP when that is due, and returns what has been heard
+    /// of others. To be called several times a second.
+    pub fn poll(&self) -> Vec<Heard> {
+        unsafe { engine_poll(self.0.as_ptr()) }
+        let mut heard = Vec::new();
+        loop {
+            let mut source = MaybeUninit::<RawSource>::uninit();
+            // it is filled in if there is one, with strings that are there until the next
+            heard.push(unsafe {
+                if !engine_next_source(self.0.as_ptr(), source.as_mut_ptr()) {
+                    return heard;
+                }
+                let source = source.assume_init();
+                let session = text(source.session);
+                if source.count == 0 {
+                    Heard::Gone { session }
+                } else {
+                    Heard::Stream(Stream {
+                        session,
+                        name: text(source.name),
+                        index: source.index,
+                        count: source.count,
+                        flow: source.flow.read(),
+                        sdp: text(source.sdp),
+                        origin: source.origin.into(),
+                        heard_at: Duration::from_nanos(source.heard_at),
+                    })
+                }
+            });
+        }
+    }
+
+    /// Checks and remembers an SDP, whose first stream is the one meant, opening nothing. If
+    /// it is refused, nothing changes; otherwise a connected stream is disconnected.
     pub fn configure(&self, end: End, sdp: &str) -> Result<(), Error> {
         check(|text| unsafe {
             engine_configure(self.0.as_ptr(), end, sdp.as_ptr().cast(), sdp.len(), text)
@@ -205,10 +323,11 @@ impl Engine {
 
     /// What it was configured with: the output is, to begin with.
     pub fn flow(&self, end: End) -> Option<Flow> {
-        let mut flow = MaybeUninit::uninit();
+        let mut flow = MaybeUninit::<RawFlow>::uninit();
         // it is filled in if there is one
         unsafe {
-            engine_get_flow(self.0.as_ptr(), end, flow.as_mut_ptr()).then(|| flow.assume_init())
+            engine_get_flow(self.0.as_ptr(), end, flow.as_mut_ptr())
+                .then(|| flow.assume_init().read())
         }
     }
 

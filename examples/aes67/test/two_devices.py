@@ -9,17 +9,18 @@ that they send say which they are, so one that is lost, repeated, late or in the
 shows. The two share this machine's clock, as PTP would have two machines do.
 """
 
-import array, os, re, signal, socket, struct, subprocess, sys, tempfile, time
+import array, os, re, signal, socket, struct, subprocess, sys, tempfile, threading, time
 
 RATE, CHANNELS = 48000, 2
 LINK_OFFSET = 20  # ms: generous, as the machine may be busy
-STREAMS = 4097  # the media transport application
+STREAMS, REGISTRY, PTP = 4097, 4098, 4099
 INPUT, OUTPUT = 1, 1001
 SET_READY, CONNECT, CONNECT_AND_START, DISCONNECT, STOP_AND_DISCONNECT, START, STOP = range(1, 8)
 NOT_READY, READY, CONNECTED, RUNNING = range(1, 5)
 OK, BAD_FORMAT, PARAMETER_ERROR, INVALID_REQUEST = 0, 4, 6, 9
 LOCKED, UNLOCKED, INTERRUPTED, GAPS, UNSUPPORTED, LATE, EARLY, RECEIVED = 1, 2, 3, 4, 9, 10, 11, 12
 BY_ORDINAL = 1
+UNSYNCHRONIZED, SYNCHRONIZING, SYNCHRONIZED = 1, 2, 3
 failures = 0
 
 
@@ -56,6 +57,30 @@ class Reader:
         length = self.take("H")
         data, self.data = self.data[:length], self.data[length:]
         return data
+
+
+class Ptp4l(threading.Thread):
+    """Says what ptp4l would, of a clock with one port."""
+
+    UNCALIBRATED, SLAVE = 8, 9
+
+    def __init__(self, path, grandmaster):
+        super().__init__(daemon=True)
+        self.grandmaster, self.state = grandmaster, self.UNCALIBRATED
+        self.socket = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+        self.socket.bind(path)
+        self.start()
+
+    def run(self):
+        while True:
+            message, sender = self.socket.recvfrom(1500)
+            data = {
+                0x2000: bytes([0, 0, 0, 1]) + bytes(6) + b"\x02\x00\x00\xff\xfe\x00\x00\x01" + bytes(2),
+                0x2002: bytes(24) + self.grandmaster,
+                0x2004: bytes(10) + bytes([self.state]) + bytes(15),
+            }[struct.unpack_from(">H", message, 52)[0]]
+            if message[4] == 0:  # its domain
+                self.socket.sendto(message[:46] + b"\2" + message[47:] + data, sender)
 
 
 class Controller:
@@ -121,12 +146,14 @@ class Device:
     def __init__(self, number, program, folder, inside=()):
         self.number, self.inside = number, list(inside)
         self.recording = f"{folder}/{number}.raw"
+        self.ptp4l = f"{folder}/ptp4l{number}"
+        self.name = ["desk", "stage"][number - 1]
         self.group = f"239.69.70.{number}"
         for command in ("ip link set lo up", f"ip address add 192.0.2.{number}/24 dev cable{number}",
                         f"ip link set cable{number} up"):
             subprocess.run(self.inside + command.split(), check=True)
         self.process = subprocess.Popen(
-            self.inside + [program, "--send-to", self.group, "--channels", str(CHANNELS), "--link-offset",
+            self.inside + [program, "--name", self.name, "--ptp4l", self.ptp4l, "--send-to", self.group, "--channels", str(CHANNELS), "--link-offset",
                            str(LINK_OFFSET), "--record", self.recording, f"cable{number}"],
             stdout=subprocess.PIPE, text=True)
         self.start = int(re.search(r"\d+", self.process.stdout.readline())[0])
@@ -157,6 +184,35 @@ class Device:
         data = self.controller.call(STREAMS, (3, 22), 1, struct.pack(">I", OUTPUT))[1].data
         start = data.find(b"v=0")
         return Reader(data[start - 2:]).blob().decode() if start >= 0 else ""
+
+    def sources(self):
+        """The SDP of each stream that it has heard of, by name."""
+        reader = self.controller.call(REGISTRY, (3, 1), 0)[1]
+        sources = {}
+        for _ in range(reader.take("H")):
+            name = reader.blob().decode()
+            for _ in range(reader.take("H")):
+                reader.take("B")
+                reader.blob()
+                reader.take("H")
+            reader.take("Bf")  # direction, and alignment level
+            reader.take("B")  # frame format, then the rest of the mode
+            reader.blob()
+            reader.take("fHf")
+            reader.take("BB")  # security, and how it is cast
+            reader.blob()
+            sources[name] = reader.blob().decode()
+            reader.take("B")  # which stream in the SDP, by what, and its SIP address
+            reader.blob()
+            reader.blob()
+            reader.blob()
+            reader.take("BQI")
+        return sources
+
+    def ptp(self):
+        """How it keeps to PTP, and what the clock is."""
+        status = self.controller.call(PTP, (3, 10), 0)[1].take("B")
+        return status, self.controller.call(PTP, (3, 4), 0)[1].blob().decode()
 
     def counters(self, endpoint=INPUT):
         reader = self.controller.call(STREAMS, (3, 35), 1, struct.pack(">I", endpoint))[1]
@@ -196,6 +252,16 @@ class Device:
         return runs
 
 
+def soon(is_so, seconds=3):
+    """Whether something is so before long."""
+    until = time.monotonic() + seconds
+    while not is_so():
+        if time.monotonic() > until:
+            return False
+        time.sleep(0.05)
+    return True
+
+
 def main(program):
     with tempfile.TemporaryDirectory() as folder:
         other = subprocess.Popen(["unshare", "-n", "sleep", "infinity"])
@@ -224,14 +290,20 @@ def run(one, two):
         device.do(OUTPUT, CONNECT)
     sdp = {device: device.sdp() for device in (one, two)}
     check("the SDP says where and what", all(line in sdp[one] for line in (
-        "c=IN IP4 239.69.70.1", "a=rtpmap:96 L24/48000/2", "a=ptime:1", "a=mediaclk:direct=0")), sdp[one])
+        "s=desk", "c=IN IP4 239.69.70.1", "a=ts-refclk:localmac=", "a=rtpmap:96 L24/48000/2", "a=ptime:1", "a=mediaclk:direct=0")), sdp[one])
+
+    # by SAP, each hears of both
+    everything = {"desk": sdp[one], "stage": sdp[two]}
+    for device in (one, two):
+        check(f"device {device.number} knows of both streams", soon(lambda: device.sources() == everything),
+              device.sources())
 
     # each to receive the other, whose stream is the second that one of them is told of
     session, media = sdp[two].split("m=", 1)
     film = "m=video 6000 RTP/AVP 98\r\nc=IN IP4 239.69.70.9/32\r\na=rtpmap:98 raw/90000\r\n"
     check("an SDP of two streams is refused", one.configure(INPUT, session + film + "m=" + media) == PARAMETER_ERROR)
     check("unless one is chosen", one.configure(INPUT, session + film + "m=" + media, BY_ORDINAL, "2") == OK)
-    check("an SDP is accepted", two.configure(INPUT, sdp[one]) == OK)
+    check("a stream that is known by name is accepted", two.configure(INPUT, two.sources()["desk"]) == OK)
     for device, sender in ((one, two), (two, one)):
         check("the group is not joined yet", not device.is_in(sender.group))
         device.do(INPUT, CONNECT)
@@ -262,6 +334,17 @@ def run(one, two):
         counters = device.counters()
         check(f"device {device.number} has lost nothing", device.state(INPUT) == (RUNNING, 0) and counters[LOCKED] == 1
               and not any(counters[bad] for bad in (UNLOCKED, INTERRUPTED, GAPS, UNSUPPORTED, LATE, EARLY)), counters)
+
+    # nor is a change of clock, which only the SDP shows
+    check("without ptp4l, it follows no clock", one.ptp() == (UNSYNCHRONIZED, ""), one.ptp())
+    ptp4l = Ptp4l(one.ptp4l, b"\x00\x1d\xc1\xff\xfe\x12\x34\x56")
+    clock = "ptp=IEEE1588-2008:00-1D-C1-FF-FE-12-34-56:0"
+    check("it asks ptp4l for its clock", soon(lambda: one.ptp() == (SYNCHRONIZING, clock)), one.ptp())
+    check("but does not name it until it is synchronized", one.sdp() == sdp[one], one.sdp())
+    ptp4l.state = Ptp4l.SLAVE
+    check("then its SDP does", soon(lambda: f"a=ts-refclk:{clock}\r\n" in one.sdp()), one.sdp())
+    check("and it says that it is synchronized", one.ptp() == (SYNCHRONIZED, clock), one.ptp())
+    check("and the other device hears of that", soon(lambda: two.sources()["desk"] == one.sdp()), two.sources())
 
     one.do(INPUT, STOP)
     check("stopped, it is still joined", one.state(INPUT)[0] == CONNECTED and one.is_in(two.group))
@@ -295,6 +378,7 @@ def run(one, two):
     check("no SDP forgets the stream", one.configure(INPUT, "") == OK and one.state(INPUT)[0] == NOT_READY)
     two.do(OUTPUT, DISCONNECT)
     check("an output that is not connected has no SDP", two.sdp() == "")
+    check("and is not announced", soon(lambda: list(one.sources()) == ["desk"]), one.sources())
 
     for device, seconds in ((one, (4, 1, 1, 1)), (two, (9,))):
         runs = device.close()

@@ -2,13 +2,15 @@
 
 One stream input and one output, on the AES67 stack in
 [statusbar-aes67](https://github.com/PADL/statusbar-aes67). It runs on Linux, needs neither root
-nor a sound card, and is connected with OCA, by SDP.
+nor a sound card, and is connected with OCA, by name or by SDP.
 
 - `src/main.rs` is the OCA device: `ferroca::aes67` does CM4, and has the engine do the rest.
+- `src/sources.rs` keeps the list of streams that are heard of by SAP, for controllers.
+- `src/ptp.rs` asks `ptp4l` which clock it follows.
 - `cpp/engine.cpp` puts the stack behind `cpp/engine.h`, with a thread for the audio.
 - `cpp/audio.cpp` makes the audio that is sent, and keeps what is received until it is played.
 - `src/engine.rs` is `cpp/engine.h` in Rust, and the only unsafe code.
-- `build.rs` compiles the engine and the 17 of statusbar's files that it needs.
+- `build.rs` compiles the engine and the 20 of statusbar's files that it needs.
 
 ## Build
 
@@ -47,12 +49,18 @@ one of them send:
 ocacli -h stage -c 'cd "AES67 Streams"' -c 'apply-endpoint-command Output connectAndStart'
 ```
 
-It prints its SDP. Save that to a file, `stage.sdp`, and have the other receive it:
+It announces that by SAP, and the other can then receive it by name:
 
 ```sh
-ocacli -h desk -c 'cd "AES67 Streams"' -c "connect-endpoint Input \"$(cat stage.sdp)\" true"
+ocacli -h desk -c 'cd "AES67 Stream Sources"' -c get-registry
+ocacli -h desk -c 'cd "AES67 Streams"' -c 'connect-endpoint Input stage true'
 ocacli -h desk -c 'cd "AES67 Streams"' -c get-endpoints -c 'get-endpoint-counters 1'
 ```
+
+Streams are announced as soon as they are connected, and then every 30 seconds, so a device that
+starts later may have to wait that long to hear of them. Those from other makers' equipment are
+listed too, if it uses SAP. One that does not can be received by its SDP, given in place of the name;
+the SDP to give to such equipment is what the output prints when it is connected.
 
 `disconnect-endpoint Input` ends it. An input whose stream stops coming has the error code 1 until it
 is back. When a device refuses something, it prints why.
@@ -71,6 +79,11 @@ A sound card has its own clock, so this will click now and then as it and PTP dr
 ## Time
 
 Samples are played by PTP time, a fixed `--link-offset` after they were sent, so both ends need the
-same time. They take it from the system's TAI clock, which between machines wants `ptp4l`, and
-`phc2sys` if the network card has a clock of its own. The SDP does not name the grandmaster yet,
-only this machine.
+same time. They take it from the system's TAI clock, which between machines wants
+[linuxptp](https://linuxptp.nwtime.org): `ptp4l`, and `phc2sys` if the network card has a clock of
+its own.
+
+The device asks `ptp4l` which clock it follows, on the socket that it has for that. Once `ptp4l` is
+synchronized, the SDP names the grandmaster, which other equipment may insist on; until then, it
+names only this machine. The object `PTP` says which it is. If `ptp4l` is not in domain 0, say so with
+`--ptp-domain`. The device takes its word for it: whether `phc2sys` is keeping up is not checked.

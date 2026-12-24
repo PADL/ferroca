@@ -5,6 +5,8 @@
 #include "padl/aes67/aes67_sender.hpp"
 #include "padl/aes67/aes67_udp_transport.hpp"
 #include "padl/mediaclock/mediaclock_ptp_clock.hpp"
+#include "padl/sap/sap_announcer.hpp"
+#include "padl/sap/sap_receiver.hpp"
 #include "padl/sdp/sdp_error.hpp"
 #include "padl/sdp/sdp_session.hpp"
 
@@ -16,12 +18,14 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <deque>
 #include <fcntl.h>
 #include <ifaddrs.h>
 #include <memory>
 #include <mutex>
 #include <netinet/in.h>
 #include <optional>
+#include <net/if.h>
 #include <pthread.h>
 #include <string>
 #include <string_view>
@@ -44,14 +48,60 @@ constexpr uint16_t MAX_CHANNELS = 16;
 /// a tick at each end.
 constexpr uint32_t MARGIN = 96;
 
-/// Which sample it is now. PTP time is TAI, which the system's clock has once it is told how
-/// far it is from UTC, as ptp4l or phc2sys does.
-auto now() noexcept -> uint64_t
+/// PTP time is TAI, which the system's clock has once it is told how far it is from UTC, as
+/// ptp4l or phc2sys does.
+auto now_ns() noexcept -> uint64_t
 {
     timespec time{};
     clock_gettime(CLOCK_TAI, &time);
-    return CLOCK.index_at(static_cast<uint64_t>(time.tv_sec) * SECOND_NS + static_cast<uint64_t>(time.tv_nsec));
+    return static_cast<uint64_t>(time.tv_sec) * SECOND_NS + static_cast<uint64_t>(time.tv_nsec);
 }
+
+/// Which sample it is now.
+auto now() noexcept -> uint64_t
+{
+    return CLOCK.index_at(now_ns());
+}
+
+void put_address(uint8_t (&out)[4], statusbar::ip::IPv4Address const& address) noexcept
+{
+    for (size_t i = 0; i < 4; ++i) {
+        out[i] = address.octet(i);
+    }
+}
+
+/// Of the first stream in `session`, which has an address, or it would not have been read.
+auto flow_of(sdp::Session const& session) -> engine_flow
+{
+    auto const& media = session.media.front();
+    auto const connection = *session.effective_connection(media);
+    engine_flow flow{
+        .encoding = sdp::encoding_name(media.encoding),
+        .source = {},
+        .destination = {},
+        .sample_rate = media.sample_rate,
+        .frames_per_packet = media.frames_per_packet(),
+        .timestamp_offset = session.effective_media_clock_offset(media).value_or(0),
+        .destination_port = media.port,
+        .channels = media.channels,
+        .time_to_live = connection.effective_ttl(),
+        .payload_type = media.payload_type,
+    };
+    put_address(flow.destination, connection.address);
+    if (auto const filter = session.effective_source_filter(media)) {
+        put_address(flow.source, filter->source);
+    }
+    return flow;
+}
+
+/// An `engine_source`, with strings of its own.
+struct Source
+{
+    std::string session;
+    std::string name;
+    std::string sdp;
+    engine_source out{};
+};
 
 /// Says why, and passes the result on.
 auto explain(char* const text, engine_result const result, std::string_view const why) noexcept -> engine_result
@@ -110,8 +160,15 @@ class Trial final : public Transport
 struct engine
 {
   public:
-    engine(std::unique_ptr<UdpTransport> transport, engine_config const& config, int const recording)
+    engine(
+        std::unique_ptr<UdpTransport> transport,
+        std::unique_ptr<sap::SapAnnouncer> announcer,
+        std::unique_ptr<sap::SapReceiver> discovery,
+        engine_config const& config,
+        int const recording)
         : transport_{std::move(transport)}
+        , announcer_{std::move(announcer)}
+        , discovery_{std::move(discovery)}
         , format_{.encoding = sdp::Encoding::l24, .channels = config.channels}
         , is_tone_{config.is_tone}
         , name_{config.name}
@@ -123,6 +180,7 @@ struct engine
             recorder_.emplace(recording, config.channels);
         }
         playout_.restart(recorded_from_);
+        discovery_->set_handler([this](sap::SapDirectory::Event const& event) { found(event); });
     }
 
     ~engine()
@@ -200,27 +258,10 @@ struct engine
         if (!session) {
             return std::nullopt;
         }
-        auto const& media = session->media.front();
-        auto const connection = *session->effective_connection(media);  // or it would not be configured
-        engine_flow flow{
-            .source = {},
-            .destination = {},
-            .sample_rate = media.sample_rate,
-            .frames_per_packet = media.frames_per_packet(),
-            .timestamp_offset = 0,
-            .destination_port = media.port,
-            .channels = media.channels,
-            .time_to_live = connection.effective_ttl(),
-            .payload_type = media.payload_type,
-        };
-        put_address(flow.destination, connection.address);
+        auto flow = flow_of(*session);
         if (end == ENGINE_OUTPUT) {
             put_address(flow.source, local_address());
-        } else {
-            flow.timestamp_offset = session->effective_media_clock_offset(media).value_or(0);
-            if (auto const filter = session->effective_source_filter(media)) {
-                put_address(flow.source, filter->source);
-            }
+            flow.timestamp_offset = 0;
         }
         return flow;
     }
@@ -289,11 +330,70 @@ struct engine
         return session ? sdp::to_string(*session) : std::string{};
     }
 
-  private:
-    static void put_address(uint8_t (&out)[4], statusbar::ip::IPv4Address const& address) noexcept
+    void set_grandmaster(std::optional<Grandmaster> const& grandmaster)
     {
-        for (size_t i = 0; i < 4; ++i) {
-            out[i] = address.octet(i);
+        grandmaster_ = grandmaster;
+        if (sender_) {
+            {
+                std::scoped_lock const lock{mutex_};
+                sender_->set_grandmaster(grandmaster);
+            }
+            announce();
+        }
+    }
+
+    void poll()
+    {
+        int64_t const time = statusbar::net::monotonic_ns();
+        announcer_->tick(time);
+        discovery_->on_ready(time);
+        discovery_->tick(time);
+    }
+
+    [[nodiscard]] auto next_source() -> engine_source const*
+    {
+        if (std::exchange(is_returned_, false)) {
+            found_.pop_front();
+        }
+        if (found_.empty()) {
+            return nullptr;
+        }
+        is_returned_ = true;
+        auto& source = found_.front();
+        source.out.session = source.session.c_str();
+        source.out.name = source.name.c_str();
+        source.out.sdp = source.sdp.c_str();
+        return &source.out;
+    }
+
+  private:
+    /// Something that another device, or this one, has announced, or its end.
+    void found(sap::SapDirectory::Event const& event)
+    {
+        auto const& [key, session, origin, hash, last_seen, first_seen] = event.entry;
+        std::string const id = std::to_string(key.session_id) + ' ' + key.address + ' ' + key.username;
+        if (event.kind != sap::SapDirectory::Kind::announced) {
+            found_.push_back({.session = id, .name = {}, .sdp = {}});
+            return;
+        }
+        for (size_t i = 0; i < session.media.size(); ++i) {
+            auto const stream = sdp::leg_session(session, i);
+            Source source{.session = id, .name = session.name, .sdp = sdp::to_string(stream)};
+            source.out.heard_at = now_ns();
+            source.out.flow = flow_of(stream);
+            put_address(source.out.origin, origin);
+            source.out.index = static_cast<uint16_t>(i);
+            source.out.count = static_cast<uint16_t>(session.media.size());
+            found_.push_back(std::move(source));
+        }
+    }
+
+    /// Has others told of the connected output, when next polled. One that does not fit in a
+    /// SAP packet is not announced.
+    void announce()
+    {
+        if (auto const session = sender_->session()) {
+            (void)announcer_->announce(ANNOUNCED, *session);
         }
     }
 
@@ -358,11 +458,15 @@ struct engine
         if (last_sender_) {
             sender->continue_from(*last_sender_);
         }
+        sender->set_grandmaster(grandmaster_);
         if (auto const configured = sender->configure(*output_); !configured) {
             return configured;
         }
-        std::scoped_lock const lock{mutex_};
-        sender_ = std::move(sender);
+        {
+            std::scoped_lock const lock{mutex_};
+            sender_ = std::move(sender);
+        }
+        announce();
         return statusbar::success();
     }
 
@@ -377,6 +481,7 @@ struct engine
             is_sending_ = false;
         }
         if (sender) {
+            (void)announcer_->withdraw(ANNOUNCED);  // if this is lost, it is forgotten in time
             sender->clear();
             last_sender_ = std::move(sender);
         }
@@ -454,8 +559,15 @@ struct engine
         }
     }
 
+    static constexpr char const* ANNOUNCED = "output";
+
     // what does not change, or which only the caller's thread uses
     std::unique_ptr<UdpTransport> transport_;
+    std::unique_ptr<sap::SapAnnouncer> announcer_;
+    std::unique_ptr<sap::SapReceiver> discovery_;
+    std::deque<Source> found_;
+    bool is_returned_{false};  ///< the caller has the first
+    std::optional<Grandmaster> grandmaster_;
     StreamFormat format_;
     bool is_tone_;
     std::string name_;
@@ -496,6 +608,13 @@ engine_result engine_open(engine_config const* const config, engine** const out,
     if (!transport) {
         return explain(text, ENGINE_FAILED, transport.error().message());
     }
+    auto const index = ::if_nametoindex(config->interface);
+    auto announcer = sap::SapAnnouncer::open(index, (*transport)->local_address());
+    auto discovery = sap::SapReceiver::open(index);
+    if (!announcer || !discovery) {
+        auto const& error = announcer ? discovery.error() : announcer.error();
+        return explain(text, ENGINE_FAILED, "SAP: " + error.message());
+    }
     int recording = -1;
     if (config->recording != nullptr) {
         recording = ::open(config->recording, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0666);
@@ -503,7 +622,8 @@ engine_result engine_open(engine_config const* const config, engine** const out,
             return explain(text, ENGINE_FAILED, std::generic_category().message(errno));
         }
     }
-    auto opened = std::make_unique<engine>(std::move(*transport), *config, recording);
+    auto opened = std::make_unique<engine>(
+        std::move(*transport), std::move(*announcer), std::move(*discovery), *config, recording);
     if (auto const set = opened->set_destination({.address = *address, .port = config->port}); !set) {
         return explain(text, ENGINE_UNSUPPORTED, set.error().message());
     }
@@ -611,4 +731,40 @@ void engine_get_address(engine const* const engine, uint8_t address[4], uint8_t*
         }
     }
     freeifaddrs(all);
+}
+
+bool engine_knows_tai() noexcept
+{
+    timespec utc{};
+    clock_gettime(CLOCK_REALTIME, &utc);
+    // they are read one after the other, but tens of seconds apart
+    return now_ns() / SECOND_NS > static_cast<uint64_t>(utc.tv_sec) + 1;
+}
+
+void engine_set_grandmaster(engine* const engine, uint8_t const* const identity, uint8_t const domain) noexcept
+{
+    std::optional<Grandmaster> grandmaster;
+    if (identity != nullptr) {
+        uint64_t value = 0;
+        for (uint8_t const byte : std::span{identity, 8}) {
+            value = value << 8 | byte;
+        }
+        grandmaster.emplace().identity.from_uint64(value);
+        grandmaster->domain = domain;
+    }
+    engine->set_grandmaster(grandmaster);
+}
+
+void engine_poll(engine* const engine) noexcept
+{
+    engine->poll();
+}
+
+bool engine_next_source(engine* const engine, engine_source* const out) noexcept
+{
+    auto const* const source = engine->next_source();
+    if (source != nullptr) {
+        *out = *source;
+    }
+    return source != nullptr;
 }

@@ -55,6 +55,8 @@ struct engine_config {
 
 /* How a stream goes over the network. */
 struct engine_flow {
+	/* its samples', as SDP has it, such as L24 */
+	const char *encoding;
 	/* zero if it is not known */
 	uint8_t source[4];
 	uint8_t destination[4];
@@ -90,6 +92,29 @@ struct engine_status {
 	bool is_interrupted;
 };
 
+/* A stream that another device, or this one, says that it sends, or says no longer. The
+ * strings are the engine's, until the next is asked for. */
+struct engine_source {
+	/* the same for as long as the session is there, whatever changes in it */
+	const char *session;
+	/* its name, which others may have too */
+	const char *name;
+	/* its SDP, of this stream alone */
+	const char *sdp;
+	/* by TAI, in nanoseconds */
+	uint64_t heard_at;
+	struct engine_flow flow;
+	/* who said so */
+	uint8_t origin[4];
+	/* which of the session's streams this is, from zero, and how many it has now: none if it
+	 * has gone, when only `session` is filled in */
+	uint16_t index;
+	uint16_t count;
+};
+
+/* Whether the system knows how far TAI is from UTC, without which its time is not PTP's. */
+bool engine_knows_tai(void) ENGINE_NOEXCEPT;
+
 /* Those that take `text` say there why they failed, in ENGINE_TEXT bytes. */
 enum engine_result engine_open(const struct engine_config *config, struct engine **engine, char *text) ENGINE_NOEXCEPT;
 void engine_close(struct engine *engine) ENGINE_NOEXCEPT;
@@ -100,8 +125,17 @@ uint64_t engine_recorded_from(const struct engine *engine) ENGINE_NOEXCEPT;
 
 void engine_get_address(const struct engine *engine, uint8_t address[4], uint8_t *prefix) ENGINE_NOEXCEPT;
 
-/* Checks and remembers an SDP, whose first stream is the one meant, opening nothing. If it is refused, nothing changes; otherwise a
- * connected stream is disconnected. */
+/* Has the output's SDP name the PTP clock that this follows, or with null, that it follows
+ * none. */
+void engine_set_grandmaster(struct engine *engine, const uint8_t identity[8], uint8_t domain) ENGINE_NOEXCEPT;
+
+/* Announces the connected output by SAP when that is due, and hears of others' streams. To be
+ * called several times a second, and `engine_next_source` after it until that returns false. */
+void engine_poll(struct engine *engine) ENGINE_NOEXCEPT;
+bool engine_next_source(struct engine *engine, struct engine_source *source) ENGINE_NOEXCEPT;
+
+/* Checks and remembers an SDP, whose first stream is the one meant, opening nothing. If it is
+ * refused, nothing changes; otherwise a connected stream is disconnected. */
 enum engine_result engine_configure(struct engine *engine, enum engine_end end, const char *sdp,
 				    size_t length, char *text) ENGINE_NOEXCEPT;
 /* What it was configured with: the output is, to begin with. False if nothing. */
