@@ -42,7 +42,7 @@ fn build(device: &Device) -> Result<(), ferroca::AddError> {
     });
 
     let hardware = Rc::new(Hardware::default());
-    let channel = device.add_at(&device.root(), 4096, Block::new("Channel 1"))?;
+    let channel = device.add_numbered(&device.root(), 4096, Block::new("Channel 1"))?;
 
     let gain = Gain::new("Gain");
     gain.gain.set_range(-80.0, 10.0);
@@ -55,7 +55,7 @@ fn build(device: &Device) -> Result<(), ferroca::AddError> {
             port.request(format!("gain {db} dB")).await.map(|()| db)
         }
     });
-    device.add_at(&channel, 4097, gain)?;
+    device.add_numbered(&channel, 4097, gain)?;
 
     let mute = Mute::new("Mute");
     mute.state.set(MuteState::Unmuted);
@@ -63,15 +63,15 @@ fn build(device: &Device) -> Result<(), ferroca::AddError> {
         let port = hardware.clone();
         async move { port.request(format!("{state:?}")).await.map(|()| state) }
     });
-    device.add_at(&channel, 4098, mute)?;
+    device.add_numbered(&channel, 4098, mute)?;
 
     let polarity = Polarity::new("Polarity");
     polarity.state.set(PolarityState::NonInverted);
-    device.add_at(&channel, 4099, polarity)?;
+    device.add_numbered(&channel, 4099, polarity)?;
 
     let delay = Delay::new("Delay");
     delay.delay_time.set_range(0.0, 1.0);
-    device.add_at(&channel, 4100, delay)?;
+    device.add_numbered(&channel, 4100, delay)?;
 
     let source = Switch::new("Source");
     source.position.set_range(0, 2);
@@ -79,7 +79,7 @@ fn build(device: &Device) -> Result<(), ferroca::AddError> {
         .position_names
         .set(["Mic", "Line", "Network"].map(String::from).into());
     source.position_enable_flags.set(vec![true; 3]);
-    device.add_at(&channel, 4101, source)?;
+    device.add_numbered(&channel, 4101, source)?;
     Ok(())
 }
 

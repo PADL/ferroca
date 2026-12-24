@@ -33,12 +33,12 @@ auto octets(IPv4Address const& address) noexcept -> Octets
     return {address.octet(0), address.octet(1), address.octet(2), address.octet(3)};
 }
 
-auto address_of(Octets const& octets) noexcept -> IPv4Address
+auto make_address(Octets const& octets) noexcept -> IPv4Address
 {
     return {octets[0], octets[1], octets[2], octets[3]};
 }
 
-auto failure_of(int const negated_errno)
+auto make_failure(int const negated_errno)
 {
     return statusbar::failure(std::error_code{-negated_errno, std::generic_category()});
 }
@@ -47,7 +47,7 @@ auto interface_address(uint8_t& prefix) noexcept -> IPv4Address
 {
     Octets address{};
     system_get_address(address.data(), &prefix);
-    return address_of(address);
+    return make_address(address);
 }
 
 class Input final : public ReceivePort
@@ -70,7 +70,7 @@ class Input final : public ReceivePort
             }
             out[written++] = {
                 .payload = std::span<uint8_t const>{buffer}.first(static_cast<size_t>(size)),
-                .source = {.address = address_of(from), .port = port}};
+                .source = {.address = make_address(from), .port = port}};
         }
         return written;
     }
@@ -147,7 +147,7 @@ class ZephyrTransport final : public Transport
     {
         int const fd = udp_open_receiver(octets(destination.address).data(), destination.port);
         if (fd < 0) {
-            return failure_of(fd);
+            return make_failure(fd);
         }
         return std::make_unique<Input>(platform::Socket{fd});
     }
@@ -159,7 +159,7 @@ class ZephyrTransport final : public Transport
         }
         int const fd = udp_open_sender(options.ttl, options.dscp);
         if (fd < 0) {
-            return failure_of(fd);
+            return make_failure(fd);
         }
         return std::make_unique<Output>(platform::Socket{fd}, options.destination);
     }
@@ -312,7 +312,7 @@ void Discovery::on_ready(int64_t const now_ns)
         if (size < 0) {
             return;
         }
-        auto const message = sap::SapDirectory::admit(std::span{packet_}.first(static_cast<size_t>(size)), address_of(from));
+        auto const message = sap::SapDirectory::admit(std::span{packet_}.first(static_cast<size_t>(size)), make_address(from));
         if (!message) {
             continue;
         }
@@ -340,7 +340,7 @@ auto open_announcer(char const* /*interface*/, IPv4Address const& from) -> Statu
 {
     int const fd = udp_open_sender(sdp::Connection::DEFAULT_MULTICAST_TTL, 0);
     if (fd < 0) {
-        return failure_of(fd);
+        return make_failure(fd);
     }
     return std::make_unique<Announcer>(Socket{fd}, from);
 }
@@ -349,14 +349,14 @@ auto open_discovery(char const* /*interface*/) -> StatusValue<std::unique_ptr<Di
 {
     int const fd = udp_open_receiver(Octets{}.data(), sap::SapAnnouncer::PORT);
     if (fd < 0) {
-        return failure_of(fd);
+        return make_failure(fd);
     }
     Socket socket{fd};
     for (size_t i = 0; i < sap::SapReceiver::GROUPS.size(); ++i) {
         int const joined = udp_join(fd, octets(sap::SapReceiver::GROUPS[i]).data());
         // the first is AES67's own
         if (joined < 0 && i == 0) {
-            return failure_of(joined);
+            return make_failure(joined);
         }
     }
     return std::make_unique<Discovery>(std::move(socket));

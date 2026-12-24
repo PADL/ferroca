@@ -85,7 +85,7 @@ unsafe extern "C" {
     -> i32;
     fn engine_close(engine: *mut RawEngine);
     fn engine_is_realtime(engine: *const RawEngine) -> bool;
-    fn engine_recorded_from(engine: *const RawEngine) -> u64;
+    fn engine_recording_start(engine: *const RawEngine) -> u64;
     fn engine_knows_tai() -> bool;
     fn engine_read_clock(path: *const c_char, ahead_of_utc: *mut i64) -> bool;
     fn engine_set_grandmaster(engine: *mut RawEngine, identity: *const u8, domain: u8);
@@ -278,8 +278,8 @@ impl Engine {
     }
 
     /// Which sample the recording starts with, counting from the PTP epoch.
-    pub fn recorded_from(&self) -> u64 {
-        unsafe { engine_recorded_from(self.0.as_ptr()) }
+    pub fn recording_start(&self) -> u64 {
+        unsafe { engine_recording_start(self.0.as_ptr()) }
     }
 
     /// The interface's address, and how many bits of it are the network's.

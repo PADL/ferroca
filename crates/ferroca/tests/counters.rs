@@ -78,9 +78,9 @@ impl Bench {
         let root = device.root();
         let agent = CounterSetAgent::new("Counts");
         agent.counter_set.set(counters(&[1, 2]));
-        let agent = device.add_at(&root, AGENT, agent).unwrap();
+        let agent = device.add_numbered(&root, AGENT, agent).unwrap();
         let notifier = CounterNotifier::new("Notifier");
-        let notifier = device.add_at(&root, NOTIFIER, notifier).unwrap();
+        let notifier = device.add_numbered(&root, NOTIFIER, notifier).unwrap();
         Self {
             controller: Controller::connect(&device),
             watcher: watch(&device).await,
@@ -359,11 +359,14 @@ fn an_endpoint_has_counters_as_an_interface_has() {
         application.endpoint_counter_sets.set(sets.into());
         let application = bench
             .device
-            .add_at(&root, APPLICATION, application)
+            .add_numbered(&root, APPLICATION, application)
             .unwrap();
         let interface = NetworkInterface::new("Interface");
         interface.counter_set.set(counters(&[1]));
-        let interface = bench.device.add_at(&root, INTERFACE, interface).unwrap();
+        let interface = bench
+            .device
+            .add_numbered(&root, INTERFACE, interface)
+            .unwrap();
         bench.notifier.filter_parameters.set(filter(0.0, 1));
 
         const ATTACH: (u16, u16) = (3, 37);
@@ -429,7 +432,10 @@ fn objects_come_and_go() {
         let notifier = CounterNotifier::new("Another");
         notifier.filter_parameters.set(filter(0.3, 5));
         let root = bench.device.root();
-        bench.device.add_at(&root, NOTIFIER, notifier).unwrap();
+        bench
+            .device
+            .add_numbered(&root, NOTIFIER, notifier)
+            .unwrap();
         let start = Instant::now();
         let last = bench.controller.call(NOTIFIER, (3, 1), 0, ()).await;
         assert_eq!(last, Ok(Vec::<CounterUpdate>::new()));

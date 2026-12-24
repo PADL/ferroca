@@ -61,7 +61,7 @@ impl Clock {
             time_source.reference_id.on_set;
             time_source.time_delivery_parameters.on_set;
         }
-        let time_source = device.add_at(block, first_ono, time_source)?;
+        let time_source = device.add_numbered(block, first_ono, time_source)?;
 
         let media_clock = MediaClock3::new("Media Clock");
         let rate = MediaClockRate {
@@ -82,7 +82,7 @@ impl Clock {
             media_clock.availability.on_set;
             media_clock.offset.on_set;
         }
-        let media_clock = device.add_at(block, first_ono + 1, media_clock)?;
+        let media_clock = device.add_numbered(block, first_ono + 1, media_clock)?;
 
         let this = Self {
             time_source,

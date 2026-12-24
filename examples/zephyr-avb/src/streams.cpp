@@ -153,8 +153,8 @@ class Streams
             }
         }
 
-        uint64_t const end = media_clock_at(&clock_, now) + 1;
-        uint64_t const sent_end = media_clock_at(&clock_, now + lead_) + 1;
+        uint64_t const end = media_clock_index(&clock_, now) + 1;
+        uint64_t const sent_end = media_clock_index(&clock_, now + lead_) + 1;
         if (is_new_ || std::abs(static_cast<int64_t>(end - playout_.next())) > MOST_DUE) {
             is_new_ = false;
             playout_.restart(end);
@@ -211,7 +211,7 @@ class Streams
     /// it halfway between two of ours, so what follows from the last is preferred.
     [[nodiscard]] auto place(uint64_t const time) const -> uint64_t
     {
-        uint64_t const nearest = media_clock_at(&clock_, time + HALF_SAMPLE);
+        uint64_t const nearest = media_clock_index(&clock_, time + HALF_SAMPLE);
         if (!expected_) {
             return nearest;
         }

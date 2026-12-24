@@ -128,7 +128,7 @@ void engine_close(struct engine *engine) ENGINE_NOEXCEPT;
 /* Whether the audio thread was given realtime priority. */
 bool engine_is_realtime(const struct engine *engine) ENGINE_NOEXCEPT;
 /* Which sample the recording starts with. */
-uint64_t engine_recorded_from(const struct engine *engine) ENGINE_NOEXCEPT;
+uint64_t engine_recording_start(const struct engine *engine) ENGINE_NOEXCEPT;
 
 void engine_get_address(const struct engine *engine, uint8_t address[4], uint8_t *prefix) ENGINE_NOEXCEPT;
 

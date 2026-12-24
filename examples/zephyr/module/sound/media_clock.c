@@ -60,7 +60,7 @@ bool media_clock_follow_crf(struct media_clock *clock, uint64_t timestamp, uint3
 	return true;
 }
 
-uint64_t media_clock_at(const struct media_clock *clock, uint64_t time)
+uint64_t media_clock_index(const struct media_clock *clock, uint64_t time)
 {
 	if (clock->period == 0) {
 		return ptp_index(clock->rate, time);

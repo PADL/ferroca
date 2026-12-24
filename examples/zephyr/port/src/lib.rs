@@ -314,7 +314,7 @@ impl<'a> Socket<'a> {
 
     /// Makes a call of the application's own that reads from the socket, again whenever there
     /// is more if it returns a negated `EAGAIN`.
-    pub async fn read_with(&self, attempt: impl FnMut() -> i32) -> Result<usize, Error> {
+    pub async fn retry_read(&self, attempt: impl FnMut() -> i32) -> Result<usize, Error> {
         self.reactor.retry(self.fd, POLLIN, attempt).await
     }
 

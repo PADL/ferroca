@@ -22,7 +22,7 @@ const OUTPUT: Endpoint = Endpoint::Output(0);
 /// The engine, as `ferroca::aes67` has it do what controllers ask.
 struct Audio(Rc<Engine>);
 
-fn end_of(endpoint: Endpoint) -> End {
+fn which_end(endpoint: Endpoint) -> End {
     match endpoint {
         Endpoint::Input(_) => End::Input,
         Endpoint::Output(_) => End::Output,
@@ -45,20 +45,20 @@ fn refuse(endpoint: Endpoint) -> impl Fn(engine::Error) -> Status {
 // none of these waits for anything, but for a moment for the audio thread
 impl Streams for Audio {
     async fn configure(&self, endpoint: Endpoint, sdp: &str) -> Result<Flow, Status> {
-        let configured = self.0.configure(end_of(endpoint), sdp);
+        let configured = self.0.configure(which_end(endpoint), sdp);
         configured.map_err(refuse(endpoint))?;
         self.0
-            .flow(end_of(endpoint))
+            .flow(which_end(endpoint))
             .ok_or(Status::ProcessingFailed)
     }
 
     async fn clear(&self, endpoint: Endpoint) -> Result<(), Status> {
-        self.0.clear(end_of(endpoint));
+        self.0.clear(which_end(endpoint));
         Ok(())
     }
 
     async fn connect(&self, endpoint: Endpoint) -> Result<Option<String>, Status> {
-        let connected = self.0.connect(end_of(endpoint));
+        let connected = self.0.connect(which_end(endpoint));
         connected.map_err(refuse(endpoint))?;
         let sdp = (endpoint == OUTPUT).then(|| self.0.sdp()).flatten();
         if let Some(sdp) = &sdp {
@@ -69,12 +69,12 @@ impl Streams for Audio {
     }
 
     async fn set_started(&self, endpoint: Endpoint, started: bool) -> Result<(), Status> {
-        let set = self.0.set_started(end_of(endpoint), started);
+        let set = self.0.set_started(which_end(endpoint), started);
         set.map_err(refuse(endpoint))
     }
 
     async fn disconnect(&self, endpoint: Endpoint) -> Result<(), Status> {
-        self.0.disconnect(end_of(endpoint));
+        self.0.disconnect(which_end(endpoint));
         Ok(())
     }
 }
@@ -115,7 +115,7 @@ pub fn build(
     let clock = Clock::add(device, &device.root(), CLOCK, RATE as f32)?;
     endpoints.set_clock(&clock);
     // for controllers to attach to whichever counters they like
-    device.add_at(
+    device.add_numbered(
         &device.root(),
         NOTIFIER,
         CounterNotifier::new("Counter Notifier"),

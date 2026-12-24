@@ -10,7 +10,7 @@
 //! goes to which port.
 
 use crate::classes::{MediaTransportApplication, MediaTransportSessionAgent, NetworkInterface};
-use crate::cm4::{self, FIRST_INPUT, LastCounts, blob, index_of, refuse, set_entry};
+use crate::cm4::{self, FIRST_INPUT, LastCounts, blob, nth_endpoint, refuse, set_entry};
 pub use crate::cm4::{CounterKind, Endpoint, Stream, input_counter, output_counter};
 use crate::types::*;
 use crate::wire::Decode;
@@ -249,7 +249,7 @@ impl Entity {
             interface.group_id.on_set;
             interface.target_network_settings.on_set;
         }
-        let interface = device.add_at(block, first_ono, interface)?;
+        let interface = device.add_numbered(block, first_ono, interface)?;
 
         let agent = SessionAgent::new("Milan Sessions");
         agent.session_type.set(ADAPTATION.into());
@@ -257,8 +257,8 @@ impl Entity {
 
         let application = MediaTransportApplication::new(description.model_name.clone());
         describe(&application, &agent, &description, first_ono);
-        let application = device.add_at(block, first_ono + 1, application)?;
-        let agent = device.add_at(block, first_ono + 2, agent)?;
+        let application = device.add_numbered(block, first_ono + 1, application)?;
+        let agent = device.add_numbered(block, first_ono + 2, agent)?;
         Ok(Self {
             interface,
             application,
@@ -501,7 +501,7 @@ fn describe(
 
     let (sessions, statuses) = (0..description.inputs.len())
         .map(|index| {
-            let id = index_of(FIRST_INPUT, index);
+            let id = nth_endpoint(FIRST_INPUT, index);
             let (session, status, _) = represent(id, None);
             (session, (id, status))
         })

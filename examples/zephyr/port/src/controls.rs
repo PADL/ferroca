@@ -95,14 +95,14 @@ fn set_gain(db: f32) -> Result<f32, Status> {
 
 impl Headphones {
     fn add(device: &Device, first: ONo) -> Result<Self, AddError> {
-        let block = device.add_at(&device.root(), first, Block::new("Headphones"))?;
+        let block = device.add_numbered(&device.root(), first, Block::new("Headphones"))?;
 
         let gain = Gain::new("Gain");
         let [least, most, first_gain] = controls_gains.map(|gain| gain as f32 / 2.0);
         gain.gain.set_range(least, most);
         gain.gain.set(first_gain);
         gain.gain.on_set(async |db| set_gain(db));
-        device.add_at(&block, first + 1, gain)?;
+        device.add_numbered(&block, first + 1, gain)?;
 
         let mute = Mute::new("Mute");
         mute.state.set(MuteState::Unmuted);
@@ -110,7 +110,7 @@ impl Headphones {
             done(controls_set_mute(state == MuteState::Muted))?;
             Ok(state)
         });
-        device.add_at(&block, first + 2, mute)?;
+        device.add_numbered(&block, first + 2, mute)?;
 
         let level = |ono, role| {
             let level = AudioLevelSensor::new(role);
@@ -119,7 +119,7 @@ impl Headphones {
             level.reading.set_range(SILENCE, 0.0);
             level.reading.set(SILENCE);
             level.reading_state.set(SensorReadingState::Valid);
-            device.add_at(&block, ono, level)
+            device.add_numbered(&block, ono, level)
         };
         let levels = [
             level(first + 3, "Left Level")?,
@@ -130,12 +130,12 @@ impl Headphones {
         let clock = Float32Sensor::new("Clock Adjustment (ppm)");
         clock.reading.set_range(-300.0, 300.0);
         clock.reading_state.set(SensorReadingState::Valid);
-        let clock = device.add_at(&block, first + 5, clock)?;
+        let clock = device.add_numbered(&block, first + 5, clock)?;
 
         let interruptions = Uint32Sensor::new("Interruptions");
         interruptions.reading.set_range(0, u32::MAX);
         interruptions.reading_state.set(SensorReadingState::Valid);
-        let interruptions = device.add_at(&block, first + 6, interruptions)?;
+        let interruptions = device.add_numbered(&block, first + 6, interruptions)?;
         Ok(Self {
             levels,
             clock,
@@ -169,15 +169,15 @@ impl Controls {
             button: None,
         };
         if board.has_led || board.has_button {
-            let block = device.add_at(&device.root(), first, Block::new("Board"))?;
+            let block = device.add_numbered(&device.root(), first, Block::new("Board"))?;
             if board.has_led {
                 let led = IdentificationActuator::new("Identify");
-                controls.led = Some(device.add_at(&block, first + 1, led)?);
+                controls.led = Some(device.add_numbered(&block, first + 1, led)?);
             }
             if board.has_button {
                 let button = IdentificationSensor::new("Button");
                 button.reading_state.set(SensorReadingState::Valid);
-                controls.button = Some(device.add_at(&block, first + 2, button)?);
+                controls.button = Some(device.add_numbered(&block, first + 2, button)?);
             }
         }
         Ok(controls)

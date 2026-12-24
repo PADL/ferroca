@@ -17,16 +17,18 @@ const GAIN: ONo = 5000;
 const MUTE: ONo = 5001;
 
 fn device() -> (Device, Rc<Gain>, Rc<Mute>) {
-    device_with(Config::default())
+    configured_device(Config::default())
 }
 
-fn device_with(config: Config) -> (Device, Rc<Gain>, Rc<Mute>) {
+fn configured_device(config: Config) -> (Device, Rc<Gain>, Rc<Mute>) {
     let device = Device::with_config(config);
     let channel = device.add(&device.root(), Block::new("Channel")).unwrap();
     let gain = Gain::new("Gain");
     gain.gain.set_range(-80.0, 10.0);
-    let gain = device.add_at(&channel, GAIN, gain).unwrap();
-    let mute = device.add_at(&channel, MUTE, Mute::new("Mute")).unwrap();
+    let gain = device.add_numbered(&channel, GAIN, gain).unwrap();
+    let mute = device
+        .add_numbered(&channel, MUTE, Mute::new("Mute"))
+        .unwrap();
     (device, gain, mute)
 }
 
@@ -373,7 +375,7 @@ fn heartbeats_are_kept_up_and_expected() {
 #[test]
 fn a_controller_that_reads_nothing_is_let_go_and_harms_no_other() {
     run(async {
-        let (device, gain, _) = device_with(Config {
+        let (device, gain, _) = configured_device(Config {
             max_backlog: 1000,
             ..Config::default()
         });
@@ -392,7 +394,7 @@ fn a_controller_that_reads_nothing_is_let_go_and_harms_no_other() {
 #[test]
 fn what_is_not_ocp1_ends_the_connection() {
     run(async {
-        let (device, _, _) = device_with(Config {
+        let (device, _, _) = configured_device(Config {
             max_pdu_len: 1000,
             ..Config::default()
         });
@@ -507,7 +509,7 @@ fn objects_come_and_go() {
         assert_eq!(c.call::<()>(GAIN, (1, 1), 0, ()).await, Err(Status::BadONo));
         assert_eq!(
             device
-                .add_at(&device.root(), MUTE, Gain::new("x"))
+                .add_numbered(&device.root(), MUTE, Gain::new("x"))
                 .unwrap_err(),
             ferroca::AddError::NumberInUse(MUTE)
         );

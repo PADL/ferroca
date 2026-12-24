@@ -261,17 +261,22 @@ impl Device {
 
     /// Adds an object to a block, with a number of the device's choosing. That number
     /// depends on the order of adding, so controllers that remember numbers are better
-    /// served by [`add_at`](Self::add_at).
+    /// served by [`add_numbered`](Self::add_numbered).
     pub fn add<T: Object>(&self, block: &Block, object: T) -> Result<Rc<T>, AddError> {
         while self.object(self.0.next_ono.get()).is_some() {
             self.0.next_ono.set(self.0.next_ono.get() + 1);
         }
-        self.add_at(block, self.0.next_ono.get(), object)
+        self.add_numbered(block, self.0.next_ono.get(), object)
     }
 
     /// Adds an object to a block, with a number that is best 4096 or above: AES70 reserves
     /// those below.
-    pub fn add_at<T: Object>(&self, block: &Block, ono: ONo, object: T) -> Result<Rc<T>, AddError> {
+    pub fn add_numbered<T: Object>(
+        &self,
+        block: &Block,
+        ono: ONo,
+        object: T,
+    ) -> Result<Rc<T>, AddError> {
         let inner = &self.0;
         if !inner
             .object(block.ono())

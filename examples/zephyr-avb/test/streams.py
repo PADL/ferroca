@@ -62,7 +62,7 @@ class Device(network.Device):
         status = self.controller.call(SESSIONS, (3, 7), 1, struct.pack(">I", stream + 1))[0]
         check(f"device {self.number}'s input {stream + 1} can be disconnected", status == OK, status)
 
-    def is_in(self, state, *streams):
+    def has_state(self, state, *streams):
         return all(self.state(stream + 1)[0] == state for stream in streams)
 
     def input(self, stream):
@@ -209,10 +209,10 @@ def main(folder):
         check("no stream is sent that nobody has asked for", not one.output(SOUND)[SENT] and one.state(1001)[0] == READY)
 
         for device, other in (one, two), (two, one):
-            check("an input has no stream at first", device.is_in(NOT_READY, SOUND, CLOCK))
+            check("an input has no stream at first", device.has_state(NOT_READY, SOUND, CLOCK))
             device.bind(SOUND, other)
         for device in pair:
-            check(f"sound comes to device {device.number}", soon(lambda: device.is_in(RUNNING, SOUND), 8), device.state(1))
+            check(f"sound comes to device {device.number}", soon(lambda: device.has_state(RUNNING, SOUND), 8), device.state(1))
             check("and is sent", soon(lambda: device.state(1001)[0] == RUNNING), device.state(1001))
         tci, to = tag(one)
         check("with class A's priority and VLAN", tci == 3 << 13 | 2, hex(tci))
@@ -223,7 +223,7 @@ def main(folder):
         for device in pair:
             device.bind(CLOCK, three)
         for device in pair:
-            check(f"a clock comes to device {device.number}", soon(lambda: device.is_in(RUNNING, CLOCK), 8), device.state(2))
+            check(f"a clock comes to device {device.number}", soon(lambda: device.has_state(RUNNING, CLOCK), 8), device.state(2))
         time.sleep(3)  # to learn how fast it is
         check_plays(pair, 10, FAST_BY * 1e6, "by the other clock")
         counted = one.input(CLOCK)
@@ -231,18 +231,18 @@ def main(folder):
             counted[counter] for counter in (UNLOCKED, GAPS, UNSUPPORTED)), counted)
 
         clock.is_silent = True
-        check("it is noticed when the clock goes silent", soon(lambda: one.is_in(READY, CLOCK) and two.is_in(READY, CLOCK)))
+        check("it is noticed when the clock goes silent", soon(lambda: one.has_state(READY, CLOCK) and two.has_state(READY, CLOCK)))
         check("and counted", soon(lambda: one.input(CLOCK)[INTERRUPTED] == 1), one.input(CLOCK))
         check_plays(pair, 5, FAST_BY * 1e6, "still by the other clock")
         clock.is_silent = False
-        check("it comes back", soon(lambda: one.is_in(RUNNING, CLOCK) and two.is_in(RUNNING, CLOCK)))
+        check("it comes back", soon(lambda: one.has_state(RUNNING, CLOCK) and two.has_state(RUNNING, CLOCK)))
         check("which is counted", soon(lambda: one.input(CLOCK)[LOCKED] == 2), one.input(CLOCK))
         time.sleep(3)
         check_plays(pair, 5, FAST_BY * 1e6, "by the other clock again")
 
         for device in pair:
             device.unbind(CLOCK)
-            check("and has no clock then", device.is_in(NOT_READY, CLOCK))
+            check("and has no clock then", device.has_state(NOT_READY, CLOCK))
         time.sleep(1)
         check_plays(pair, 5, 0, "by gPTP once more")
 
@@ -257,7 +257,7 @@ def main(folder):
         time.sleep(1)
         runs = one.played(start)
         check("and it plays silence", len(runs) == 1 and runs[0][0] == "silence", runs[:5])
-        check("while the first still sends", one.state(1001)[0] == RUNNING and two.is_in(RUNNING, SOUND))
+        check("while the first still sends", one.state(1001)[0] == RUNNING and two.has_state(RUNNING, SOUND))
         for device in pair:
             device.check_launches()
     finally:

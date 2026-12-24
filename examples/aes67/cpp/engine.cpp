@@ -56,7 +56,7 @@ void put_address(uint8_t (&out)[4], statusbar::ip::IPv4Address const& address) n
 }
 
 /// Of the first stream in `session`, which has an address, or it would not have been read.
-auto flow_of(sdp::Session const& session) -> engine_flow
+auto make_flow(sdp::Session const& session) -> engine_flow
 {
     auto const& media = session.media.front();
     auto const connection = *session.effective_connection(media);
@@ -161,9 +161,9 @@ struct engine
         , launch_lead_{config.launch_lead}
         , playout_{platform::LEAST_KEPT, config.link_offset, config.channels, WIRE_BYTES}
         , player_{std::move(player)}
-        , recorded_from_{now() - config.link_offset}
+        , recording_start_{now() - config.link_offset}
     {
-        playout_.restart(recorded_from_);
+        playout_.restart(recording_start_);
         discovery_->set_handler([this](sap::SapDirectory::Event const& event) { found(event); });
     }
 
@@ -190,7 +190,7 @@ struct engine
     void set_time(int64_t const ahead) noexcept { wanted_ahead_ = ahead; }
 
     [[nodiscard]] auto is_realtime() const noexcept -> bool { return audio_->is_realtime(); }
-    [[nodiscard]] auto recorded_from() const noexcept -> uint64_t { return recorded_from_; }
+    [[nodiscard]] auto recording_start() const noexcept -> uint64_t { return recording_start_; }
 
     [[nodiscard]] auto local_address() const noexcept -> statusbar::ip::IPv4Address { return transport_->local_address(); }
 
@@ -236,7 +236,7 @@ struct engine
         if (!session) {
             return std::nullopt;
         }
-        auto flow = flow_of(*session);
+        auto flow = make_flow(*session);
         if (end == ENGINE_OUTPUT) {
             put_address(flow.source, local_address());
             flow.timestamp_offset = 0;
@@ -358,7 +358,7 @@ struct engine
             auto const stream = sdp::leg_session(session, i);
             Source source{.session = id, .name = session.name, .sdp = sdp::to_string(stream)};
             source.out.heard_at = platform::ptp_ns();
-            source.out.flow = flow_of(stream);
+            source.out.flow = make_flow(stream);
             put_address(source.out.origin, origin);
             source.out.index = static_cast<uint16_t>(i);
             source.out.count = static_cast<uint16_t>(session.media.size());
@@ -576,7 +576,7 @@ struct engine
     std::unique_ptr<Sender> sender_;
     Playout playout_;
     std::unique_ptr<platform::Player> player_;  ///< if there is one
-    uint64_t recorded_from_;
+    uint64_t recording_start_;
     std::optional<uint64_t> heard_at_;  ///< when the last packet came, unless that is too long ago
     uint64_t lost_{0};                  ///< the receiver's count of samples, as last seen
     engine_status received_{};          ///< less what `receiver_` and `playout_` count
@@ -639,9 +639,9 @@ bool engine_is_realtime(engine const* const engine) noexcept
     return engine->is_realtime();
 }
 
-uint64_t engine_recorded_from(engine const* const engine) noexcept
+uint64_t engine_recording_start(engine const* const engine) noexcept
 {
-    return engine->recorded_from();
+    return engine->recording_start();
 }
 
 engine_result engine_configure(

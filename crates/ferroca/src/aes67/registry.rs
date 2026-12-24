@@ -102,7 +102,7 @@ impl Registry {
     /// Adds an empty one to a block. [`Endpoints::set_registry`](super::Endpoints::set_registry)
     /// is what has controllers find it.
     pub fn add(device: &Device, block: &Block, ono: ONo) -> Result<Self, AddError> {
-        let object = device.add_at(
+        let object = device.add_numbered(
             block,
             ono,
             StreamEndpointRegistry::new("AES67 Stream Sources"),

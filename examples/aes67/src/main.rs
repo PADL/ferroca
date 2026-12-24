@@ -251,7 +251,7 @@ async fn run(options: Options) -> Result<(), Box<dyn Error>> {
     let advertisement =
         Advertisement::new(&device, listener.local_addr()?, Some(&config.interface));
     if config.recording.is_some() {
-        println!("recording from sample {}", engine.recorded_from());
+        println!("recording from sample {}", engine.recording_start());
     }
     if let Time::Clock(path) = &options.time
         && engine::read_clock(path).is_none()

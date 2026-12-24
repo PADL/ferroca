@@ -198,7 +198,7 @@ fn run(reactor: &'static Reactor) -> Result<(), zephyr_port::Error> {
         .expect("the numbers are all different");
     // for controllers to attach to whichever counters they like
     device
-        .add_at(
+        .add_numbered(
             &device.root(),
             NOTIFIER,
             CounterNotifier::new("Counter Notifier"),

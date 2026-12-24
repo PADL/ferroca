@@ -98,7 +98,7 @@ pub(crate) fn blob(value: &impl Encode) -> Vec<u8> {
     value.to_bytes().unwrap_or_default()
 }
 
-pub(crate) fn index_of(first: MediaStreamEndpointID, index: usize) -> MediaStreamEndpointID {
+pub(crate) fn nth_endpoint(first: MediaStreamEndpointID, index: usize) -> MediaStreamEndpointID {
     first + index as MediaStreamEndpointID
 }
 
@@ -224,7 +224,7 @@ pub(crate) fn describe(
                 });
             }
             endpoints.push(MediaStreamEndpoint {
-                id_internal: index_of(first, index),
+                id_internal: nth_endpoint(first, index),
                 id_external: external_id(index as u16, stream),
                 direction,
                 user_label: stream.name.clone(),

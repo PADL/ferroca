@@ -27,7 +27,7 @@ def behind(group, ahead):
         return sorted(found)[100]
 
 
-def runs_of(path):
+def find_runs(path):
     """What was played, as lengths of silence and of samples in order, whichever they begin with."""
     samples = array.array("i")
     with open(path, "rb") as file:
@@ -91,7 +91,7 @@ def test(one, two):
     for device in (one, two):
         device.process.send_signal(signal.SIGTERM)
         check(f"device {device.number} ends", device.process.wait(5) == 0)
-        runs = runs_of(device.recording)
+        runs = find_runs(device.recording)
         shape = ", ".join(f"{length / RATE:.3f} s {kind}" for kind, length in runs)
         played = [length / RATE for kind, length in runs if kind == "right" and length > RATE]
         check(f"device {device.number} played before and after that without a break", len(played) == 2 and played[0] > 5 and played[1] > 2.5, shape)

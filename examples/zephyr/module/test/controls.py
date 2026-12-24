@@ -86,7 +86,7 @@ def try_identify(board):
     def events(seconds):
         controller.told[BUTTON] = []
         seen = []
-        controller.wait_until(BUTTON, seen.append, seconds)  # which is never true
+        controller.wait_told(BUTTON, seen.append, seconds)  # which is never true
         return len(seen)
 
     count = events(1)

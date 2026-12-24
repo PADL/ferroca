@@ -42,17 +42,17 @@ static void follows_ptp(void)
 	struct media_clock clock;
 
 	media_clock_follow_ptp(&clock, RATE);
-	check(media_clock_at(&clock, 1000000000) == RATE, "PTP: a second is 48000 samples", 0);
-	check(media_clock_at(&clock, 1700000000ULL * 1000000000 + 20834) == 1700000000ULL * RATE + 1,
+	check(media_clock_index(&clock, 1000000000) == RATE, "PTP: a second is 48000 samples", 0);
+	check(media_clock_index(&clock, 1700000000ULL * 1000000000 + 20834) == 1700000000ULL * RATE + 1,
 	      "PTP: a sample begins on time", 0);
-	check(media_clock_at(&clock, 20833) == 0, "PTP: and not before", 0);
+	check(media_clock_index(&clock, 20833) == 0, "PTP: and not before", 0);
 	check(media_clock_age(&clock, EPOCH) == 0, "PTP: is always there", 0);
 	int wrong = 0;
 
 	for (uint64_t index = EPOCH / 1000000 * 48; index % 100000 != 0; index++) {
 		const uint64_t time = media_clock_time(&clock, index);
 
-		wrong += media_clock_at(&clock, time) != index || media_clock_at(&clock, time - 1) == index;
+		wrong += media_clock_index(&clock, time) != index || media_clock_index(&clock, time - 1) == index;
 	}
 	check(wrong == 0, "PTP: knows when a sample begins", wrong);
 }
@@ -85,7 +85,7 @@ static void follows_crf(double ppm)
 		const uint64_t middle = (talker(ppm, ahead) + talker(ppm, ahead + 1)) / 2;
 
 		if (index > 5 * RATE) {
-			const double out = (double)(int64_t)(media_clock_at(&clock, middle) - first -
+			const double out = (double)(int64_t)(media_clock_index(&clock, middle) - first -
 							     (ahead - begun));
 			worst = fmax(worst, fabs(out));
 		}
@@ -102,7 +102,7 @@ static void follows_crf(double ppm)
 
 	/* it stops for 5 s: this goes on, less than half a sample out */
 	const uint64_t later = 65 * RATE;
-	const uint64_t at = media_clock_at(&clock, talker(ppm, later) + 10000) - first;
+	const uint64_t at = media_clock_index(&clock, talker(ppm, later) + 10000) - first;
 
 	check(llabs((long long)(at - later)) <= 1, "CRF: goes on when the stream stops",
 	      (double)(int64_t)(at - later));
@@ -136,7 +136,7 @@ static void keeps_level(double sender, double player, double most_late, bool is_
 					       INTERVAL);
 			crf_index += INTERVAL;
 		}
-		const uint64_t index = media_clock_at(&clock, time);
+		const uint64_t index = media_clock_index(&clock, time);
 
 		if (i == 0) {
 			start = index;

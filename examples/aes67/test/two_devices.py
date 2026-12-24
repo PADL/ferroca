@@ -142,7 +142,7 @@ class Controller:
             if reader.take("HH") != (3, 11):
                 return False
             return is_so({reader.take("I"): reader.take("BH") for _ in range(reader.take("H"))})
-        return self.wait_until(STREAMS, is_told, seconds)
+        return self.wait_told(STREAMS, is_told, seconds)
 
     def wait_until_counted(self, counter, value, seconds=3):
         """Whether the notifier tells of just that."""
@@ -151,9 +151,9 @@ class Controller:
                 return False
             reader.blob()  # which set it is in
             return reader.take("HQ") == (counter, value)
-        return self.wait_until(NOTIFIER, is_told, seconds)
+        return self.wait_told(NOTIFIER, is_told, seconds)
 
-    def wait_until(self, emitter, is_told, seconds):
+    def wait_told(self, emitter, is_told, seconds):
         until = time.monotonic() + seconds
         while time.monotonic() < until:
             while self.told[emitter]:
@@ -259,7 +259,7 @@ class Device:
                 reader.take("I")  # its notifiers
         return counters
 
-    def is_in(self, group):
+    def has_joined(self, group):
         groups = subprocess.run(self.inside + ["cat", "/proc/net/igmp"], capture_output=True, text=True).stdout
         return bytes(reversed([int(byte) for byte in group.split(".")])).hex().upper() in groups
 
@@ -360,9 +360,9 @@ def test(one, two):
     check("unless one is chosen", one.configure(INPUT, session + film + "m=" + media, BY_ORDINAL, "2") == OK)
     check("a stream that is known by name is accepted", two.configure(INPUT, two.sources()["desk"]) == OK)
     for device, sender in ((one, two), (two, one)):
-        check("the group is not joined yet", not device.is_in(sender.group))
+        check("the group is not joined yet", not device.has_joined(sender.group))
         device.do(INPUT, CONNECT)
-        check("the group is joined", device.is_in(sender.group))
+        check("the group is joined", device.has_joined(sender.group))
         sender.do(OUTPUT, START)
     time.sleep(1)
     check("connected, it hears the stream", one.state(INPUT) == (CONNECTED, 0) and one.counters()[RECEIVED] > 500,
@@ -402,7 +402,7 @@ def test(one, two):
     check("and the other device hears of that", soon(lambda: two.sources()["desk"] == one.sdp()), two.sources())
 
     one.do(INPUT, STOP)
-    check("stopped, it is still joined", one.state(INPUT)[0] == CONNECTED and one.is_in(two.group))
+    check("stopped, it is still joined", one.state(INPUT)[0] == CONNECTED and one.has_joined(two.group))
     time.sleep(0.5)
     one.do(INPUT, START)
     time.sleep(1)
@@ -423,12 +423,12 @@ def test(one, two):
 
     received = one.counters()[RECEIVED]
     check("another SDP is accepted", one.configure(INPUT, sdp[two]) == OK)
-    check("and disconnects it", one.state(INPUT) == (READY, 0) and not one.is_in(two.group))
+    check("and disconnects it", one.state(INPUT) == (READY, 0) and not one.has_joined(two.group))
     time.sleep(0.5)
     one.do(INPUT, CONNECT_AND_START)
     time.sleep(1)
     one.do(INPUT, STOP_AND_DISCONNECT)
-    check("disconnected, it leaves the group", one.state(INPUT)[0] == READY and not one.is_in(two.group))
+    check("disconnected, it leaves the group", one.state(INPUT)[0] == READY and not one.has_joined(two.group))
     time.sleep(0.2)
     counters = one.counters()
     check("what is counted does not start again", counters[RECEIVED] >= received + 900 and counters[LOCKED] == 3, counters)

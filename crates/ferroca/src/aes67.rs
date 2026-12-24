@@ -233,7 +233,7 @@ impl Endpoints {
             interface.group_id.on_set;
             interface.target_network_settings.on_set;
         }
-        let interface = device.add_at(block, first_ono, interface)?;
+        let interface = device.add_numbered(block, first_ono, interface)?;
 
         let application = Application::new("AES67 Streams");
         cm4::describe(
@@ -251,7 +251,7 @@ impl Endpoints {
         application.label.set(description.name);
         application.adaptation_identifier.set(ADAPTATION.into());
         refuse! { application.stream_source_registry_ono.on_set; }
-        let application = device.add_at(block, first_ono + 1, application)?;
+        let application = device.add_numbered(block, first_ono + 1, application)?;
 
         let this = Self {
             interface,

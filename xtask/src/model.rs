@@ -139,14 +139,14 @@ fn element_id(node: Node) -> Option<(char, ElementId)> {
     ))
 }
 
-fn type_of(node: Node) -> String {
+fn element_type(node: Node) -> String {
     child_attribute(node, "properties", "type")
         .unwrap_or_default()
         .trim()
         .to_owned()
 }
 
-fn name_of(node: Node) -> Option<String> {
+fn element_name(node: Node) -> Option<String> {
     Some(node.attribute("name")?.trim().to_owned())
 }
 
@@ -182,7 +182,11 @@ fn declared_parameters(root: Node) -> Declared {
                     "inout" => Direction::InOut,
                     _ => return None,
                 };
-                Some((p.attribute((XMI, "id"))?.to_owned(), name_of(p)?, direction))
+                Some((
+                    p.attribute((XMI, "id"))?.to_owned(),
+                    element_name(p)?,
+                    direction,
+                ))
             })
             .collect();
         declared.insert(id.to_owned(), parameters);
@@ -221,8 +225,8 @@ fn read_class(element: Node, name: String, deprecated: bool, declared: &Declared
         .filter_map(|a| match element_id(*a)? {
             ('p', id) if id.level == level => Some(Property {
                 id,
-                name: name_of(*a)?,
-                ty: type_of(*a),
+                name: element_name(*a)?,
+                ty: element_type(*a),
                 is_static: child_attribute(*a, "properties", "static") == Some("1"),
                 initial: None,
                 deprecated: is_deprecated(*a),
@@ -238,7 +242,8 @@ fn read_class(element: Node, name: String, deprecated: bool, declared: &Declared
         let Some((letter, id)) = element_id(operation) else {
             continue;
         };
-        let (Some(name), Some(idref)) = (name_of(operation), operation.attribute((XMI, "idref")))
+        let (Some(name), Some(idref)) =
+            (element_name(operation), operation.attribute((XMI, "idref")))
         else {
             continue;
         };
@@ -246,7 +251,7 @@ fn read_class(element: Node, name: String, deprecated: bool, declared: &Declared
             continue;
         }
         let types: HashMap<_, _> = listed(operation, "parameters", "parameter")
-            .filter_map(|p| Some((p.attribute((XMI, "idref"))?, type_of(p))))
+            .filter_map(|p| Some((p.attribute((XMI, "idref"))?, element_type(p))))
             .collect();
         let parameters = declared
             .get(idref)
@@ -312,7 +317,7 @@ fn read_items(element: Node) -> Vec<Item> {
             };
             Some((
                 Item {
-                    name: name_of(a)?,
+                    name: element_name(a)?,
                     value,
                 },
                 is_deprecated(a),
@@ -349,8 +354,8 @@ fn read_datatype(
             listed(element, "attributes", "attribute")
                 .filter_map(|a| {
                     Some(Field {
-                        name: name_of(a)?,
-                        ty: type_of(a),
+                        name: element_name(a)?,
+                        ty: element_type(a),
                     })
                 })
                 .collect(),
@@ -392,7 +397,7 @@ impl Model {
         let mut classes = Vec::new();
         let mut datatypes = BTreeMap::new();
         for element in elements {
-            let Some(name) = name_of(element) else {
+            let Some(name) = element_name(element) else {
                 continue;
             };
             let deprecated = element

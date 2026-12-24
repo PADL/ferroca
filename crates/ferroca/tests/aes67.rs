@@ -581,7 +581,9 @@ fn a_notifier_stays_attached_as_an_endpoint_counts() {
         let (device, endpoints, _) = device();
         const NOTIFIER: ONo = 5000;
         let notifier = CounterNotifier::new("Notifier");
-        let notifier = device.add_at(&device.root(), NOTIFIER, notifier).unwrap();
+        let notifier = device
+            .add_numbered(&device.root(), NOTIFIER, notifier)
+            .unwrap();
         let mut controller = Controller::connect(&device);
         let count = |lost| {
             let counts = [

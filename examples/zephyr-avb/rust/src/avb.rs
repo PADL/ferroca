@@ -153,7 +153,7 @@ impl Avb {
         loop {
             {
                 let tick = pin!(self.reactor.sleep(Duration::from_millis(10)));
-                let message = pin!(self.packets.read_with(|| unsafe { packet_receive() }));
+                let message = pin!(self.packets.retry_read(|| unsafe { packet_receive() }));
                 if let Either::Left((result, _)) = select(message, tick).await {
                     result?;
                 }
