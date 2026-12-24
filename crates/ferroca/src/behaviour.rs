@@ -1,5 +1,8 @@
 //! The methods the library answers itself, unless the device does: those that concern the
 //! object tree, subscriptions, and items of a property that is a collection.
+//!
+//! Methods are numbered as in AES70-2: how deep in the class tree the class is that has it, and
+//! which of that class's it is. Comments give their names there.
 
 use crate::access::Controller;
 use crate::classes::{
@@ -37,6 +40,7 @@ pub(crate) fn answer(
     method: (u16, u16),
     parameters: Parameters<'_>,
 ) -> Option<Answer> {
+    // GetPath, which is a worker's 13th method and the others' 4th
     let has_path = object.cast::<Worker>().map(|_| 13).or_else(|| {
         let is_other = object.cast::<Agent>().is_some()
             || object.cast::<NetworkInterface>().is_some()
@@ -51,6 +55,7 @@ pub(crate) fn answer(
         );
     }
     if let (Some(worker), 2) = (object.cast::<Worker>(), method.0) {
+        // those of its ports, GetPortName to DeletePortClockMapEntry
         let method = match method.1 {
             6 => PortMethod::GetName,
             7 => PortMethod::SetName,
@@ -95,6 +100,7 @@ fn counting(
     parameters: Parameters<'_>,
 ) -> Option<Answer> {
     if object.cast::<CounterNotifier>().is_some() {
+        // GetLastUpdate
         return (method == (3, 1)).then(|| {
             parameters.read::<()>(0)?;
             Reply::new(1, &device.last_update(object.root().ono()))
@@ -102,13 +108,15 @@ fn counting(
     }
     if object.cast::<MediaTransportApplication>().is_some() && method.0 == 3 {
         let result = match method.1 {
+            // AttachEndpointCounterNotifier
             37 => parameters
                 .read(3)
                 .and_then(|(of, id, ono)| device.attach_notifier(object, Some(of), id, ono)),
+            // DetachEndpointCounterNotifier
             38 => parameters
                 .read(3)
                 .and_then(|(of, id, ono)| device.detach_notifier(object, Some(of), id, ono)),
-            // zero is every endpoint, or every counter
+            // ResetEndpointCounterSet, where zero is every endpoint, or every counter
             39 => parameters.read(2).and_then(|(wanted, id): (u32, u16)| {
                 let is_chosen = |of: Option<u32>| of.is_some_and(|of| wanted == 0 || of == wanted);
                 device.reset_counters(object, is_chosen, (id != 0).then_some(id))
@@ -118,7 +126,8 @@ fn counting(
         return Some(result.and(DONE));
     }
 
-    // the same methods, though numbered from elsewhere, and only the agent resets just one
+    // the same methods, though numbered from elsewhere, which is where GetCounter is, and only the
+    // agent resets just one
     let (set, get) = if let Some(interface) = object.cast::<NetworkInterface>() {
         (&interface.counter_set, (2, 21))
     } else if let Some(application) = object.cast::<NetworkApplication>() {
@@ -132,6 +141,7 @@ fn counting(
     }
     let is_own = |of: Option<u32>| of.is_none();
     let result = match method.1.checked_sub(get.1)? {
+        // GetCounter
         0 => {
             return Some(parameters.read(1).and_then(|id: u16| {
                 let set = set.borrow();
@@ -139,15 +149,19 @@ fn counting(
                 Reply::new(1, counter.ok_or(Status::ParameterOutOfRange)?)
             }));
         }
+        // AttachCounterNotifier
         1 => parameters
             .read(2)
             .and_then(|(id, ono)| device.attach_notifier(object, None, id, ono)),
+        // DetachCounterNotifier
         2 => parameters
             .read(2)
             .and_then(|(id, ono)| device.detach_notifier(object, None, id, ono)),
+        // ResetCounters, or an agent's ResetCounterSet
         3 => parameters
             .read(0)
             .and_then(|()| device.reset_counters(object, is_own, None)),
+        // ResetCounter
         4 if get.0 == 3 => parameters
             .read(1)
             .and_then(|id| device.reset_counters(object, is_own, Some(id))),
@@ -202,15 +216,19 @@ fn set_item<T: Encode + Decode + Clone + PartialEq + 'static>(
 
 fn position(switch: &Switch, method: (u16, u16), parameters: Parameters<'_>) -> Option<Answer> {
     Some(match method {
+        // GetPositionName
         (4, 3) => parameters
             .read(1)
             .and_then(|index| get_item(&switch.position_names, index)),
+        // SetPositionName
         (4, 4) => parameters
             .read(2)
             .and_then(|(index, name)| set_item(&switch.position_names, index, name)),
+        // GetPositionEnableFlag
         (4, 7) => parameters
             .read(1)
             .and_then(|index| get_item(&switch.position_enable_flags, index)),
+        // SetPositionEnableFlag
         (4, 8) => parameters
             .read(2)
             .and_then(|(index, on)| set_item(&switch.position_enable_flags, index, on)),
@@ -305,6 +323,7 @@ fn media_transport(
     parameters: Parameters<'_>,
 ) -> Option<Answer> {
     let endpoints = &application.endpoints;
+    // those of its ports, GetPortName to GetPortClockMapEntry
     let port_method = match method {
         4 => Some(PortMethod::GetName),
         5 => Some(PortMethod::SetName),
@@ -318,6 +337,7 @@ fn media_transport(
         return Some(port(&application.ports, clocks, method, parameters));
     }
     Some(match method {
+        // GetMaxEndpointCounts
         11 => parameters.read(0).and_then(|()| {
             let (outputs, inputs) = (
                 &application.max_output_endpoints,
@@ -325,13 +345,17 @@ fn media_transport(
             );
             Reply::new(2, &(outputs.get(), inputs.get()))
         }),
+        // GetMediaStreamModeCapability
         17 => get_by_id(
             &application.media_stream_mode_capabilities,
             |capability| capability.id,
             parameters,
         ),
+        // GetEndpoint
         22 => get_by_id(endpoints, |endpoint| endpoint.id_internal, parameters),
+        // GetEndpointStatus
         24 => get_entry(&application.endpoint_statuses, parameters),
+        // SetEndpointUserLabel
         28 => parameters
             .read(2)
             .and_then(|(id, label): (MediaStreamEndpointID, String)| {
@@ -342,6 +366,7 @@ fn media_transport(
                 });
                 DONE
             }),
+        // GetEndpointTimeSource
         32 => parameters.read(1).and_then(|id: MediaStreamEndpointID| {
             let endpoints = endpoints.borrow();
             let endpoint = endpoints.iter().find(|e| e.id_internal == id);
@@ -355,7 +380,9 @@ fn media_transport(
             let reference = (source.reference_type.get(), source.reference_id.get());
             Reply::new(2, &reference)
         }),
+        // GetEndpointCounterSet
         35 => get_entry(&application.endpoint_counter_sets, parameters),
+        // GetEndpointCounter
         36 => parameters.read(2).and_then(|(endpoint, id): (_, u16)| {
             let sets = application.endpoint_counter_sets.borrow();
             let counters = sets.get(&endpoint).map(|set| &set.counters);
@@ -372,7 +399,9 @@ fn transport_session(
     parameters: Parameters<'_>,
 ) -> Option<Answer> {
     Some(match method {
+        // GetSession
         3 => get_by_id(&agent.sessions, |session| session.id_internal, parameters),
+        // GetSessionStatus
         12 => get_entry(&agent.session_statuses, parameters),
         _ => return None,
     })
@@ -461,6 +490,7 @@ fn search(
     };
     let role = |object: &dyn Object| Some(String::from(object.root().role()));
     Some(match method {
+        // GetActionObjectsRecursive
         (3, 6) => parameters.read(0).and_then(|()| {
             let mut members = Vec::new();
             walk(device, block, true, &mut |object| {
@@ -471,9 +501,13 @@ fn search(
             });
             Reply::new(1, &members)
         }),
+        // FindActionObjectsByRole
         (3, 17) => find(false, role),
+        // FindActionObjectsByRoleRecursive
         (3, 18) => find(true, role),
+        // FindActionObjectsByLabelRecursive
         (3, 19) => find(true, label),
+        // FindActionObjectsByRolePath
         (3, 20) => parameters
             .read(2)
             .and_then(|(wanted, flags): (Vec<String>, Flags)| {
@@ -492,6 +526,7 @@ fn search(
 
 /// Whether a method only adds or removes a subscription of the controller's own.
 pub(crate) fn is_subscribing(object: &dyn Object, method: (u16, u16)) -> bool {
+    // all but Disable- and ReEnableNotifications, and GetMaximumSubscriberContextLength
     object.cast::<SubscriptionManager>().is_some() && matches!(method, (3, 1 | 2 | 5 | 6 | 8..=11))
 }
 
@@ -526,6 +561,7 @@ fn subscribe(
         Ok((emitter, property, mode))
     };
     Some(match method {
+        // AddSubscription
         (3, 1) => parameters.read(5).and_then(
             |(event, method, context, mode, _): (
                 Event,
@@ -543,6 +579,7 @@ fn subscribe(
                 )
             },
         ),
+        // RemoveSubscription
         (3, 2) => parameters
             .read(2)
             .and_then(|(event, method): (Event, Method)| {
@@ -552,11 +589,13 @@ fn subscribe(
                     &new(event.event_id, None, ev1(method, Vec::new())),
                 )
             }),
+        // DisableNotifications
         (3, 3) => parameters.read(0).and_then(|()| {
             manager.notifications_disabled.emit(&Default::default());
             manager.state.set(SubscriptionManagerState::EventsDisabled);
             DONE
         }),
+        // ReEnableNotifications
         (3, 4) => parameters.read(0).and_then(|()| {
             manager.state.set(SubscriptionManagerState::Normal);
             let object_list = device.unannounced.take().into_iter().collect();
@@ -565,6 +604,7 @@ fn subscribe(
                 .emit(&ObjectListEventData { object_list });
             DONE
         }),
+        // AddPropertyChangeSubscription
         (3, 5) => parameters.read(6).and_then(
             |(emitter, property, method, context, (mode, _)): (
                 ONo,
@@ -582,6 +622,7 @@ fn subscribe(
                 )
             },
         ),
+        // RemovePropertyChangeSubscription
         (3, 6) => {
             parameters
                 .read(3)
@@ -593,9 +634,11 @@ fn subscribe(
                     )
                 })
         }
+        // GetMaximumSubscriberContextLength
         (3, 7) => parameters
             .read(0)
             .and_then(|()| Reply::new(1, &(MAX_CONTEXT_LEN as u16))),
+        // AddSubscription2
         (3, 8) => read_ev2().and_then(|(event, mode)| {
             add(
                 device,
@@ -605,6 +648,7 @@ fn subscribe(
                 mode,
             )
         }),
+        // RemoveSubscription2
         (3, 9) => read_ev2().and_then(|(event, _)| {
             remove(
                 device,
@@ -612,6 +656,7 @@ fn subscribe(
                 &new(event.event_id, None, Subscriber::Ev2),
             )
         }),
+        // AddPropertyChangeSubscription2
         (3, 10) => read_property_ev2().and_then(|(emitter, property, mode)| {
             add(
                 device,
@@ -621,6 +666,7 @@ fn subscribe(
                 mode,
             )
         }),
+        // RemovePropertyChangeSubscription2
         (3, 11) => read_property_ev2().and_then(|(emitter, property, _)| {
             remove(
                 device,

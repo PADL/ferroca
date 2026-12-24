@@ -203,6 +203,7 @@ impl Inner {
 
     /// Recounts if a command is to do with an application's counters.
     pub(crate) fn recount_before(&self, object: &dyn Object, method: (u16, u16)) {
+        // GetEndpointCounterSets to ResetEndpointCounterSet
         let is_counting = method.0 == 3 && (34..=39).contains(&method.1);
         if is_counting && object.cast::<MediaTransportApplication>().is_some() {
             self.recount(object.root().ono());
@@ -227,12 +228,14 @@ impl Inner {
         method: (u16, u16),
         parameters: Parameters<'_>,
     ) -> Result<Option<Vec<u8>>, Status> {
+        // SetFilterParameters
         if object.cast::<CounterNotifier>().is_some() && method == (3, 3) {
             let filter: CounterNotifierFilterParameters = parameters.read(1)?;
             if filter.period != 0.0 && !PERIODS.contains(&filter.period) {
                 return Err(Status::ParameterOutOfRange);
             }
         }
+        // SetCounterSet
         let Some(agent) = object
             .cast::<CounterSetAgent>()
             .filter(|_| method == (3, 2))

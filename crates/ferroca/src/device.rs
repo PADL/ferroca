@@ -240,8 +240,9 @@ impl Device {
         device
     }
 
-    /// Has `check` allow or refuse, usually with [`Status::PermissionDenied`], whatever a controller
-    /// asks to do, before anything is done. Without one every controller may do everything.
+    /// Has `check` allow or refuse, usually with [`Status::PermissionDenied`], whatever a
+    /// controller asks to do, before anything is done. Without one every controller may do
+    /// everything.
     ///
     /// A subscription is to read its emitter, and is only checked when it is made. What an object
     /// says of others is not hidden: a block still lists members that a controller may not read.
@@ -551,6 +552,7 @@ impl Inner {
         // find out what it is and that it is locked
         if method.0 == 1 {
             check(match method.1 {
+                // SetLockNoReadWrite, Unlock and SetLockNoWrite
                 3 | 4 | 6 => Access::Write,
                 _ => Access::Read,
             })?;
@@ -597,16 +599,23 @@ impl Inner {
             return Err(Status::InvalidRequest);
         }
         match index {
+            // GetClassIdentification
             1 => Reply::new(1, &object.class().identification()),
+            // GetLockable
             2 => Reply::new(1, &root.lockable()),
+            // SetLockNoReadWrite
             3 => root
                 .acquire_lock(session, LockNoReadWrite)
                 .map(|()| Reply::default()),
+            // Unlock
             4 => root.release_lock(session).map(|()| Reply::default()),
+            // GetRole
             5 => Reply::new(1, &root.role()),
+            // SetLockNoWrite
             6 => root
                 .acquire_lock(session, LockNoWrite)
                 .map(|()| Reply::default()),
+            // GetLockState
             7 => Reply::new(1, &root.lock_state()),
             _ => Err(Status::BadMethod),
         }
