@@ -122,10 +122,9 @@ fn counting(
         (&interface.counter_set, (2, 21))
     } else if let Some(application) = object.cast::<NetworkApplication>() {
         (&application.counter_set, (2, 11))
-    } else if let Some(agent) = object.cast::<CounterSetAgent>() {
-        (&agent.counter_set, (3, 3))
     } else {
-        return None;
+        let agent = object.cast::<CounterSetAgent>()?;
+        (&agent.counter_set, (3, 3))
     };
     if method.0 != get.0 {
         return None;
