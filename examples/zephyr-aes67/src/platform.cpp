@@ -1,6 +1,7 @@
 #include "platform.hpp"
 
 #include "engine.h"
+#include "launch.hpp"
 #include "system.h"
 
 #include <player.h>
@@ -79,7 +80,7 @@ class Input final : public ReceivePort
     std::array<std::array<uint8_t, MAX_DATAGRAM>, BATCH> buffers_{};
 };
 
-/// Sends each packet at once: there is one every tick.
+/// Sends each packet at once, there being one every tick, or has the hardware do so in time.
 class Output final : public SendPort
 {
   public:
@@ -92,11 +93,21 @@ class Output final : public SendPort
     auto send_rendered(rtp::RtpHeader const& header, size_t const length, PayloadRenderer const& render) noexcept
         -> bool override
     {
+        return send_rendered_at(header, length, render, 0);
+    }
+
+    auto send_rendered_at(
+        rtp::RtpHeader const& header,
+        size_t const length,
+        PayloadRenderer const& render,
+        uint64_t const departure) noexcept -> bool override
+    {
         auto const offset = rtp::serialize_rtp_header(header, length, std::span{buffer_});
         if (!offset || !render(std::span{buffer_}.subspan(*offset, length))) {
             return false;
         }
-        refused_ += udp_send(socket_.get(), buffer_.data(), *offset + length, to_.data(), port_) ? 0 : 1;
+        uint64_t const launch = departure == 0 ? 0 : launch_time(header.timestamp, departure);
+        refused_ += udp_send(socket_.get(), buffer_.data(), *offset + length, to_.data(), port_, launch) ? 0 : 1;
         return true;
     }
 
@@ -213,7 +224,7 @@ auto ptp_ns() noexcept -> uint64_t
     return system_ns();
 }
 
-auto open_transport(char const* /*interface*/) -> StatusValue<std::unique_ptr<Transport>>
+auto open_transport(char const* /*interface*/, bool /*is_timed*/) -> StatusValue<std::unique_ptr<Transport>>
 {
     return std::make_unique<ZephyrTransport>();
 }
@@ -281,7 +292,7 @@ auto Announcer::send(bool const is_deletion, std::string_view const sdp) -> Stat
         return statusbar::failure(length.error());
     }
     auto const group = octets(sap::SapAnnouncer::GROUP);
-    if (!udp_send(socket_.get(), packet.data(), *length, group.data(), sap::SapAnnouncer::PORT)) {
+    if (!udp_send(socket_.get(), packet.data(), *length, group.data(), sap::SapAnnouncer::PORT, 0)) {
         return statusbar::failure(std::errc::io_error);
     }
     return statusbar::success();

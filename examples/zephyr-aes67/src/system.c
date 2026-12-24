@@ -186,6 +186,11 @@ int udp_open_sender(uint8_t ttl, uint8_t dscp)
 		zsock_close(fd);
 		return error;
 	}
+#if defined(CONFIG_NET_CONTEXT_TXTIME)
+	int on = 1;
+
+	(void)zsock_setsockopt(fd, SOL_SOCKET, SO_TXTIME, &on, sizeof(on));
+#endif
 	return fd;
 }
 
@@ -220,10 +225,29 @@ int udp_receive(int fd, uint8_t *data, size_t size, uint8_t from[4], uint16_t *p
 	return count;
 }
 
-bool udp_send(int fd, const uint8_t *data, size_t size, const uint8_t to[4], uint16_t port)
+bool udp_send(int fd, const uint8_t *data, size_t size, const uint8_t to[4], uint16_t port,
+	      uint64_t launch)
 {
 	struct sockaddr_in address = to_sockaddr(to, port);
+	struct iovec part = {.iov_base = (void *)data, .iov_len = size};
+	struct msghdr message = {
+		.msg_name = &address,
+		.msg_namelen = sizeof(address),
+		.msg_iov = &part,
+		.msg_iovlen = 1,
+	};
+	union {
+		struct cmsghdr header;
+		uint8_t space[CMSG_SPACE(sizeof(launch))];
+	} control = {0};
 
-	return zsock_sendto(fd, data, size, ZSOCK_MSG_DONTWAIT, (struct sockaddr *)&address,
-			    sizeof(address)) == size;
+	if (launch != 0) {
+		message.msg_control = &control;
+		message.msg_controllen = sizeof(control);
+		control.header.cmsg_len = CMSG_LEN(sizeof(launch));
+		control.header.cmsg_level = SOL_SOCKET;
+		control.header.cmsg_type = SCM_TXTIME;
+		memcpy(CMSG_DATA(&control.header), &launch, sizeof(launch));
+	}
+	return zsock_sendmsg(fd, &message, ZSOCK_MSG_DONTWAIT) == size;
 }

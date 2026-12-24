@@ -32,7 +32,9 @@ auto local_ns() noexcept -> uint64_t;
 /// UTC, as ptp4l or phc2sys does.
 auto ptp_ns() noexcept -> uint64_t;
 
-auto open_transport(char const* interface) -> StatusValue<std::unique_ptr<padl::aes67::Transport>>;
+/// If it `is_timed`, packets that have launch times are sent with them, for the system to keep until
+/// then. They are of its TAI clock.
+auto open_transport(char const* interface, bool is_timed) -> StatusValue<std::unique_ptr<padl::aes67::Transport>>;
 
 using Announcer = padl::sap::SapAnnouncer;
 using Discovery = padl::sap::SapReceiver;

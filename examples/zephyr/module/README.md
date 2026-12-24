@@ -59,6 +59,24 @@ The AES67 and Milan examples both have these, from `../port/src/controls.rs`:
 
 What a board does not have is left out, so a Nucleo has only the last three.
 
+## Launch times
+
+The examples' streams are to go at even intervals, but the processor may be busy when a packet is due.
+Hardware that has launch times is given each packet early, and sends it when its PTP clock gets to the
+time that it was given. `launch/launch.h` says how early that is. Of the boards here, only the i.MX
+RT1170's gigabit port can do this, which is `ENET_1G`: the 10/100 one cannot, and nor can a Nucleo's.
+There packets are sent when they are made, as they are on any board whose driver lacks this.
+
+Zephyr's driver for that port does not have it, so `patches` has a change to it, for Zephyr 4.5:
+
+```sh
+git -C $ZEPHYR_BASE apply $PWD/patches/0001-eth_nxp_enet-launch-times.patch
+```
+
+The examples need nothing else, and build and run without it. `CONFIG_FERROCA_LAUNCH_LEAD_US` is how
+early packets are made. **This has been built, but not run on a board.** NXP says little about how the
+hardware behaves, so the driver timestamps one packet in 16, and logs a warning if one goes early.
+
 ## Testing
 
 None of these needs a board. The arithmetic of the clocks, on the machine itself: see
@@ -67,5 +85,9 @@ None of these needs a board. The arithmetic of the clocks, on the machine itself
 ```sh
 west build -b native_sim/native/64 -d /tmp/ferroca-sound test/sound && /tmp/ferroca-sound/zephyr/zephyr.exe
 ```
+
+Launch times, with a thread that keeps packets as the hardware would, are in either example's own tests
+if it is built with `-DEXTRA_CONF_FILE=<this folder>/test/simulated/launch.conf`. That shows that the
+examples give packets the right times in time, but says nothing of the driver.
 
 And the controls, over OCA, in either example: see `test/controls.py`.

@@ -1,7 +1,10 @@
 #include "platform.hpp"
 
 #include "engine.h"
+#include "launch.hpp"
+#include "padl/aes67/aes67_socket.hpp"
 #include "padl/aes67/aes67_udp_transport.hpp"
+#include "padl/rtp/rtp_header.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -11,6 +14,7 @@
 #include <ctime>
 #include <fcntl.h>
 #include <ifaddrs.h>
+#include <linux/net_tstamp.h>
 #include <net/if.h>
 #include <netinet/in.h>
 #include <poll.h>
@@ -31,6 +35,123 @@ auto read_ns(clockid_t const clock) noexcept -> uint64_t
     clock_gettime(clock, &time);
     return static_cast<uint64_t>(time.tv_sec) * SECOND_NS + static_cast<uint64_t>(time.tv_nsec);
 }
+
+using namespace padl;
+using namespace padl::aes67;
+using statusbar::StatusValue;
+
+/// Sends each packet with its launch time, by SO_TXTIME. The interface has to have a queueing
+/// discipline that keeps them until then: see README.md.
+class TimedOutput final : public SendPort
+{
+  public:
+    /// For `tc` to tell them by. No IP type of service is given this one, so nothing else has it.
+    static constexpr int PRIORITY = 5;
+
+    TimedOutput(statusbar::net::FileDescriptor fd, Endpoint const& destination) noexcept
+        : fd_{std::move(fd)}
+        , destination_{statusbar::net::ipv4_sockaddr_in(destination.address, destination.port)}
+    {}
+
+    auto send_rendered(rtp::RtpHeader const& header, size_t const length, PayloadRenderer const& render) noexcept
+        -> bool override
+    {
+        return send_rendered_at(header, length, render, platform::ptp_ns());
+    }
+
+    auto send_rendered_at(
+        rtp::RtpHeader const& header,
+        size_t const length,
+        PayloadRenderer const& render,
+        uint64_t const departure) noexcept -> bool override
+    {
+        auto const offset = rtp::serialize_rtp_header(header, length, std::span{buffer_});
+        if (!offset || !render(std::span{buffer_}.subspan(*offset, length))) {
+            return false;
+        }
+        // one whose time has passed when it gets there is thrown away, not sent late
+        uint64_t const launch = std::max(launch_time(header.timestamp, departure), platform::ptp_ns() + LEAST_LEFT_NS);
+        refused_ += send(*offset + length, launch) ? 0 : 1;
+        return true;
+    }
+
+    auto flush() noexcept -> size_t override { return std::exchange(refused_, 0); }
+
+  private:
+    static constexpr uint64_t LEAST_LEFT_NS = 100'000;
+
+    [[nodiscard]] auto send(size_t const size, uint64_t const launch) noexcept -> bool
+    {
+        iovec part{.iov_base = buffer_.data(), .iov_len = size};
+        alignas(cmsghdr) std::array<std::byte, CMSG_SPACE(sizeof(launch))> control{};
+        msghdr message{};
+        message.msg_name = &destination_;
+        message.msg_namelen = sizeof(destination_);
+        message.msg_iov = &part;
+        message.msg_iovlen = 1;
+        message.msg_control = control.data();
+        message.msg_controllen = control.size();
+        cmsghdr* const header = CMSG_FIRSTHDR(&message);
+        header->cmsg_level = SOL_SOCKET;
+        header->cmsg_type = SCM_TXTIME;
+        header->cmsg_len = CMSG_LEN(sizeof(launch));
+        std::memcpy(CMSG_DATA(header), &launch, sizeof(launch));
+        return ::sendmsg(fd_.get(), &message, MSG_DONTWAIT) == static_cast<ssize_t>(size);
+    }
+
+    statusbar::net::FileDescriptor fd_;
+    sockaddr_in destination_;
+    size_t refused_{0};
+    std::array<uint8_t, UdpTransport::MAX_DATAGRAM> buffer_{};
+};
+
+/// A UdpTransport, but for how it sends.
+class TimedTransport final : public Transport
+{
+  public:
+    TimedTransport(std::unique_ptr<UdpTransport> udp, InterfaceInfo interface) noexcept
+        : udp_{std::move(udp)}
+        , interface_{std::move(interface)}
+    {}
+
+    [[nodiscard]] auto local_address() const noexcept -> statusbar::ip::IPv4Address override { return udp_->local_address(); }
+    [[nodiscard]] auto local_mac() const noexcept -> std::optional<statusbar::ieee::Eui48> override { return udp_->local_mac(); }
+    [[nodiscard]] auto is_local_address(statusbar::ip::IPv4Address const& address) const noexcept -> bool override
+    {
+        return udp_->is_local_address(address);
+    }
+    [[nodiscard]] auto open_receive(Endpoint const& destination) -> StatusValue<std::unique_ptr<ReceivePort>> override
+    {
+        return udp_->open_receive(destination);
+    }
+    [[nodiscard]] auto open_receive_from(Endpoint const& destination, statusbar::ip::IPv4Address const& source)
+        -> StatusValue<std::unique_ptr<ReceivePort>> override
+    {
+        return udp_->open_receive_from(destination, source);
+    }
+
+    [[nodiscard]] auto open_send(SendOptions const& options) -> StatusValue<std::unique_ptr<SendPort>> override
+    {
+        if (options.vlan) {
+            return statusbar::failure(std::errc::operation_not_supported);
+        }
+        auto fd = open_send_socket(interface_, options);
+        if (!fd) {
+            return statusbar::failure(fd.error());
+        }
+        sock_txtime const timed{.clockid = CLOCK_TAI, .flags = 0};
+        int const priority = TimedOutput::PRIORITY;
+        if (::setsockopt(fd->get(), SOL_SOCKET, SO_TXTIME, &timed, sizeof(timed)) != 0 ||
+            ::setsockopt(fd->get(), SOL_SOCKET, SO_PRIORITY, &priority, sizeof(priority)) != 0) {
+            return statusbar::failure(std::error_code{errno, std::generic_category()});
+        }
+        return std::make_unique<TimedOutput>(std::move(*fd), options.destination);
+    }
+
+  private:
+    std::unique_ptr<UdpTransport> udp_;
+    InterfaceInfo interface_;
+};
 
 }  // namespace
 
@@ -78,13 +199,20 @@ auto ptp_ns() noexcept -> uint64_t
     return read_ns(CLOCK_TAI);
 }
 
-auto open_transport(char const* const interface) -> StatusValue<std::unique_ptr<padl::aes67::Transport>>
+auto open_transport(char const* const interface, bool const is_timed) -> StatusValue<std::unique_ptr<padl::aes67::Transport>>
 {
     auto transport = padl::aes67::UdpTransport::open(interface);
     if (!transport) {
         return statusbar::failure(transport.error());
     }
-    return std::move(*transport);
+    if (!is_timed) {
+        return std::move(*transport);
+    }
+    auto info = padl::aes67::find_interface(interface);
+    if (!info) {
+        return statusbar::failure(info.error());
+    }
+    return std::make_unique<TimedTransport>(std::move(*transport), std::move(*info));
 }
 
 auto open_announcer(char const* const interface, statusbar::ip::IPv4Address const& from) -> StatusValue<std::unique_ptr<Announcer>>

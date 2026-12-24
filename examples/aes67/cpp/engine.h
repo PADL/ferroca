@@ -47,6 +47,9 @@ struct engine_config {
 	const char *recording;
 	/* how long after a sample's own time it is played, in samples */
 	uint32_t link_offset;
+	/* how long before a packet is to go it is made, in samples, for what sends it to keep until
+	 * then; or none, and it is sent when it is to go */
+	uint32_t launch_lead;
 	uint16_t port;
 	uint16_t channels;
 	/* send a tone, rather than samples that say which they are */

@@ -42,7 +42,7 @@ auto local_ns() noexcept -> uint64_t;
 auto ptp_ns() noexcept -> uint64_t;
 
 /// There is only one interface, so its name does not matter, here or below.
-auto open_transport(char const* interface) -> StatusValue<std::unique_ptr<padl::aes67::Transport>>;
+auto open_transport(char const* interface, bool is_timed) -> StatusValue<std::unique_ptr<padl::aes67::Transport>>;
 auto prefix_length(statusbar::ip::IPv4Address const& address) noexcept -> uint8_t;
 
 /// A socket, or none.

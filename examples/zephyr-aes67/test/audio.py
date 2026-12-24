@@ -163,6 +163,8 @@ def main(folder):
             assert one.apply(INPUT, STOP_AND_DISCONNECT) == OK and one.apply(INPUT, CONNECT_AND_START) == OK
         received = one.counters()[RECEIVED]
         check("a stream can be connected again and again", soon(lambda: one.counters()[RECEIVED] > received + 500))
+        for device in devices:
+            device.check_launches()
     finally:
         for device in devices:
             device.stop()

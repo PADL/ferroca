@@ -1,0 +1,273 @@
+drivers: ethernet: nxp_enet: send packets at launch times
+
+ENET_1G's enhanced descriptors have a launch time, for which the MAC keeps
+a packet until its 1588 timer gets there. Offer that as ETHERNET_TXTIME:
+packets with a TX time, as SO_TXTIME gives them, go into a second ring.
+
+--- a/drivers/ethernet/Kconfig.nxp_enet
++++ b/drivers/ethernet/Kconfig.nxp_enet
+@@ -55,6 +55,26 @@
+ 	help
+ 	  Set the number of TX buffers provided to the NXP ENET driver.
+ 
++config ETH_NXP_ENET_TXTIME
++	bool "Launch times"
++	default y
++	depends on NET_PKT_TXTIME && PTP_CLOCK_NXP_ENET
++	depends on SOC_SERIES_IMXRT11XX
++	help
++	  Have ENET_1G send each packet that has a TX time, as SO_TXTIME gives
++	  it, when its PTP clock gets to that time. They have a descriptor ring
++	  of their own, whose traffic class the MAC's credit-based shaper gives
++	  up to 43% of the link. The 10/100M ENET does not have launch times.
++
++config ETH_NXP_ENET_TXTIME_BUFFERS
++	int "Number of TX buffers for packets with launch times"
++	default 16
++	range 1 64
++	depends on ETH_NXP_ENET_TXTIME
++	help
++	  Set how many packets with launch times can be waiting for them. More
++	  than this are dropped.
++
+ config ETH_NXP_ENET_RX_THREAD_STACK_SIZE
+ 	int "NXP ENET RX thread stack size"
+ 	default 1600
+--- a/drivers/ethernet/eth_nxp_enet.c
++++ b/drivers/ethernet/eth_nxp_enet.c
+@@ -68,6 +68,18 @@
+ 
+ #define RING_ID 0
+ 
++#if defined(CONFIG_ETH_NXP_ENET_TXTIME)
++/* The ring, and class, of packets with launch times */
++#define TXTIME_RING_ID 1
++#define RING_COUNT     2
++/* A packet with less time than this left is sent at once */
++#define TXTIME_LEAST_NS (20 * NSEC_PER_USEC)
++/* The MAC only compares the nanoseconds within a second */
++#define TXTIME_MOST_NS  (NSEC_PER_SEC / 2)
++#else
++#define RING_COUNT 1
++#endif
++
+ enum mac_address_source {
+ 	MAC_ADDR_SOURCE_UNIQUE,
+ 	MAC_ADDR_SOURCE_FUSED,
+@@ -84,7 +96,7 @@
+ 	/* Deprecated */
+ 	enum mac_address_source mac_addr_source;
+ 
+-	enet_buffer_config_t buffer_config[1];
++	enet_buffer_config_t buffer_config[RING_COUNT];
+ 	uint8_t phy_mode;
+ 	void (*irq_config_func)(void);
+ 	const struct device *phy_dev;
+@@ -269,6 +281,90 @@
+ 	}
+ }
+ 
++#if defined(CONFIG_ETH_NXP_ENET_TXTIME)
++static inline bool eth_nxp_enet_has_txtime(const struct device *dev)
++{
++	const struct nxp_enet_mac_config *config = dev->config;
++	ENET_Type *base = (ENET_Type *)DEVICE_MMIO_GET(config->module_dev);
++
++	return FSL_FEATURE_ENET_INSTANCE_HAS_AVBn(base) == 1;
++}
++
++/* Says so if the packet last sent from a descriptor did not wait for its launch time */
++static void eth_nxp_enet_check_txtime(volatile enet_tx_bd_struct_t *desc)
++{
++	static bool is_reported;
++	uint32_t launch = desc->txLaunchTimeLow | (uint32_t)desc->txLaunchTimeHigh << 16;
++	int32_t late = (int32_t)(desc->timestamp - launch);
++
++	if ((desc->controlExtend1 & ENET_BUFFDESCRIPTOR_TX_USETXLAUNCHTIME_MASK) == 0 ||
++	    (desc->controlExtend1 & ENET_BUFFDESCRIPTOR_TX_TIMESTAMP_MASK) == 0 || is_reported) {
++		return;
++	}
++
++	if (late > (int32_t)(NSEC_PER_SEC / 2)) {
++		late -= NSEC_PER_SEC;
++	} else if (late < -(int32_t)(NSEC_PER_SEC / 2)) {
++		late += NSEC_PER_SEC;
++	}
++
++	if (late < 0) {
++		is_reported = true;
++		LOG_WRN("A packet went %d ns before its launch time", -late);
++	}
++}
++
++static int eth_nxp_enet_tx_at(const struct device *dev, struct net_pkt *pkt)
++{
++	const struct nxp_enet_mac_config *config = dev->config;
++	struct nxp_enet_mac_data *data = dev->data;
++	enet_tx_bd_ring_t *ring = &data->enet_handle.txBdRing[TXTIME_RING_ID];
++	volatile enet_tx_bd_struct_t *desc = &ring->txBdBase[ring->txGenIdx];
++	uint16_t total_len = net_pkt_get_len(pkt);
++	uint16_t control = ENET_BUFFDESCRIPTOR_TX_INTERRUPT_MASK | ENET_BD_FTYPE(TXTIME_RING_ID);
++	uint32_t launch = net_pkt_timestamp(pkt)->nanosecond;
++	struct net_ptp_time now;
++	net_time_t left;
++	int ret;
++
++	/* This ring has no interrupt. Its descriptors are looked at when they are needed again. */
++	if ((desc->control & ENET_BUFFDESCRIPTOR_TX_READY_MASK) != 0) {
++		return -ENOBUFS;
++	}
++
++	eth_nxp_enet_check_txtime(desc);
++
++	ret = net_pkt_read(pkt, data->tx_frame_buf, total_len);
++	if (ret) {
++		return ret;
++	}
++
++	if (IS_ENABLED(CONFIG_ETH_NXP_ENET_HW_ACCELERATION)) {
++		eth_nxp_enet_clear_tx_chksum(data->tx_frame_buf, total_len);
++	}
++
++	ptp_clock_get(config->ptp_clock, &now);
++	left = net_pkt_timestamp_ns(pkt) - net_ptp_time_to_ns(&now);
++	if (left >= TXTIME_LEAST_NS && left <= TXTIME_MOST_NS) {
++		control |= ENET_BUFFDESCRIPTOR_TX_USETXLAUNCHTIME_MASK;
++	}
++
++	desc->txLaunchTimeLow = (uint16_t)launch;
++	desc->txLaunchTimeHigh = (uint16_t)(launch >> 16);
++	desc->controlExtend1 = control;
++
++	/* One in each round of the ring is timestamped, as that is an interrupt, so that
++	 * eth_nxp_enet_check_txtime() can tell when it went.
++	 */
++	if (ENET_SendFrame(data->base, &data->enet_handle, data->tx_frame_buf, total_len,
++			   TXTIME_RING_ID, ring->txGenIdx == 0, NULL) != kStatus_Success) {
++		return -EIO;
++	}
++
++	return 0;
++}
++#endif /* CONFIG_ETH_NXP_ENET_TXTIME */
++
+ static int eth_nxp_enet_tx(const struct device *dev, struct net_pkt *pkt)
+ {
+ 	struct nxp_enet_mac_data *data = dev->data;
+@@ -276,6 +372,14 @@
+ 	bool frame_is_timestamped;
+ 	status_t ret;
+ 
++#if defined(CONFIG_ETH_NXP_ENET_TXTIME)
++	/* A packet to be timestamped may have an earlier one's time in it */
++	if (net_pkt_timestamp_ns(pkt) != 0 && !net_pkt_is_tx_timestamping(pkt) &&
++	    eth_nxp_enet_has_txtime(dev)) {
++		return eth_nxp_enet_tx_at(dev, pkt);
++	}
++#endif
++
+ 	/* Wait for a TX buffer descriptor to be available */
+ 	k_sem_take(&data->tx_buf_sem, K_FOREVER);
+ 
+@@ -329,6 +433,12 @@
+ #endif
+ 		ETHERNET_LINK_100BASE;
+ 
++#if defined(CONFIG_ETH_NXP_ENET_TXTIME)
++	if (eth_nxp_enet_has_txtime(dev)) {
++		caps |= ETHERNET_TXTIME;
++	}
++#endif
++
+ 	if (config->phy_mode == NXP_ENET_RGMII_MODE) {
+ 		caps |= ETHERNET_LINK_1000BASE;
+ 	}
+@@ -833,6 +943,12 @@
+ 		return -EINVAL;
+ 	}
+ 
++#if defined(CONFIG_ETH_NXP_ENET_TXTIME)
++	if (eth_nxp_enet_has_txtime(dev)) {
++		enet_config.ringNum = RING_COUNT;
++	}
++#endif
++
+ 	enet_config.callback = eth_callback;
+ 	enet_config.userData = (void *)dev;
+ 
+@@ -843,6 +959,19 @@
+ 		  data->mac_addr,
+ 		  enet_module_clock_rate);
+ 
++#if defined(CONFIG_ETH_NXP_ENET_TXTIME)
++	if (eth_nxp_enet_has_txtime(dev)) {
++		/* Only the credit-based scheme goes by a descriptor's class. Launch times space
++		 * the packets, so all this has to do is leave the other ring some of the link.
++		 */
++		const enet_avb_config_t avb_config = {
++			.idleSlope = {kENET_IdleSlope384},
++		};
++
++		ENET_AVBConfigure(data->base, &data->enet_handle, &avb_config);
++	}
++#endif
++
+ #ifdef CONFIG_MDIO_NXP_ENET
+ 	nxp_enet_driver_cb(config->mdio, NXP_ENET_MDIO, NXP_ENET_MODULE_RESET, NULL);
+ #endif
+@@ -995,6 +1124,37 @@
+ 	.txFrameInfo = NULL
+ #endif
+ 
++#if defined(CONFIG_ETH_NXP_ENET_TXTIME)
++/* Nothing is received in the second ring, but the driver has to be given one */
++#define NXP_ENET_TXTIME_BUFFERS(n)							\
++	static volatile __aligned(ENET_BUFF_ALIGNMENT) _nxp_enet_dma_desc_section	\
++		enet_rx_bd_struct_t nxp_enet_##n##_txtime_rx_buffer_desc[1];		\
++	static volatile __aligned(ENET_BUFF_ALIGNMENT) _nxp_enet_dma_desc_section	\
++		enet_tx_bd_struct_t nxp_enet_##n##_txtime_buffer_desc			\
++			[CONFIG_ETH_NXP_ENET_TXTIME_BUFFERS];				\
++	static uint8_t __aligned(ENET_BUFF_ALIGNMENT) _nxp_enet_dma_buffer_section	\
++		nxp_enet_##n##_txtime_rx_buffer[ETH_NXP_ENET_BUFFER_SIZE];		\
++	static uint8_t __aligned(ENET_BUFF_ALIGNMENT) _nxp_enet_dma_buffer_section	\
++		nxp_enet_##n##_txtime_buffer[CONFIG_ETH_NXP_ENET_TXTIME_BUFFERS]	\
++					    [ETH_NXP_ENET_BUFFER_SIZE];
++#define NXP_ENET_TXTIME_CONFIG(n)							\
++	{										\
++		.rxBdNumber = 1,							\
++		.txBdNumber = CONFIG_ETH_NXP_ENET_TXTIME_BUFFERS,			\
++		.rxBuffSizeAlign = ETH_NXP_ENET_BUFFER_SIZE,				\
++		.txBuffSizeAlign = ETH_NXP_ENET_BUFFER_SIZE,				\
++		.rxBdStartAddrAlign = nxp_enet_##n##_txtime_rx_buffer_desc,		\
++		.txBdStartAddrAlign = nxp_enet_##n##_txtime_buffer_desc,		\
++		.rxBufferAlign = nxp_enet_##n##_txtime_rx_buffer,			\
++		.txBufferAlign = nxp_enet_##n##_txtime_buffer[0],			\
++		.rxMaintainEnable = driver_cache_maintain,				\
++		.txMaintainEnable = driver_cache_maintain,				\
++	},
++#else
++#define NXP_ENET_TXTIME_BUFFERS(n)
++#define NXP_ENET_TXTIME_CONFIG(n)
++#endif /* CONFIG_ETH_NXP_ENET_TXTIME */
++
+ #define NXP_ENET_NODE_HAS_MAC_ADDR_CHECK(n)						\
+ 	BUILD_ASSERT(NODE_HAS_VALID_MAC_ADDR(DT_DRV_INST(n)) ||				\
+ 			DT_INST_PROP(n, zephyr_random_mac_address) ||			\
+@@ -1014,6 +1174,8 @@
+ 											\
+ 		NXP_ENET_FRAMEINFO_ARRAY(n)						\
+ 											\
++		NXP_ENET_TXTIME_BUFFERS(n)						\
++											\
+ 		static void nxp_enet_##n##_irq_config_func(void)			\
+ 		{									\
+ 			DT_INST_FOREACH_PROP_ELEM(n, interrupt_names,			\
+@@ -1058,7 +1220,7 @@
+ 				.rxMaintainEnable = driver_cache_maintain,		\
+ 				.txMaintainEnable = driver_cache_maintain,		\
+ 				NXP_ENET_FRAMEINFO(n)					\
+-			}},								\
++			}, NXP_ENET_TXTIME_CONFIG(n)},					\
+ 			.phy_mode = NXP_ENET_PHY_MODE(DT_DRV_INST(n)),			\
+ 			.phy_dev = DEVICE_DT_GET(DT_INST_PHANDLE(n, phy_handle)),	\
+ 			NXP_ENET_MDIO_DEV(n)						\

@@ -31,6 +31,7 @@ struct RawConfig {
     destination: *const c_char,
     recording: *const c_char,
     link_offset: u32,
+    launch_lead: u32,
     port: u16,
     channels: u16,
     is_tone: bool,
@@ -229,6 +230,9 @@ pub struct Config {
     pub recording: Option<String>,
     /// How long after a sample's own time it is played, in samples.
     pub link_offset: u32,
+    /// How long before a packet is to go it is made, in samples, for what sends it to keep until
+    /// then. If this is zero, it is sent when it is to go.
+    pub launch_lead: u32,
     pub channels: u16,
     /// Send a tone, rather than samples that say which they are.
     pub is_tone: bool,
@@ -256,6 +260,7 @@ impl Engine {
             destination: destination.as_ptr(),
             recording: recording.as_ref().map_or(ptr::null(), |s| s.as_ptr()),
             link_offset: config.link_offset,
+            launch_lead: config.launch_lead,
             port: config.port,
             channels: config.channels,
             is_tone: config.is_tone,

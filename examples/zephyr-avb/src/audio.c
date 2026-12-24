@@ -1,5 +1,6 @@
 #include "audio.h"
 
+#include <launch.h>
 #include <player.h>
 #include <zephyr/kernel.h>
 #include <zephyr/net/ethernet.h>
@@ -7,6 +8,7 @@
 #include <zephyr/sys/byteorder.h>
 
 #include "avb.h"
+#include "packet.h"
 
 /* above every other thread but the network's own */
 #define PRIORITY K_PRIO_COOP(CONFIG_NUM_COOP_PRIORITIES - 1)
@@ -51,7 +53,7 @@ void audio_start(const char *recording)
 	player_open(recording);
 	/* a board may have headphones, and a test looks at which samples they are */
 	k_mutex_lock(&lock, K_FOREVER);
-	streams_start(AVB_PRESENTATION_OFFSET, !IS_ENABLED(CONFIG_NATIVE_LIBC));
+	streams_start(AVB_PRESENTATION_OFFSET, launch_lead(), !IS_ENABLED(CONFIG_NATIVE_LIBC));
 	is_started = true;
 	k_mutex_unlock(&lock);
 	k_thread_create(&thread, stack, K_THREAD_STACK_SIZEOF(stack), run, NULL, NULL, NULL,
@@ -86,14 +88,14 @@ void audio_receive(const uint8_t *avtp, size_t len, size_t whole)
 }
 
 /* On the audio thread, which has the lock. */
-void streams_send(enum stream_kind kind, const uint8_t *avtp, size_t len)
+void streams_send(enum stream_kind kind, const uint8_t *avtp, size_t len, uint64_t launch)
 {
 	uint8_t tagged[4 + MAX(STREAM_AUDIO_SIZE, STREAM_CLOCK_SIZE)];
 
 	sys_put_be16(STREAM_PRIORITY << 13 | outputs[kind].vlan, tagged);
 	sys_put_be16(NET_ETH_PTYPE_TSN, tagged + 2);
 	memcpy(tagged + 4, avtp, len);
-	avb_send(outputs[kind].mac, NET_ETH_PTYPE_VLAN, tagged, 4 + len);
+	packet_send(outputs[kind].mac, NET_ETH_PTYPE_VLAN, tagged, 4 + len, launch);
 }
 
 struct stream_state audio_get_input(uint16_t input)

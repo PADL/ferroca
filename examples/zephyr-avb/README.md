@@ -107,6 +107,8 @@ been run on any of them.
 - Sound is only played properly if its talker goes by the same clock. Otherwise samples are lost
   each time that the two have drifted another two apart.
 - Each input takes the one format, and what is in another is counted as unsupported.
-- Nothing shapes what it sends. A frame of each stream goes every 125 us, by the kernel's timer.
+- A frame of each stream goes every 125 us, by the kernel's timer, or on a MaaXBoard RT's gigabit port,
+  with a patched driver, by the Ethernet hardware's: see
+  [launch times](../zephyr/module/README.md#launch-times). A Nucleo has only the first.
 - The clock has no object of its own in OCA, only its streams.
 - It has run only in simulation, and nothing here has been tried on hardware.

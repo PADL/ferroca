@@ -113,6 +113,7 @@ async fn run(reactor: &Reactor) -> Result<(), Error> {
         destination: format!("239.69.{e}.{f}"),
         port: 5004,
         link_offset: LINK_OFFSET,
+        launch_lead: ptp::launch_lead(),
         channels: CHANNELS,
         // a board may have headphones, and a test looks at which samples they are
         is_tone: cfg!(target_os = "none"),

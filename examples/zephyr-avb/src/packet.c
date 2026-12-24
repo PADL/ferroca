@@ -193,11 +193,20 @@ struct net_pkt *packet_make(const uint8_t to[6], uint16_t type, const uint8_t *p
 	return packet;
 }
 
-void avb_send(const uint8_t to[6], uint16_t type, const uint8_t *payload, size_t len)
+void packet_send(const uint8_t to[6], uint16_t type, const uint8_t *payload, size_t len,
+		 uint64_t launch)
 {
 	struct net_pkt *packet = packet_make(to, type, payload, len);
 
 	if (packet != NULL) {
+		if (launch != 0) {
+			net_pkt_set_timestamp_ns(packet, launch);
+		}
 		net_if_queue_tx(net_if_get_default(), packet);
 	}
+}
+
+void avb_send(const uint8_t to[6], uint16_t type, const uint8_t *payload, size_t len)
+{
+	packet_send(to, type, payload, len, 0);
 }

@@ -4,6 +4,8 @@
     west build -b native_sim/native/64 -d /tmp/ferroca-avb-linux <this example>
     unshare -rn test/streams.py /tmp/ferroca-avb-linux
 
+If it was built with the examples' module's test/simulated/launch.conf, it also checks launch times.
+
 They are on a switch that has a gPTP grandmaster, and the first two send each other sound. They go by
 its clock, and then by the third's, as its CRF stream has it. That is made to say here that the clock
 is fast. The samples that they send say which they are, so one that is lost or repeated shows.
@@ -34,7 +36,7 @@ class Device(network.Device):
         self.recording = f"ferroca-0{number}.raw"
         open(self.recording, "w").close()
         # it tells the time by this machine's clock, which its own keeps to by jumps that are this long
-        super().__init__(number, program, "-rt-period=0.001")
+        super().__init__(number, program, "-rt-period=0.0001")
         self.port = gptp.Neighbour(number)
 
     def connect(self):
@@ -127,10 +129,10 @@ class FastClock(threading.Thread):
 
 def watch(device, seconds):
     """What it sends as sound: how fast the clock is that it goes by, and how long before they are to be played its
-    frames are seen, in ms."""
+    frames are seen, in ms, and how long after each other, in us."""
     listener = gptp.listen(device.port.name, True)
     listener.settimeout(1)
-    last, passed, ahead, until = None, [0, 0], [], time.monotonic() + seconds
+    last, passed, ahead, gaps, until = None, [0, 0], [], [], time.monotonic() + seconds
     try:
         while time.monotonic() < until:
             frame, received = gptp.receive(listener)
@@ -142,13 +144,14 @@ def watch(device, seconds):
                 # there are few enough bits of each for them to begin again
                 passed[0] += (at - last[0]) % 2**32
                 passed[1] += (index - last[1]) % 2**20
-            last = at, index
+                gaps.append((received - last[2]) / 1000)
+            last = at, index, received
             ahead.append(((at - received + 2**31) % 2**32 - 2**31) / 1e6)
     except TimeoutError:
-        return None, ahead
+        return None, ahead, gaps
     finally:
         listener.close()
-    return (passed[1] / RATE * 1e9 / passed[0] - 1) * 1e6, ahead
+    return (passed[1] / RATE * 1e9 / passed[0] - 1) * 1e6, ahead, gaps
 
 
 def tag(device):
@@ -168,10 +171,17 @@ def check_plays(devices, seconds, ppm, what):
     """Has them play for a while, and be watched meanwhile."""
     before = [device.input(SOUND) for device in devices]
     starts = [device.size() for device in devices]
-    fast_by, ahead = watch(devices[0], seconds)
+    fast_by, ahead, gaps = watch(devices[0], seconds)
     check(f"{what}, samples are sent by the clock that they should be", fast_by is not None and abs(fast_by - ppm) < 0.5, fast_by)
     print(f"     it is {fast_by:.2f} ppm fast, and frames go {min(ahead):.1f} to {max(ahead):.1f} ms before their time")
     check("and in time", min(ahead) > 0 and max(ahead) < OFFSET / 1e6, (min(ahead), max(ahead)))
+    apart = sum(gap > 50 for gap in gaps) / len(gaps)
+    print(f"     {apart:.0%} of them go more than 50 us after the last")
+    if devices[0].has_launch_times():
+        # when the last of their samples is, to within how far out the clock and this are
+        check("none before its launch time", max(ahead) < OFFSET / 1e6 - 5e3 / RATE + 0.02, max(ahead))
+        # the simulator's ticks are of 100 us, and without launch times this is an eighth
+        check("and they are not sent together", apart > 0.35, apart)
     for device, counted, start in zip(devices, before, starts):
         now = device.input(SOUND)
         check(f"device {device.number} has every frame", now[RECEIVED] - counted[RECEIVED] > 7000 * seconds and all(
@@ -248,6 +258,8 @@ def main(folder):
         runs = one.played(start)
         check("and it plays silence", len(runs) == 1 and runs[0][0] == "silence", runs[:5])
         check("while the first still sends", one.state(1001)[0] == RUNNING and two.is_in(RUNNING, SOUND))
+        for device in pair:
+            device.check_launches()
     finally:
         for device in devices:
             device.stop()

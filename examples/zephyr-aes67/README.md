@@ -30,6 +30,10 @@ not be TAI. Until its clock is within 0.1 ms of the grandmaster's, its SDP does 
 others may refuse its stream. PTP and gPTP would both set the one clock, so this and the
 [Milan example](../zephyr-avb) cannot be the same device.
 
+Packets go when the audio thread makes them, once a millisecond. A MaaXBoard RT's gigabit port, with a
+patched driver, sends them by its PTP clock instead: see
+[launch times](../zephyr/module/README.md#launch-times).
+
 ## Testing
 
 Zephyr can also be built for Linux, with a PTP clock that is made up:

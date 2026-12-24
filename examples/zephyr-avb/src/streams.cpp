@@ -91,8 +91,9 @@ auto to_stream_id(uint64_t const id) -> tsn::StreamId
 class Streams
 {
   public:
-    Streams(uint32_t const offset, bool const is_tone)
+    Streams(uint32_t const offset, uint32_t const lead, bool const is_tone)
         : offset_{offset}
+        , lead_{lead}
         , is_tone_{is_tone}
         , playout_{LEAST_KEPT, static_cast<uint32_t>(uint64_t{offset} * RATE / 1'000'000'000), CHANNELS, SAMPLE_SIZE}
     {
@@ -153,10 +154,11 @@ class Streams
         }
 
         uint64_t const end = media_clock_at(&clock_, now) + 1;
+        uint64_t const sent_end = media_clock_at(&clock_, now + lead_) + 1;
         if (is_new_ || std::abs(static_cast<int64_t>(end - playout_.next())) > MOST_DUE) {
             is_new_ = false;
             playout_.restart(end);
-            next_sent_ = (end / SAMPLES + 1) * SAMPLES;
+            next_sent_ = (sent_end / SAMPLES + 1) * SAMPLES;
         }
         // time may go back a little when gPTP corrects it, and then nothing is due
         while (playout_.next() < end) {
@@ -164,7 +166,7 @@ class Streams
             playout_.take(samples);
             player_write(samples.data(), samples.size());
         }
-        for (; next_sent_ + SAMPLES <= end; next_sent_ += SAMPLES) {
+        for (; next_sent_ + SAMPLES <= sent_end; next_sent_ += SAMPLES) {
             send(next_sent_, is_certain);
         }
     }
@@ -241,27 +243,29 @@ class Streams
     void send(uint64_t const index, bool const is_certain)
     {
         uint64_t const time = media_clock_time(&clock_, index) + offset_;
+        // when the last of them is
+        uint64_t const launch = lead_ == 0 ? 0 : media_clock_time(&clock_, index + SAMPLES - 1);
         if (auto& output = outputs_[STREAM_AUDIO]; output.id != 0) {
             avtp::AafPdu pdu;
             pdu.init(to_stream_id(output.id), avtp::AafFormat::int_32bit, avtp::AafSampleRate::rate_48_khz, CHANNELS, BIT_DEPTH);
             pdu.set_dimensions(SAMPLES, CHANNELS);
             pdu.set_tv(true);
             pdu.set_avtp_timestamp(static_cast<uint32_t>(time));
-            send<STREAM_AUDIO_SIZE>(STREAM_AUDIO, pdu, is_certain, [&](std::span<uint8_t> const payload) {
+            send<STREAM_AUDIO_SIZE>(STREAM_AUDIO, pdu, is_certain, launch, [&](std::span<uint8_t> const payload) {
                 (is_tone_ ? make_tone : make_ramp)(index, CHANNELS, payload, SAMPLE_SIZE);
             });
         }
         if (auto& output = outputs_[STREAM_CLOCK]; output.id != 0 && index % CLOCK_INTERVAL == 0) {
             avtp::CrfPdu pdu;
             pdu.init_audio_sample(to_stream_id(output.id), RATE, avtp::CrfPull::multiply_1_0, CLOCK_INTERVAL, 1);
-            send<STREAM_CLOCK_SIZE>(STREAM_CLOCK, pdu, is_certain, [&](std::span<uint8_t> const payload) {
+            send<STREAM_CLOCK_SIZE>(STREAM_CLOCK, pdu, is_certain, launch, [&](std::span<uint8_t> const payload) {
                 (void)avtp::crf_set_timestamp(payload, 0, time);
             });
         }
     }
 
     template <size_t SIZE, typename Pdu, typename Fill>
-    void send(stream_kind const kind, Pdu& pdu, bool const is_certain, Fill const fill)
+    void send(stream_kind const kind, Pdu& pdu, bool const is_certain, uint64_t const launch, Fill const fill)
     {
         auto& output = outputs_[kind];
         pdu.set_sequence_num(output.sequence++);
@@ -270,10 +274,11 @@ class Streams
         std::memcpy(frame.data(), &pdu, sizeof(pdu));
         fill(std::span{frame}.subspan(sizeof(pdu)));
         ++output.state.frames;
-        streams_send(kind, frame.data(), frame.size());
+        streams_send(kind, frame.data(), frame.size(), launch);
     }
 
     uint32_t offset_;
+    uint32_t lead_;
     bool is_tone_;
     media_clock clock_{};
     std::array<Stream, STREAM_KINDS> inputs_{};
@@ -290,9 +295,9 @@ std::optional<Streams> streams;
 
 }  // namespace
 
-void streams_start(uint32_t const offset, bool const is_tone)
+void streams_start(uint32_t const offset, uint32_t const lead, bool const is_tone)
 {
-    streams.emplace(offset, is_tone);
+    streams.emplace(offset, lead, is_tone);
 }
 
 void streams_listen(stream_kind const kind, uint64_t const id)

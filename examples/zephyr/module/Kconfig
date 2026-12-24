@@ -24,6 +24,24 @@ config I2S_TX_BLOCK_COUNT
 
 endif
 
+config FERROCA_LAUNCH_TIMES
+	bool "Have the Ethernet hardware send packets at their launch times"
+	default y if ETH_NXP_ENET
+	depends on PTP_CLOCK
+	select NET_PKT_TXTIME
+	select NET_CONTEXT_TXTIME if NET_SOCKETS
+	help
+	  This only does anything if the hardware's driver has them: see launch/launch.h, and
+	  README.md for the one that has to be patched.
+
+config FERROCA_LAUNCH_LEAD_US
+	int "How long before they are to go packets are made, in microseconds"
+	default 1500
+	depends on FERROCA_LAUNCH_TIMES
+	help
+	  This has to be longer than anything keeps the audio thread waiting, and than its period.
+	  The driver has to have a buffer for each packet that is waiting.
+
 # which the Rust library is then built for
 configdefault FPU
 	default y if CPU_CORTEX_M
@@ -32,3 +50,7 @@ config FERROCA_SIMULATED_BOARD
 	bool "What test/simulated/board.overlay has"
 	default y
 	depends on DT_HAS_FERROCA_TEST_I2S_ENABLED
+
+config FERROCA_SIMULATED_LAUNCH
+	bool "What keeps packets until their launch times, as hardware would"
+	depends on FERROCA_LAUNCH_TIMES && ETH_NATIVE_TAP

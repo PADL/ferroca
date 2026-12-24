@@ -41,7 +41,10 @@ void udp_close(int fd);
 /* Neither waits. Returns the size of a datagram, which was cut short if it is `size`, or a
  * negated errno. */
 int udp_receive(int fd, uint8_t *data, size_t size, uint8_t from[4], uint16_t *port);
-bool udp_send(int fd, const uint8_t *data, size_t size, const uint8_t to[4], uint16_t port);
+/* It goes at `launch`, by the PTP clock, or if that is zero, at once. Only an interface that
+ * launch_lead() is for can do the first. */
+bool udp_send(int fd, const uint8_t *data, size_t size, const uint8_t to[4], uint16_t port,
+	      uint64_t launch);
 
 #ifdef __cplusplus
 }

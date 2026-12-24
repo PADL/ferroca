@@ -1,9 +1,9 @@
 #include "engine.h"
 
 #include "audio.hpp"
+#include "launch.hpp"
 #include "padl/aes67/aes67_receiver.hpp"
 #include "padl/aes67/aes67_sender.hpp"
-#include "padl/mediaclock/mediaclock_ptp_clock.hpp"
 #include "padl/sap/sap_receiver.hpp"
 #include "padl/sdp/sdp_error.hpp"
 #include "padl/sdp/sdp_session.hpp"
@@ -27,7 +27,6 @@ using namespace padl;
 using namespace padl::aes67;
 using statusbar::StatusValue;
 
-constexpr auto CLOCK = *mediaclock::PtpMediaClock::make(48000);
 /// How long an input goes without packets before it is said to be interrupted: 100 ms.
 constexpr uint64_t SILENCE = 4800;
 constexpr uint16_t MAX_CHANNELS = 16;
@@ -155,10 +154,11 @@ struct engine
         : transport_{std::move(transport)}
         , announcer_{std::move(announcer)}
         , discovery_{std::move(discovery)}
-        , format_{.encoding = sdp::Encoding::l24, .channels = config.channels}
+        , format_{.encoding = sdp::Encoding::l24, .channels = config.channels, .frames_per_packet = PACKET_FRAMES}
         , is_tone_{config.is_tone}
         , name_{config.name}
         , link_offset_{config.link_offset}
+        , launch_lead_{config.launch_lead}
         , playout_{platform::LEAST_KEPT, config.link_offset, config.channels, WIRE_BYTES}
         , player_{std::move(player)}
         , recorded_from_{now() - config.link_offset}
@@ -215,7 +215,7 @@ struct engine
             if (auto const configured = make_sender(trial)->configure(session); !configured) {
                 return explain(text, ENGINE_UNSUPPORTED, configured.error().message());
             }
-            if (media.frames_per_packet() != format_.frames_per_packet) {
+            if (media.frames_per_packet() != PACKET_FRAMES) {
                 return explain(text, ENGINE_UNSUPPORTED, "packets are only sent every 1 ms");
             }
         }
@@ -479,7 +479,8 @@ struct engine
         }
         play(index - link_offset_);
         if (is_sending_) {
-            sender_->tick(index, 0);
+            uint64_t const due = index + launch_lead_;
+            sender_->tick(due, launch_lead_ == 0 ? 0 : CLOCK.time_for(due));
         }
         transport_->end_tick();
     }
@@ -565,6 +566,7 @@ struct engine
     bool is_tone_;
     std::string name_;
     uint32_t link_offset_;
+    uint32_t launch_lead_;
     std::optional<sdp::Session> input_;
     std::optional<sdp::Session> output_;
     std::unique_ptr<Sender> last_sender_;  ///< whose SDP the next one's is a new version of
@@ -599,7 +601,7 @@ engine_result engine_open(engine_config const* const config, engine** const out,
     if (!address) {
         return explain(text, ENGINE_UNSUPPORTED, "the destination is not an IPv4 address");
     }
-    auto transport = platform::open_transport(config->interface);
+    auto transport = platform::open_transport(config->interface, config->launch_lead != 0);
     if (!transport) {
         return explain(text, ENGINE_FAILED, transport.error().message());
     }

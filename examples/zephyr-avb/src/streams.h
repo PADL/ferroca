@@ -45,8 +45,9 @@ struct stream_state {
 };
 
 /* Samples are to be played `offset` after they are made. What is sent is 1 kHz, or samples that say
- * which they are. */
-void streams_start(uint32_t offset, bool is_tone);
+ * which they are. Frames are made `lead` before they are to go, for the hardware to keep until then, or
+ * if that is zero, when they are to. */
+void streams_start(uint32_t offset, uint32_t lead, bool is_tone);
 
 /* Has an input take the stream with an ID, or none if that is zero. Samples are counted by gPTP's
  * own clock until something comes for STREAM_CLOCK, and again once it has none to take. If that goes
@@ -64,8 +65,9 @@ void streams_tick(uint64_t now, int64_t uptime, bool is_certain);
 struct stream_state streams_get_input(enum stream_kind kind);
 struct stream_state streams_get_output(enum stream_kind kind);
 
-/* The application's: sends a frame with this in it. What is played goes to player.h. */
-void streams_send(enum stream_kind kind, const uint8_t *avtp, size_t len);
+/* The application's: sends a frame with this in it, at `launch`, or at once if that is zero. What is
+ * played goes to player.h. */
+void streams_send(enum stream_kind kind, const uint8_t *avtp, size_t len, uint64_t launch);
 
 #ifdef __cplusplus
 }

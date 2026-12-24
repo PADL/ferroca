@@ -16,3 +16,7 @@ void packet_tick(void);
 
 /* A packet for the first interface to send, or null if there is no memory. */
 struct net_pkt *packet_make(const uint8_t to[6], uint16_t type, const uint8_t *payload, size_t len);
+/* Sends one when the PTP clock gets to `launch`, if the interface has launch times, or at once if
+ * that is zero. */
+void packet_send(const uint8_t to[6], uint16_t type, const uint8_t *payload, size_t len,
+		 uint64_t launch);

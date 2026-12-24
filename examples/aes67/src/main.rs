@@ -34,6 +34,7 @@ usage: ferroca-aes67 [options] <interface>
   --send-to <address[:port]>   where the output goes, until a controller says (239.69.70.1:5004)
   --channels <n>               in each stream (2)
   --link-offset <ms>           how long after a sample's time it is played (5)
+  --launch-lead <us>           make packets this long before they go, for the system to keep: see README.md
   --record <file>              write what the input plays, as raw 32-bit samples
   --tone                       send 1 kHz, rather than samples that say which they are
   --ptp4l <socket>             where ptp4l says which clock it follows (/var/run/ptp4lro)
@@ -164,6 +165,7 @@ fn options(mut args: impl Iterator<Item = String>) -> Result<Options, Box<dyn Er
         port: 5004,
         recording: None,
         link_offset: 5 * RATE / 1000,
+        launch_lead: 0,
         channels: 2,
         is_tone: false,
     };
@@ -190,6 +192,14 @@ fn options(mut args: impl Iterator<Item = String>) -> Result<Options, Box<dyn Er
                 }
                 config.link_offset = ms * RATE / 1000;
             }
+            "--launch-lead" => {
+                let us: u32 = value()?.parse()?;
+                // a tick is 1 ms, and what sends them does not keep them for long
+                if !(1500..=10_000).contains(&us) {
+                    return Err("packets can be made 1500 to 10000 us before they go".into());
+                }
+                config.launch_lead = us * (RATE / 1000) / 1000;
+            }
             "--record" => config.recording = Some(value()?),
             "--tone" => config.is_tone = true,
             "--ptp4l" => ptp4l = value()?.into(),
@@ -204,6 +214,9 @@ fn options(mut args: impl Iterator<Item = String>) -> Result<Options, Box<dyn Er
     }
     if config.interface.is_empty() {
         return Err("which interface?".into());
+    }
+    if config.launch_lead != 0 && time != Time::System {
+        return Err("--launch-lead needs the time to be the system's".into());
     }
     Ok(Options {
         config,

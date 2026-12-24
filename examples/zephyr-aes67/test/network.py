@@ -3,6 +3,8 @@ and a PTP grandmaster over UDP whose time is nobody else's."""
 
 import os, re, select, socket, struct, subprocess, threading, time
 
+import two_devices
+
 HERE = "192.0.2.1"
 AHEAD_BY = 1700000000 * 10**9  # of the host's monotonic clock: see AHEAD_BY in zephyr-avb's clock.c
 SO_TIMESTAMPNS = 35
@@ -131,7 +133,7 @@ class Device:
         for line in self.process.stdout:
             text = line.decode(errors="replace").strip()
             self.log.append(text)
-            if not text.startswith("clock:"):
+            if not text.startswith(("clock:", "launch: packets")):
                 print(f"     {self.number}: {text[:200]}", flush=True)
 
     def wait_until_listening(self):
@@ -145,6 +147,15 @@ class Device:
         """How far its clock is from this one's, in microseconds, as last said."""
         said = [int(found[1]) for found in (re.match(r"clock: (-?\d+)", line) for line in list(self.log)) if found]
         return said[-1] if said else None
+
+    def has_launch_times(self):
+        """Whether it was built with the examples' module's test/simulated/launch.conf."""
+        return "launch: simulated" in self.log
+
+    def check_launches(self):
+        left = [int(found[1]) for found in (re.match(r"launch: packets came (-?\d+)", line) for line in list(self.log)) if found]
+        if self.has_launch_times():
+            two_devices.check(f"device {self.number} made packets before they were to go", len(left) > 5 and min(left) > 0, left)
 
     def next_error(self):
         """The first that it says from now on, which it does every second."""

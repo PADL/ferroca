@@ -36,9 +36,11 @@ that every sample is played, in its place:
 ```sh
 unshare -rn test/two_devices.py target/debug/ferroca-aes67
 unshare -rn test/ptp_offset.py target/debug/ferroca-aes67
+unshare -rn test/launch_time.py target/debug/ferroca-aes67
 ```
 
-The second is of the option `--ptp-offset`, for which see below.
+The second is of the option `--ptp-offset` and the third of `--launch-lead`, for which see below. The
+third needs the kernel's `sch_etf` module.
 
 ## Use
 
@@ -126,3 +128,23 @@ synchronized, the SDP names the grandmaster, which other equipment may insist on
 names only this machine. The object `PTP` says which it is. If `ptp4l` is not in domain 0, say so with
 `--ptp-domain`. The device takes its word for it: whether `phc2sys` is keeping up is not checked.
 If `ptp4l` stops answering, the time goes on from what it was, and the SDP again names only this machine.
+
+## Launch times
+
+A packet goes when a thread that wakes every millisecond makes it, and so later if the machine is
+busy. With `--launch-lead 3000` each is instead made 3 ms before it is to go, with that time on it,
+for Linux to send it then. That has to be set up on the interface first, or packets go 3 ms early:
+
+```sh
+sudo tc qdisc replace dev eth0 root handle 1: prio bands 2 priomap 1 1 1 1 1 0 1 1 1 1 1 1 1 1 1 1
+sudo tc qdisc replace dev eth0 parent 1:1 etf clockid CLOCK_TAI delta 300000
+```
+
+`delta` is how long before the time, in nanoseconds, Linux hands each packet to the network card. As
+it is here the card sends it at once, so all go about 0.3 ms early, but evenly. Some cards, such as
+Intel's I210, can keep each until its exact time. For those `etf` has the option `offload`, which has
+not been tried here: see `man tc-etf`. It needs the card's own clock to have the same time.
+
+This goes by the system's TAI clock, so not with `--ptp-clock` or `--ptp-offset`. The interface's
+other packets are sent as before, but by the first of those commands in place of whatever it had.
+`sudo tc qdisc del dev eth0 root` undoes them both.
