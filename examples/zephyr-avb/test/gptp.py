@@ -108,6 +108,9 @@ class Port:
     def last(self, prefix):
         return next((line for line in reversed(self.log) if line.startswith(prefix)), "")
 
+    def is_synchronized(self):
+        return self.last("time:").startswith("time: synchronized")
+
     def error(self):
         """How far its clock is from the switch's, in microseconds."""
         found = re.match(r"clock: (-?\d+)", self.last("clock:"))
@@ -172,10 +175,9 @@ START = time.time()
 switch = Switch(os.path.join(sys.argv[1], "zephyr/zephyr.exe"))
 one, two = switch.ports
 try:
-    hexed = f"{GRANDMASTER:x}"
+    hexed = f"{GRANDMASTER:016x}"
     switch.wait("both are synchronized to the grandmaster", 15, lambda: all(
-        hexed in port.last("time:") and "is_synchronized: true" in port.last("time:")
-        and "is_capable: true" in port.last("time:") for port in switch.ports))
+        port.is_synchronized() and hexed in port.last("time:") for port in switch.ports))
     switch.wait("both clocks are within 200 us of its", 15, lambda: all(
         port.error() is not None and abs(port.error()) < 200 for port in switch.ports))
     errors = []
@@ -201,7 +203,7 @@ try:
     switch.wait("an input waits for a talker that does not answer", 5,
                 lambda: "Awaiting" in one.last("input:"))
     two.grandmaster = ANOTHER
-    switch.wait("a new grandmaster is noticed", 5, lambda: f"{ANOTHER:x}" in two.last("time:"))
+    switch.wait("a new grandmaster is noticed", 5, lambda: f"{ANOTHER:016x}" in two.last("time:"))
     switch.is_joined = True
     switch.run(12)
     assert "Awaiting" in one.last("input:"), one.last("input:")
@@ -215,12 +217,12 @@ try:
     one.device.send_signal(signal.SIGCONT)
     heard = len(one.delays)
     switch.wait("one that was paused catches up", 15, lambda: len(one.delays) > heard + 3
-                and "is_synchronized: true" in one.last("time:") and abs(one.error()) < 200
+                and one.is_synchronized() and abs(one.error()) < 200
                 and "Reserved" in one.last("input:"))
 
     two.grandmaster = None
     switch.wait("a grandmaster that goes silent is given up", 8, lambda:
-                "grandmaster: 0" in two.last("time:") and "is_synchronized: false" in two.last("time:"))
+                f"grandmaster {0:016x}" in two.last("time:") and not two.is_synchronized())
 finally:
     for port in switch.ports:
         port.device.terminate()

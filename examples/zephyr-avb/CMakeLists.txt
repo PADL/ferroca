@@ -12,16 +12,25 @@ if(NOT EXISTS ${core} OR NOT EXISTS ${avb})
   message(FATAL_ERROR "STATUSBAR_DIR has to have statusbar's core and avb in it")
 endif()
 
-target_include_directories(app PRIVATE ${STATUSBAR_DIR}/core ${STATUSBAR_DIR}/avb)
+# what statusbar's own build would generate: this has nowhere to log to
+set(STATUSBAR_LOGGING_COMPILED_IN false)
+set(generated ${CMAKE_CURRENT_BINARY_DIR}/statusbar)
+configure_file(${core}/logging/logging_config.hpp.in
+  ${generated}/statusbar/logging/logging_config.hpp @ONLY)
+
+target_include_directories(app PRIVATE
+  ${STATUSBAR_DIR}/core ${STATUSBAR_DIR}/avb ${generated})
 target_sources(app PRIVATE
   src/packet.c
   src/avb.cpp
   ${core}/buffer/buffer_error.cpp
   ${core}/tsn/tsn_error.cpp
   ${avb}/atdecc/atdecc_acmp.cpp
-  ${avb}/atdecc/atdecc_acmp_milan_listener.cpp
-  ${avb}/atdecc/atdecc_acmp_milan_talker.cpp
   ${avb}/atdecc/atdecc_adp.cpp
+  ${avb}/atdecc/atdecc_milan_acmp_listener_sm.cpp
+  ${avb}/atdecc/atdecc_milan_acmp_sink.cpp
+  ${avb}/atdecc/atdecc_milan_acmp_talker.cpp
+  ${avb}/atdecc/atdecc_milan_adp_discovery_sm.cpp
   ${avb}/gptp/gptp_base.cpp
   ${avb}/gptp/gptp_config.cpp
   ${avb}/gptp/gptp_error.cpp
@@ -32,7 +41,6 @@ target_sources(app PRIVATE
   ${avb}/gptp/gptp_servo.cpp
   ${avb}/gptp/gptp_slave_port.cpp
   ${avb}/nanoavb/nanoavb_adp.cpp
-  ${avb}/nanoavb/nanoavb_adp_adv_sm.cpp
   ${avb}/nanoavb/nanoavb_base.cpp
   ${avb}/nanoavb/nanoavb_srp.cpp
   ${avb}/srp/srp_mrp.cpp

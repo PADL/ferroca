@@ -22,9 +22,9 @@ AVDECC controllers can bind it too, and OCA controllers are told when one does.
 
 ## Try it
 
-This wants [statusbar-core](https://github.com/PADL/statusbar-core) as `core` and statusbar-avb as
-`avb`, side by side in one directory, and runs two of the device
-in QEMU on one Ethernet:
+This wants statusbar's `core` and `avb` side by side in one directory, from
+[Codeberg](https://codeberg.org/statusbar) or [PADL](https://github.com/PADL/statusbar-core)
+(December 2026 or later), and runs two of the device in QEMU on one Ethernet:
 
 ```sh
 export STATUSBAR_DIR=<that directory>
@@ -53,8 +53,17 @@ west build -b native_sim/native/64 -d /tmp/ferroca-avb-linux <path to this direc
 unshare -rn test/gptp.py /tmp/ferroca-avb-linux
 ```
 
-It also builds for the NUCLEO-H753ZI (`nucleo_h753zi`) and for NXP's i.MX RT1170 EVK
-(`mimxrt1170_evk/mimxrt1176/cm7`), but has not been run on either.
+On a NUCLEO-H753ZI, plugged into an AVB switch or another grandmaster:
+
+```sh
+rustup target add thumbv7em-none-eabihf
+west build -b nucleo_h753zi -d /tmp/ferroca-avb-nucleo <path to this directory>
+west flash -d /tmp/ferroca-avb-nucleo
+```
+
+Its console, at 115200 baud, says its address and how far its clock is from the grandmaster's. It
+also builds for NXP's i.MX RT1170 EVK (`mimxrt1170_evk/mimxrt1176/cm7`). It has not been run on
+either.
 
 ## What it is not
 

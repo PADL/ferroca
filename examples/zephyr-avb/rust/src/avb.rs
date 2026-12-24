@@ -1,5 +1,6 @@
 //! The AVB stack, as `src/avb.h` has it.
 
+use core::fmt;
 use core::pin::pin;
 use core::time::Duration;
 use ferroca::Clock;
@@ -37,6 +38,21 @@ pub struct Time {
     pub link_delay: i64,
     pub is_capable: bool,
     pub is_synchronized: bool,
+}
+
+impl fmt::Display for Time {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (grandmaster, offset, delay) = (self.grandmaster, self.offset, self.link_delay);
+        let state = match (self.is_capable, self.is_synchronized) {
+            (_, true) => "synchronized",
+            (true, false) => "not synchronized",
+            (false, false) => "no gPTP neighbour",
+        };
+        write!(
+            f,
+            "{state}, grandmaster {grandmaster:016x}, offset {offset} ns, link delay {delay} ns"
+        )
+    }
 }
 
 unsafe extern "C" {

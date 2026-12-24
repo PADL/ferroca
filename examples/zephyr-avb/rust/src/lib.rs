@@ -9,9 +9,10 @@ mod avb;
 use alloc::{boxed::Box, format, vec};
 use avb::{Avb, Refused, Time};
 use core::cell::Cell;
+use core::time::Duration;
 use ferroca::milan::{Binding, Description, Entity, Listener, Stream, StreamID, aaf};
 use ferroca::types::{Manufacturer, ONo, Product};
-use ferroca::{Config, Device, Status};
+use ferroca::{Clock, Config, Device, Status};
 use zephyr_port::{Reactor, Socket, println};
 
 const PORT: u16 = 65000;
@@ -64,11 +65,13 @@ struct Said {
     input: Cell<Option<Binding>>,
     is_wanted: Cell<bool>,
     time: Cell<Time>,
+    /// When, for how far out the clock is.
+    timed: Cell<Duration>,
 }
 
 impl Said {
     /// Says how the streams and the clock are, when that is new.
-    fn say(&self, avb: &Avb) {
+    fn say(&self, avb: &Avb, now: Duration) {
         let input = avb.input();
         if input != self.input.replace(input) {
             match input {
@@ -95,9 +98,11 @@ impl Said {
             (old.grandmaster, old.is_capable, old.is_synchronized)
                 != (time.grandmaster, time.is_capable, time.is_synchronized)
         };
-        if is_news(self.time.get()) {
+        let is_due = time.is_synchronized && now >= self.timed.get() + Duration::from_secs(10);
+        if is_news(self.time.get()) || is_due {
             self.time.set(time);
-            println!("time: {time:x?}");
+            self.timed.set(now);
+            println!("time: {time}");
         }
     }
 }
@@ -160,7 +165,7 @@ fn run(reactor: &'static Reactor) -> Result<(), zephyr_port::Error> {
         streams.report();
         // no audio is sent, listener or not
         streams.entity.set_output(0, Some(avb.output()), false);
-        said.say(avb);
+        said.say(avb, reactor.now());
     };
     reactor.block_on(ferroca::net::try_both(
         serve(&device, reactor),
