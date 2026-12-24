@@ -58,6 +58,8 @@ struct engine_config {
 	uint16_t channels;
 	/* send a tone, rather than samples that say which they are */
 	bool is_tone;
+	/* whether the streams' channels have gains and meters, which take a little time */
+	bool has_levels;
 };
 
 /* How a stream goes over the network. */
@@ -170,6 +172,13 @@ enum engine_result engine_set_started(struct engine *engine, enum engine_end end
 void engine_disconnect(struct engine *engine, enum engine_end end) ENGINE_NOEXCEPT;
 
 struct engine_status engine_get_status(struct engine *engine, enum engine_end end) ENGINE_NOEXCEPT;
+/* If the engine has levels. Channels are counted from zero. A gain is 0 dB to begin with, and more
+ * than that can be too loud, when samples are as loud as they can be. */
+void engine_set_gain(struct engine *engine, enum engine_end end, uint16_t channel, float db) ENGINE_NOEXCEPT;
+void engine_set_mute(struct engine *engine, enum engine_end end, uint16_t channel, bool is_muted) ENGINE_NOEXCEPT;
+/* The highest that each channel has been on the network since this was last asked, in dBFS: before an
+ * input's gain, and after an output's. It is `least_db` if that is less, or if nothing came or went. */
+void engine_take_peaks(struct engine *engine, enum engine_end end, float *peaks, float least_db) ENGINE_NOEXCEPT;
 /* The connected output's, and returns its length, which may be more than was written. */
 size_t engine_get_sdp(const struct engine *engine, char *sdp, size_t size) ENGINE_NOEXCEPT;
 

@@ -12,7 +12,8 @@ nor a sound card, and is connected with OCA, by name or by SDP.
 - `cpp/linux/platform.cpp` has what they need of Linux: threads, clocks and sockets.
 - `src/engine.rs` is `cpp/engine.h` in Rust, and the only unsafe code.
 - `src/device.rs` is the device that controllers see. The [Zephyr example](../zephyr-aes67) shares
-  all of these but the platform.
+  it, `src/sources.rs` and the engine, but not the platform.
+- `src/levels.rs` gives each channel a gain, a mute and a meter.
 - `build.rs` compiles the engine and the 20 of statusbar's files that it needs.
 
 ## Build
@@ -38,10 +39,12 @@ unshare -rn test/two_devices.py target/debug/ferroca-aes67
 unshare -rn test/ptp_offset.py target/debug/ferroca-aes67
 unshare -rn test/launch_time.py target/debug/ferroca-aes67
 unshare -rn test/rate.py target/debug/ferroca-aes67
+unshare -rn test/levels.py target/debug/ferroca-aes67
 ```
 
 The second is of the option `--ptp-offset` and the third of `--launch-lead`, for which see below. The
-third needs the kernel's `sch_etf` module. The last changes the sample rate. With `RATE=96000` before
+third needs the kernel's `sch_etf` module. The fourth changes the sample rate, and the last uses the
+gains, mutes and meters. With `RATE=96000` before
 them, the others are at that rate throughout.
 
 ## Use
@@ -97,6 +100,25 @@ target/debug/ferroca-aes67 --record >(aplay -t raw -f S32_LE -r 48000 -c 2) eth0
 That program is not told if the rate is changed.
 
 A sound card has its own clock, so this will click now and then as it and PTP drift apart.
+
+## Gains, mutes and meters
+
+Every channel of the input and of the output has them, in a block of its own:
+
+```sh
+ocacli -h stage -c 'cd "Output Channels/Channel 1"' -c 'set gain -6' -c 'set state muted'
+ocacli -h desk -c 'cd "Input Channels/Channel 1/Level"' -c show
+```
+
+| Role | |
+|---|---|
+| Gain | -80 to 12 dB. It starts at 0, which leaves samples exactly as they were |
+| Mute | |
+| Level | the highest in the last 100 ms or so, in dBFS, down to -120 |
+
+The meters are of what is on the network, so before an input's gain and mute, but after an output's.
+A change takes some milliseconds, so as not to click. What is then too loud is clipped. None of this is
+kept when the device is restarted. An input's gain is only heard in what is played with `--record`.
 
 ## Sample rate
 

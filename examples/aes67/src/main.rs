@@ -4,6 +4,7 @@ extern crate alloc;
 
 mod device;
 mod engine;
+mod levels;
 mod ptp;
 mod sources;
 
@@ -13,6 +14,7 @@ use ferroca::aes67::{Clock, Endpoints};
 use ferroca::net::mdns::{self, Advertisement};
 use ferroca::net::tokio::serve_tcp;
 use ferroca::types::{ModelGUID, TimeSourceSyncStatus};
+use levels::Levels;
 use sources::Sources;
 use std::error::Error;
 use std::ffi::CString;
@@ -105,8 +107,8 @@ async fn follow(
     }
 }
 
-/// Passes on whether the input's stream still comes, and which streams there are.
-async fn watch(engine: &Engine, endpoints: &Endpoints, mut sources: Sources) {
+/// Passes on whether the input's stream still comes, which streams there are, and how loud.
+async fn watch(engine: &Engine, endpoints: &Endpoints, levels: &Levels, mut sources: Sources) {
     let mut ticks = every(100);
     let mut unrecorded = 0;
     loop {
@@ -114,6 +116,7 @@ async fn watch(engine: &Engine, endpoints: &Endpoints, mut sources: Sources) {
         for heard in engine.poll() {
             sources.hear(heard);
         }
+        levels.update();
         let input = device::check_input(engine, endpoints);
         if input.unrecorded != unrecorded {
             unrecorded = input.unrecorded;
@@ -168,6 +171,7 @@ fn options(mut args: impl Iterator<Item = String>) -> Result<Options, Box<dyn Er
         launch_lead_us: 0,
         channels: 2,
         is_tone: false,
+        has_levels: true,
     };
     let mut control_port = 65000;
     let mut ptp4l = PathBuf::from(ptp::SOCKET);
@@ -249,6 +253,7 @@ async fn run(options: Options) -> Result<(), Box<dyn Error>> {
     let address = address.trim().replace(':', "");
     manager.serial_number.set(format!("{address}-{port}"));
     let (endpoints, registry, clock) = device::build(&device, &engine, &config)?;
+    let levels = Levels::add(&device, &engine)?;
     let advertisement =
         Advertisement::new(&device, listener.local_addr()?, Some(&config.interface));
     if config.recording.is_some() {
@@ -267,7 +272,7 @@ async fn run(options: Options) -> Result<(), Box<dyn Error>> {
     tokio::select! {
         served = serve_tcp(&device, &listener) => served?,
         () = advertise(&device, advertisement) => {}
-        () = watch(&engine, &endpoints, Sources::new(registry)) => {}
+        () = watch(&engine, &endpoints, &levels, Sources::new(registry)) => {}
         () = follow(&mut ptp, options.ptp4l, options.time, &engine, &clock, &endpoints) => {}
         _ = interrupt.recv() => {}
         _ = terminate.recv() => {}

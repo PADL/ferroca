@@ -8,54 +8,100 @@
 
 namespace {
 
-void put(std::span<uint8_t> const out, uint32_t const sample) noexcept
-{
-    out[0] = static_cast<uint8_t>(sample >> 16U);
-    out[1] = static_cast<uint8_t>(sample >> 8U);
-    out[2] = static_cast<uint8_t>(sample);
-    std::ranges::fill(out.subspan(3), 0);
-}
-
 constexpr uint32_t TONE_RATE = 96000;
 
 /// One cycle of 1 kHz.
 auto const TONE = [] {
-    std::array<uint32_t, TONE_RATE / 1000> tone{};
+    std::array<Sample, TONE_RATE / 1000> tone{};
     for (size_t i = 0; i < tone.size(); ++i) {
         double const phase = 2 * std::numbers::pi * static_cast<double>(i) / static_cast<double>(tone.size());
-        tone[i] = static_cast<uint32_t>(std::lround(std::sin(phase) * 0.1 * 0x7FFFFF));
+        tone[i] = static_cast<Sample>(std::lround(std::sin(phase) * 0.1 * 0x7FFFFF) * 256);
     }
     return tone;
 }();
 
-template <typename Make>
-void make(uint64_t index, uint16_t const channels, std::span<uint8_t> out, size_t const wire_bytes,
-          Make const make_sample) noexcept
-{
-    for (; out.size() >= channels * wire_bytes; ++index) {
-        for (uint32_t channel = 0; channel < channels; ++channel) {
-            put(out.first(wire_bytes), make_sample(index, channel));
-            out = out.subspan(wire_bytes);
-        }
-    }
-}
+/// How much a gain can change by from one frame to the next: 10 ms from silence to 0 dB, at 48 kHz.
+constexpr float STEP = 1.0F / 480;
+/// The least that is too loud for a sample.
+constexpr float FULL_SCALE = 2147483648.0F;
 
 }  // namespace
 
-void make_ramp(
-    uint64_t const index, uint16_t const channels, std::span<uint8_t> const out, size_t const wire_bytes) noexcept
+void make_ramp(uint64_t const index, std::span<Sample> const frame) noexcept
 {
-    make(index, channels, out, wire_bytes, [](uint64_t const i, uint32_t const channel) {
-        return static_cast<uint32_t>(i << 4U) | (channel & 0xFU);
-    });
+    for (uint32_t channel = 0; channel < frame.size(); ++channel) {
+        frame[channel] = static_cast<Sample>((static_cast<uint32_t>(index << 4U) | (channel & 0xFU)) << 8U);
+    }
 }
 
-void make_tone(uint64_t const index, uint32_t const rate, uint16_t const channels, std::span<uint8_t> const out,
-               size_t const wire_bytes) noexcept
+void make_tone(uint64_t const index, uint32_t const rate, std::span<Sample> const frame) noexcept
 {
-    make(index, channels, out, wire_bytes, [step = TONE_RATE / rate](uint64_t const i, uint32_t) {
-        return TONE[i * step % TONE.size()];
-    });
+    std::ranges::fill(frame, TONE[index * (TONE_RATE / rate) % TONE.size()]);
+}
+
+void put_frame(std::span<Sample const> const frame, std::span<uint8_t> out, size_t const wire_bytes) noexcept
+{
+    for (Sample const sample : frame) {
+        for (size_t byte = 0; byte < wire_bytes; ++byte) {
+            out[byte] = static_cast<uint8_t>(static_cast<uint32_t>(sample) >> (24U - 8U * byte));
+        }
+        out = out.subspan(wire_bytes);
+    }
+}
+
+void Levels::set_gain(size_t const channel, float const db) noexcept
+{
+    channels_[channel].gain = std::pow(10.0F, db / 20);
+}
+
+void Levels::set_mute(size_t const channel, bool const is_muted) noexcept
+{
+    channels_[channel].is_muted = is_muted;
+}
+
+void Levels::take_peaks(std::span<float> const out, float const least_db) noexcept
+{
+    for (size_t i = 0; i < channels_.size(); ++i) {
+        auto const peak = static_cast<float>(channels_[i].peak.exchange(0));
+        out[i] = peak > 0 ? std::max(20 * std::log10(peak / FULL_SCALE), least_db) : least_db;
+    }
+}
+
+void Levels::settle() noexcept
+{
+    for (auto& channel : channels_) {
+        channel.factor = channel.wanted();
+    }
+}
+
+void Levels::amplify(std::span<Sample> const frame) noexcept
+{
+    for (size_t i = 0; i < frame.size(); ++i) {
+        auto& channel = channels_[i];
+        float const wanted = channel.wanted();
+        if (float const change = wanted - channel.factor; std::abs(change) <= STEP) {
+            channel.factor = wanted;
+        } else {
+            channel.factor += std::copysign(STEP, change);
+        }
+        if (channel.factor == 1) {
+            continue;  // exactly as it was
+        }
+        float const sample = static_cast<float>(frame[i]) * channel.factor;
+        // the highest is not a float, and the next one up would not fit
+        frame[i] = sample >= FULL_SCALE ? INT32_MAX : static_cast<Sample>(std::max(sample, -FULL_SCALE));
+    }
+}
+
+void Levels::measure(std::span<Sample const> const frame) noexcept
+{
+    for (size_t i = 0; i < frame.size(); ++i) {
+        auto const sample = static_cast<uint32_t>(frame[i]);
+        uint32_t const size = frame[i] < 0 ? 0 - sample : sample;
+        auto& peak = channels_[i].peak;
+        // it may be taken meanwhile
+        for (uint32_t highest = peak; size > highest && !peak.compare_exchange_weak(highest, size);) {}
+    }
 }
 
 Playout::Playout(

@@ -118,6 +118,8 @@ async fn run(reactor: &Reactor) -> Result<(), Error> {
         channels: CHANNELS,
         // a board may have headphones, and a test looks at which samples they are
         is_tone: cfg!(target_os = "none"),
+        // the headphones have a gain and meters of their own
+        has_levels: false,
     };
     let engine = Rc::new(Engine::open(&config)?);
 

@@ -178,6 +178,10 @@ struct engine
         , recording_start_{now() - link_offset()}
     {
         playout_.restart(recording_start_);
+        if (config.has_levels) {
+            input_levels_.emplace(config.channels);
+            output_levels_.emplace(config.channels);
+        }
         discovery_->set_handler([this](sap::SapDirectory::Event const& event) { found(event); });
     }
 
@@ -316,6 +320,9 @@ struct engine
             if (!receiver_) {
                 return false;
             }
+            if (input_levels_ && !is_playing_) {
+                input_levels_->settle();
+            }
             is_playing_ = is_started;
         } else {
             if (!sender_) {
@@ -324,10 +331,19 @@ struct engine
             if (is_sending_ && !is_started) {
                 sender_->pause();
             }
+            if (output_levels_ && !is_sending_) {
+                output_levels_->settle();
+            }
             count_sending(is_started);
             is_sending_ = is_started;
         }
         return true;
+    }
+
+    /// If there are any.
+    [[nodiscard]] auto levels(engine_end const end) noexcept -> std::optional<Levels>&
+    {
+        return end == ENGINE_INPUT ? input_levels_ : output_levels_;
     }
 
     [[nodiscard]] auto status(engine_end const end) noexcept -> engine_status
@@ -443,14 +459,29 @@ struct engine
         sent_.stops += !is_started && is_sending_ ? 1 : 0;
     }
 
+    /// Fills `out`, of whole frames, from frame `index` on, with what is sent.
+    void make_audio(uint64_t index, std::span<uint8_t> out) noexcept
+    {
+        std::array<Sample, MAX_CHANNELS> samples{};
+        auto const frame = std::span{samples}.first(format_.channels);
+        for (size_t const size = frame.size() * WIRE_BYTES; out.size() >= size; out = out.subspan(size), ++index) {
+            if (is_tone_) {
+                make_tone(index, format_.sample_rate, frame);
+            } else {
+                make_ramp(index, frame);
+            }
+            if (output_levels_) {
+                output_levels_->amplify(frame);
+                output_levels_->measure(frame);
+            }
+            put_frame(frame, out, WIRE_BYTES);
+        }
+    }
+
     [[nodiscard]] auto make_sender(StreamFormat const& format, Transport& transport) -> std::unique_ptr<Sender>
     {
         FrameProvider provider = [this](uint64_t const index, uint32_t, std::span<uint8_t> const out) {
-            if (is_tone_) {
-                make_tone(index, format_.sample_rate, format_.channels, out, WIRE_BYTES);
-            } else {
-                make_ramp(index, format_.channels, out, WIRE_BYTES);
-            }
+            make_audio(index, out);
             return Supply::frames;
         };
         return std::make_unique<Sender>(format, std::move(provider), transport, name_);
@@ -609,6 +640,9 @@ struct engine
             playout_.take(frame);
             if (!is_playing_) {
                 std::ranges::fill(frame, 0);
+            } else if (input_levels_) {
+                input_levels_->measure(frame);
+                input_levels_->amplify(frame);
             }
             if (player_ && !player_->write(frame)) {
                 ++received_.unrecorded;
@@ -644,6 +678,8 @@ struct engine
     Playout playout_;
     std::unique_ptr<platform::Player> player_;  ///< if there is one
     uint64_t recording_start_;
+    std::optional<Levels> input_levels_;  ///< these are there or not from the start
+    std::optional<Levels> output_levels_;
     std::optional<uint64_t> heard_at_;  ///< when the last packet came, unless that is too long ago
     uint64_t lost_{0};                  ///< the receiver's count of samples, as last seen
     engine_status received_{};          ///< less what `receiver_` and `playout_` count
@@ -759,6 +795,22 @@ void engine_disconnect(engine* const engine, engine_end const end) noexcept
 engine_status engine_get_status(engine* const engine, engine_end const end) noexcept
 {
     return engine->status(end);
+}
+
+void engine_set_gain(engine* const engine, engine_end const end, uint16_t const channel, float const db) noexcept
+{
+    engine->levels(end)->set_gain(channel, db);
+}
+
+void engine_set_mute(engine* const engine, engine_end const end, uint16_t const channel, bool const is_muted) noexcept
+{
+    engine->levels(end)->set_mute(channel, is_muted);
+}
+
+void engine_take_peaks(engine* const engine, engine_end const end, float* const peaks, float const least_db) noexcept
+{
+    auto& levels = *engine->levels(end);
+    levels.take_peaks({peaks, levels.size()}, least_db);
 }
 
 size_t engine_get_sdp(engine const* const engine, char* const sdp, size_t const size) noexcept
