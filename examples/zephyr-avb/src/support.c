@@ -5,8 +5,9 @@
 #include <zephyr/irq.h>
 #include <zephyr/kernel.h>
 
-/* For std::chrono::system_clock, which the AVB stack only takes for a random seed. The
- * whole of Zephyr's POSIX layer has one, with headers that hide the C library's. */
+/* For std::chrono::system_clock, which the AVB stack only takes for a random seed, and the AES67
+ * one to number its sessions. The whole of Zephyr's POSIX layer has one, with headers that hide
+ * the C library's. */
 int gettimeofday(struct timeval *time, void *zone)
 {
 	int64_t now = k_uptime_get();
@@ -17,7 +18,25 @@ int gettimeofday(struct timeval *time, void *zone)
 	return 0;
 }
 
-/* That stack's logging counts in 64 bits, which these processors cannot do in one go. */
+/* These processors cannot do what the statusbar stacks do with 64 bits in one go. */
+
+uint64_t __atomic_load_8(const volatile void *value, int order)
+{
+	unsigned int key = irq_lock();
+	uint64_t now = *(const volatile uint64_t *)value;
+
+	irq_unlock(key);
+	return now;
+}
+
+void __atomic_store_8(volatile void *value, uint64_t now, int order)
+{
+	unsigned int key = irq_lock();
+
+	*(volatile uint64_t *)value = now;
+	irq_unlock(key);
+}
+
 uint64_t __atomic_fetch_add_8(volatile void *counter, uint64_t value, int order)
 {
 	unsigned int key = irq_lock();

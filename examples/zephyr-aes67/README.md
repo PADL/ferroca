@@ -1,0 +1,47 @@
+# AES67 on Zephyr
+
+An AES67 device with one stream input and one output, of two channels each, connected with OCA
+(CM4) and kept in time by Zephyr's own PTP stack. It is the [Linux example](../aes67) on a
+microcontroller: the engine, the OCA objects and the statusbar AES67 stack are the same, and
+`src/platform.cpp` and `src/system.c` have what those need of Zephyr.
+
+**It has no sound yet.** It sends samples that say which they are, and what it plays goes nowhere.
+It has only run in simulation, not on a board.
+
+## Building
+
+`STATUSBAR_DIR` has to have statusbar's `core` and `aes67` in it, as for the Linux example.
+
+    export STATUSBAR_DIR=...
+    west build -b nucleo_h753zi examples/zephyr-aes67
+
+or `-b mimxrt1170_evk/mimxrt1176/cm7`. Any board needs an Ethernet driver with a PTP clock, as the
+stack has no other way of timing packets, and about 350 KB of RAM. QEMU's boards have no such clock.
+
+It asks for an address by DHCP, and then controllers find it by mDNS. Its output goes to
+239.69.x.y, the last two bytes of its Ethernet address, until a controller says otherwise.
+
+## Time
+
+The device follows whichever grandmaster PTP chooses in domain 0, whatever time that has: it need
+not be TAI. Until its clock is within 0.1 ms of the grandmaster's, its SDP does not name one, and
+others may refuse its stream. PTP and gPTP would both set the one clock, so this and the
+[Milan example](../zephyr-avb) cannot be the same device.
+
+## Testing
+
+Zephyr can also be built for Linux, with a PTP clock that is made up:
+
+    west build -b native_sim/native/64 -d /tmp/ferroca-aes67-linux examples/zephyr-aes67
+    unshare -rn test/ptp.py /tmp/ferroca-aes67-linux
+    unshare -rn test/audio.py /tmp/ferroca-aes67-linux
+
+The first checks that it keeps to a grandmaster. The second connects two devices to each other
+and checks every sample that they play, and when they send. Neither needs root or a network.
+
+## Limits
+
+- One stream each way, of 24-bit samples in packets of 1 ms.
+- It remembers 32 other sessions at most, of those that it hears of by SAP.
+- If DHCP gives it another address, it has to be restarted.
+- `src/unused` declares the POSIX sockets that the stack's headers mention. Nothing calls them.

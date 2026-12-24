@@ -44,7 +44,7 @@ adaptations:
 
 - `ferroca::milan`, which the [Zephyr AVB example](examples/zephyr-avb) uses.
 - `ferroca::aes67`, by SDP or from a list of streams. The [AES67 example](examples/aes67) uses it to
-  send and receive audio.
+  send and receive audio, and [another](examples/zephyr-aes67) does on Zephyr, so far in simulation.
 
 Every other method answers `NotImplemented` unless the device handles it.
 There is no TLS or WebSocket.

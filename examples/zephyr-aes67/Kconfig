@@ -1,0 +1,5 @@
+config FERROCA_AUDIO_STACK_SIZE
+	int "Stack size of the audio thread"
+	default 8192
+
+source "Kconfig.zephyr"
