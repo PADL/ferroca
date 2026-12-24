@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Runs two of the device on a cable between them, and checks every sample each one plays:
+"""Runs two of the device on a cable between them, connects them with OCA, and checks every
+sample that each one plays:
 
     unshare -rn test/two_devices.py target/debug/ferroca-aes67
 
@@ -8,10 +9,17 @@ that they send say which they are, so one that is lost, repeated, late or in the
 shows. The two share this machine's clock, as PTP would have two machines do.
 """
 
-import array, os, re, subprocess, sys, tempfile, time
+import array, os, re, signal, socket, struct, subprocess, sys, tempfile, time
 
 RATE, CHANNELS = 48000, 2
 LINK_OFFSET = 20  # ms: generous, as the machine may be busy
+STREAMS = 4097  # the media transport application
+INPUT, OUTPUT = 1, 1001
+SET_READY, CONNECT, CONNECT_AND_START, DISCONNECT, STOP_AND_DISCONNECT, START, STOP = range(1, 8)
+NOT_READY, READY, CONNECTED, RUNNING = range(1, 5)
+OK, BAD_FORMAT, PARAMETER_ERROR, INVALID_REQUEST = 0, 4, 6, 9
+LOCKED, UNLOCKED, INTERRUPTED, GAPS, UNSUPPORTED, LATE, EARLY, RECEIVED = 1, 2, 3, 4, 9, 10, 11, 12
+BY_ORDINAL = 1
 failures = 0
 
 
@@ -31,60 +39,144 @@ def expected(index, channel):
     return sample - (1 << 32) if sample >> 31 else sample
 
 
+def string(text):
+    return struct.pack(">H", len(text)) + text.encode()
+
+
+class Reader:
+    def __init__(self, data):
+        self.data = data
+
+    def take(self, form):
+        values = struct.unpack_from(">" + form, self.data)
+        self.data = self.data[struct.calcsize(">" + form):]
+        return values if len(values) > 1 else values[0]
+
+    def blob(self):
+        length = self.take("H")
+        data, self.data = self.data[:length], self.data[length:]
+        return data
+
+
+class Controller:
+    """As much of OCP.1 as this needs."""
+
+    def __init__(self, address):
+        self.socket = socket.create_connection((address, 65000), 5)
+        self.unread = b""
+        self.told = []
+
+    def receive(self):
+        """One message. If this times out, what has come of it is kept."""
+        while True:
+            if len(self.unread) >= 10:
+                _, _, size, kind, _ = struct.unpack(">BHIBH", self.unread[:10])
+                if len(self.unread) > size:
+                    break
+            more = self.socket.recv(65536)
+            if not more:
+                raise EOFError("the device closed the connection")
+            self.unread += more
+        data, self.unread = self.unread[10:1 + size], self.unread[1 + size:]
+        if kind == 5:
+            self.told.append(data)
+        return kind, data
+
+    def call(self, target, method, count, parameters=b""):
+        """Returns the status, and what else is returned."""
+        command = struct.pack(">IIIHHB", 17 + len(parameters), 1, target, *method, count) + parameters
+        self.socket.sendall(struct.pack(">BHIBH", 0x3B, 1, 9 + len(command), 1, 1) + command)
+        while True:
+            kind, data = self.receive()
+            if kind == 3:
+                return data[8], Reader(data[10:])
+
+    def subscribe(self):
+        """To changes of the streams' properties."""
+        check("it can be subscribed to",
+              self.call(4, (3, 8), 3, struct.pack(">IHHBH", STREAMS, 1, 1, 1, 0))[0] == OK)
+
+    def wait_until_told(self, is_so, seconds=3):
+        """Whether a change of the endpoints' states is told of that `is_so`."""
+        until = time.monotonic() + seconds
+        while time.monotonic() < until:
+            while self.told:
+                # sizes, whose, which event and property, then a map of states and errors
+                reader = Reader(self.told.pop(0)[4 + 4 + 4 + 1:])
+                if reader.take("HH") == (3, 11):
+                    states = {reader.take("I"): reader.take("BH") for _ in range(reader.take("H"))}
+                    if is_so(states):
+                        return True
+            self.socket.settimeout(max(0.01, until - time.monotonic()))
+            try:
+                self.receive()
+            except TimeoutError:
+                return False
+            finally:
+                self.socket.settimeout(5)
+        return False
+
+
 class Device:
     def __init__(self, number, program, folder, inside=()):
-        self.number, self.folder, self.inside = number, folder, list(inside)
+        self.number, self.inside = number, list(inside)
         self.recording = f"{folder}/{number}.raw"
         self.group = f"239.69.70.{number}"
-        for command in (f"ip address add 192.0.2.{number}/24 dev cable{number}",
+        for command in ("ip link set lo up", f"ip address add 192.0.2.{number}/24 dev cable{number}",
                         f"ip link set cable{number} up"):
             subprocess.run(self.inside + command.split(), check=True)
         self.process = subprocess.Popen(
             self.inside + [program, "--send-to", self.group, "--channels", str(CHANNELS), "--link-offset",
                            str(LINK_OFFSET), "--record", self.recording, f"cable{number}"],
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, bufsize=1)
+            stdout=subprocess.PIPE, text=True)
         self.start = int(re.search(r"\d+", self.process.stdout.readline())[0])
         self.started_at = now()
-        assert self.process.stdout.readline() == "ready\n"
+        assert self.process.stdout.readline().startswith("listening")
 
-    def ask(self, command):
-        self.process.stdin.write(command + "\n")
-        lines = []
-        while True:
-            line = self.process.stdout.readline()
-            assert line, f"device {self.number} has gone"
-            if line == "ok\n" or line.startswith("error"):
-                return line.strip(), "".join(lines)
-            lines.append(line)
+    def connect(self):
+        self.controller = Controller(f"192.0.2.{self.number}")
 
-    def do(self, *commands):
+    def configure(self, endpoint, sdp, kind=0, media=""):
+        parameters = struct.pack(">I", endpoint) + string(sdp) + bytes([kind]) + string(media)
+        return self.controller.call(STREAMS, (4, 5), 4, parameters)[0]
+
+    def apply(self, endpoint, command):
+        return self.controller.call(STREAMS, (3, 27), 2, struct.pack(">IB", endpoint, command))[0]
+
+    def do(self, endpoint, *commands):
         for command in commands:
-            answer, _ = self.ask(command)
-            check(f"device {self.number}: {command.replace(self.folder + '/', '')}", answer == "ok", answer)
+            status = self.apply(endpoint, command)
+            check(f"device {self.number}: endpoint {endpoint}, command {command}", status == OK, status)
 
-    def is_refused(self, command, why):
-        answer, _ = self.ask(command)
-        check(f"device {self.number}: {command.replace(self.folder + '/', '')} is refused: {why}",
-              answer.startswith(f"error: {why}"), answer)
+    def state(self, endpoint):
+        """And its error."""
+        return self.controller.call(STREAMS, (3, 24), 1, struct.pack(">I", endpoint))[1].take("BH")
 
-    def status(self, end="input"):
-        text = self.ask(f"{end} status")[1]
-        return {name: float(value) if value[0].isdigit() else value == "true"
-                for name, value in re.findall(r"(\w+): ([\w.]+)", text)}
+    def sdp(self):
+        """The output's: past the rest of its endpoint, there being only one such string."""
+        data = self.controller.call(STREAMS, (3, 22), 1, struct.pack(">I", OUTPUT))[1].data
+        start = data.find(b"v=0")
+        return Reader(data[start - 2:]).blob().decode() if start >= 0 else ""
+
+    def counters(self, endpoint=INPUT):
+        reader = self.controller.call(STREAMS, (3, 35), 1, struct.pack(">I", endpoint))[1]
+        reader.blob()
+        counters = {}
+        for _ in range(reader.take("H")):
+            counter, value, _ = reader.take("HQQ")
+            counters[counter] = value
+            reader.blob()
+            assert reader.take("H") == 0  # notifiers
+        return counters
 
     def is_in(self, group):
         groups = subprocess.run(self.inside + ["cat", "/proc/net/igmp"], capture_output=True, text=True).stdout
         return bytes(reversed([int(byte) for byte in group.split(".")])).hex().upper() in groups
 
-    def write(self, name, text):
-        with open(f"{self.folder}/{name}", "w", newline="") as file:
-            file.write(text)
-        return f"{self.folder}/{name}"
-
     def close(self):
         """Ends it, and returns what it played as runs of silence and of the right samples, each
         with the index it starts at. A run of anything else is a failure."""
-        self.process.stdin.close()
+        self.process.send_signal(signal.SIGTERM)
         check(f"device {self.number} ends", self.process.wait(5) == 0)
         samples = array.array("i")
         with open(self.recording, "rb") as file:
@@ -122,70 +214,87 @@ def main(program):
 def run(one, two):
     behind = one.started_at - one.start
     check("it plays the link offset behind the time", 0 <= behind - LINK_OFFSET * 48 < 50 * 48, behind)
-
-    one.is_refused("input connect", "not ready")
-    one.is_refused("input start", "not ready")
-    one.is_refused("output start", "not ready")
+    for device in (one, two):
+        device.connect()
+    one.controller.subscribe()
+    check("an input is not ready, and an output is", (one.state(INPUT)[0], one.state(OUTPUT)[0]) == (NOT_READY, READY))
+    check("an input with no SDP is refused", one.apply(INPUT, CONNECT) == INVALID_REQUEST)
 
     for device in (one, two):
-        device.do("output connect")
-    sdp = {device: device.ask("output sdp")[1] for device in (one, two)}
+        device.do(OUTPUT, CONNECT)
+    sdp = {device: device.sdp() for device in (one, two)}
     check("the SDP says where and what", all(line in sdp[one] for line in (
         "c=IN IP4 239.69.70.1", "a=rtpmap:96 L24/48000/2", "a=ptime:1", "a=mediaclk:direct=0")), sdp[one])
 
-    # each to receive the other
+    # each to receive the other, whose stream is the second that one of them is told of
+    session, media = sdp[two].split("m=", 1)
+    film = "m=video 6000 RTP/AVP 98\r\nc=IN IP4 239.69.70.9/32\r\na=rtpmap:98 raw/90000\r\n"
+    check("an SDP of two streams is refused", one.configure(INPUT, session + film + "m=" + media) == PARAMETER_ERROR)
+    check("unless one is chosen", one.configure(INPUT, session + film + "m=" + media, BY_ORDINAL, "2") == OK)
+    check("an SDP is accepted", two.configure(INPUT, sdp[one]) == OK)
     for device, sender in ((one, two), (two, one)):
-        path = device.write(f"{sender.number}.sdp", sdp[sender])
-        device.do(f"input configure {path}")
         check("the group is not joined yet", not device.is_in(sender.group))
-        device.do("input connect")
+        device.do(INPUT, CONNECT)
         check("the group is joined", device.is_in(sender.group))
-        sender.do("output start")
+        sender.do(OUTPUT, START)
     time.sleep(1)
-    status = one.status()
-    check("connected, it hears the stream and plays none of it",
-          status["is_receiving"] and not status["is_started"] and status["peak"] == 0, status)
+    check("connected, it hears the stream", one.state(INPUT) == (CONNECTED, 0) and one.counters()[RECEIVED] > 500,
+          (one.state(INPUT), one.counters()))
 
-    one.do("input start")
-    two.do("input start")
+    one.do(INPUT, START)
+    two.do(INPUT, START)
     time.sleep(2)
 
-    # neither these nor what is refused is to disturb what is playing
-    bad = {"not.sdp": ("What?", "bad SDP"),
-           "empty.sdp": ("v=0\r\no=- 1 1 IN IP4 192.0.2.2\r\ns=-\r\nt=0 0\r\n", "bad SDP"),
-           "rate.sdp": (sdp[two].replace("48000", "96000"), "unsupported"),
-           "channels.sdp": (sdp[two].replace("48000/2", "48000/8"), "unsupported"),
-           "clock.sdp": (sdp[two].replace("direct=0", "sender"), "unsupported")}
-    for name, (text, why) in bad.items():
-        one.is_refused(f"input configure {one.write(name, text)}", why)
+    # none of these is to disturb what is playing
+    for what, text, status in (
+            ("no SDP", "What?", BAD_FORMAT),
+            ("an SDP of nothing", "v=0\r\no=- 1 1 IN IP4 192.0.2.2\r\ns=-\r\nt=0 0\r\n", BAD_FORMAT),
+            ("a film", session + film, PARAMETER_ERROR),
+            ("another rate", sdp[two].replace("48000", "96000"), PARAMETER_ERROR),
+            ("another encoding", sdp[two].replace("L24", "opus"), PARAMETER_ERROR),
+            ("too many channels", sdp[two].replace("48000/2", "48000/8"), PARAMETER_ERROR),
+            ("too long a packet", sdp[two].replace("ptime:1", "ptime:20"), PARAMETER_ERROR),
+            ("another clock", sdp[two].replace("direct=0", "sender"), PARAMETER_ERROR)):
+        refused = one.configure(INPUT, text)
+        check(f"{what} is refused", refused == status, refused)
     time.sleep(2)
     for device in (one, two):
-        status = device.status()
-        check(f"device {device.number} has lost nothing", status["is_receiving"] and not any(
-            status[name] for name in ("lost", "dropped", "late", "early", "missing", "interruptions", "unrecorded")),
-              status)
+        counters = device.counters()
+        check(f"device {device.number} has lost nothing", device.state(INPUT) == (RUNNING, 0) and counters[LOCKED] == 1
+              and not any(counters[bad] for bad in (UNLOCKED, INTERRUPTED, GAPS, UNSUPPORTED, LATE, EARLY)), counters)
 
-    one.do("input stop")
-    check("stopped, it is still joined", one.is_in(two.group))
+    one.do(INPUT, STOP)
+    check("stopped, it is still joined", one.state(INPUT)[0] == CONNECTED and one.is_in(two.group))
     time.sleep(0.5)
-    one.do("input start")
+    one.do(INPUT, START)
     time.sleep(1)
 
-    two.do("output stop")
-    time.sleep(1.5)
-    status = one.status()
-    check("it says that the stream was interrupted", not status["is_receiving"] and status["interruptions"] == 1, status)
-    two.do("output start")
+    one.controller.told.clear()
+    two.do(OUTPUT, STOP)
+    check("controllers are told that the stream was interrupted",
+          one.controller.wait_until_told(lambda states: states[INPUT] == (RUNNING, 1)))
+    time.sleep(1.3)
+    counters = one.counters()
+    check("and it is counted", counters[INTERRUPTED] == 1 and counters[UNLOCKED] == 1, counters)
+    two.do(OUTPUT, START)
+    check("and that it is back", one.controller.wait_until_told(lambda states: states[INPUT] == (RUNNING, 0)))
+    check("the output has counted its starts", (two.counters(OUTPUT)[1], two.counters(OUTPUT)[2]) == (2, 1))
     time.sleep(1)
-    check("and that it is back", one.status()["is_receiving"], one.status())
 
-    one.do(f"input configure {one.folder}/2.sdp")
-    check("given an SDP, it disconnects", not one.is_in(two.group) and not one.status()["is_connected"])
+    received = one.counters()[RECEIVED]
+    check("another SDP is accepted", one.configure(INPUT, sdp[two]) == OK)
+    check("and disconnects it", one.state(INPUT) == (READY, 0) and not one.is_in(two.group))
     time.sleep(0.5)
-    one.do("input connect", "input start")
+    one.do(INPUT, CONNECT_AND_START)
     time.sleep(1)
-    one.do("input disconnect")
-    check("disconnected, it leaves the group", not one.is_in(two.group))
+    one.do(INPUT, STOP_AND_DISCONNECT)
+    check("disconnected, it leaves the group", one.state(INPUT)[0] == READY and not one.is_in(two.group))
+    time.sleep(0.2)
+    counters = one.counters()
+    check("what is counted does not start again", counters[RECEIVED] >= received + 900 and counters[LOCKED] == 3, counters)
+    check("no SDP forgets the stream", one.configure(INPUT, "") == OK and one.state(INPUT)[0] == NOT_READY)
+    two.do(OUTPUT, DISCONNECT)
+    check("an output that is not connected has no SDP", two.sdp() == "")
 
     for device, seconds in ((one, (4, 1, 1, 1)), (two, (9,))):
         runs = device.close()

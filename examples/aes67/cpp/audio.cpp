@@ -64,15 +64,13 @@ Playout::Playout(uint32_t const link_offset, uint16_t const channels)
 
 void Playout::keep(uint64_t index, std::span<uint8_t const> frames) noexcept
 {
+    size_t const count = frames.size() / (channels_ * WIRE_BYTES);
+    late += index < next_ ? 1 : 0;
+    early += index + count > next_ + indices_.size() ? 1 : 0;
     for (; frames.size() >= channels_ * WIRE_BYTES; ++index) {
         auto const frame = frames.first(channels_ * WIRE_BYTES);
         frames = frames.subspan(frame.size());
-        if (index < next_) {
-            ++late;
-            continue;
-        }
-        if (index >= next_ + indices_.size()) {
-            ++early;
+        if (index < next_ || index >= next_ + indices_.size()) {
             continue;
         }
         size_t const place = index % indices_.size();
@@ -85,7 +83,7 @@ void Playout::keep(uint64_t index, std::span<uint8_t const> frames) noexcept
     }
 }
 
-auto Playout::take(std::span<Sample> const out) noexcept -> bool
+void Playout::take(std::span<Sample> const out) noexcept
 {
     size_t const place = next_ % indices_.size();
     bool const is_here = indices_[place] == next_;
@@ -95,7 +93,6 @@ auto Playout::take(std::span<Sample> const out) noexcept -> bool
     } else {
         std::ranges::fill(out, 0);
     }
-    return is_here;
 }
 
 Recorder::Recorder(int const fd, uint16_t const channels)

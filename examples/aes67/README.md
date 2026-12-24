@@ -1,9 +1,10 @@
 # An AES67 device
 
 One stream input and one output, on the AES67 stack in
-[statusbar-aes67](https://github.com/PADL/statusbar-aes67). It runs on Linux and needs neither root
-nor a sound card. It does not have OCA yet: for now it is told what to do on its standard input.
+[statusbar-aes67](https://github.com/PADL/statusbar-aes67). It runs on Linux, needs neither root
+nor a sound card, and is connected with OCA, by SDP.
 
+- `src/main.rs` is the OCA device: `ferroca::aes67` does CM4, and has the engine do the rest.
 - `cpp/engine.cpp` puts the stack behind `cpp/engine.h`, with a thread for the audio.
 - `cpp/audio.cpp` makes the audio that is sent, and keeps what is received until it is played.
 - `src/engine.rs` is `cpp/engine.h` in Rust, and the only unsafe code.
@@ -24,8 +25,8 @@ cargo build
 
 ## Test
 
-This runs two of them on a cable between two network namespaces, and checks that every sample
-is played, in its place:
+This runs two of them on a cable between two network namespaces, connects them with OCA, and checks
+that every sample is played, in its place:
 
 ```sh
 unshare -rn test/two_devices.py target/debug/ferroca-aes67
@@ -33,26 +34,30 @@ unshare -rn test/two_devices.py target/debug/ferroca-aes67
 
 ## Use
 
-```
-$ target/debug/ferroca-aes67 eth0
-ready
-output connect
-ok
-output sdp
-v=0
-...
+On each of two machines, say `desk` and `stage`:
+
+```sh
+target/debug/ferroca-aes67 --name stage --send-to 239.69.70.2 eth0
 ```
 
-`output start` sends. To receive, save the other device's SDP to a file, and:
+Each is an OCA device on TCP port 65000. With [`ocacli`](https://github.com/PADL/SwiftOCA), have
+one of them send:
 
-```
-input configure other.sdp
-input connect
-input start
-input status
+```sh
+ocacli -h stage -c 'cd "AES67 Streams"' -c 'apply-endpoint-command Output connectAndStart'
 ```
 
-Run it with no arguments for the rest. The streams are 24-bit, at 48 kHz, and those sent have 1 ms
+It prints its SDP. Save that to a file, `stage.sdp`, and have the other receive it:
+
+```sh
+ocacli -h desk -c 'cd "AES67 Streams"' -c "connect-endpoint Input \"$(cat stage.sdp)\" true"
+ocacli -h desk -c 'cd "AES67 Streams"' -c get-endpoints -c 'get-endpoint-counters 1'
+```
+
+`disconnect-endpoint Input` ends it. An input whose stream stops coming has the error code 1 until it
+is back. When a device refuses something, it prints why.
+
+Run it with no arguments for its options. The streams are 24-bit, at 48 kHz, and those sent have 1 ms
 packets. What is sent is samples that say which they are, for the test, or with `--tone`, 1 kHz.
 
 To listen, record to a program that plays it:

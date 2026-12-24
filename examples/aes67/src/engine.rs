@@ -2,6 +2,8 @@
 
 use std::ffi::{CStr, CString, c_char};
 use std::fmt;
+use std::mem::MaybeUninit;
+use std::net::Ipv4Addr;
 use std::ptr::{self, NonNull};
 
 const TEXT: usize = 256;
@@ -21,6 +23,7 @@ struct RawEngine {
 #[repr(C)]
 struct RawConfig {
     interface: *const c_char,
+    name: *const c_char,
     destination: *const c_char,
     recording: *const c_char,
     link_offset: u32,
@@ -29,22 +32,35 @@ struct RawConfig {
     is_tone: bool,
 }
 
-/// How a stream is doing: see `cpp/engine.h`.
+/// How a stream goes over the network: see `cpp/engine.h`.
 #[repr(C)]
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Flow {
+    pub source: [u8; 4],
+    pub destination: [u8; 4],
+    pub sample_rate: u32,
+    pub frames_per_packet: u32,
+    pub timestamp_offset: u32,
+    pub destination_port: u16,
+    pub channels: u16,
+    pub time_to_live: u8,
+    pub payload_type: u8,
+}
+
+/// What has happened to a stream: see `cpp/engine.h`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Status {
     pub packets: u64,
-    pub lost: u64,
-    pub dropped: u64,
+    pub starts: u64,
+    pub stops: u64,
+    pub interruptions: u64,
+    pub gaps: u64,
+    pub unsupported: u64,
     pub late: u64,
     pub early: u64,
-    pub missing: u64,
-    pub interruptions: u64,
     pub unrecorded: u64,
-    pub peak: f32,
-    pub is_connected: bool,
-    pub is_started: bool,
-    pub is_receiving: bool,
+    pub is_interrupted: bool,
 }
 
 unsafe extern "C" {
@@ -53,6 +69,7 @@ unsafe extern "C" {
     fn engine_close(engine: *mut RawEngine);
     fn engine_is_realtime(engine: *const RawEngine) -> bool;
     fn engine_recorded_from(engine: *const RawEngine) -> u64;
+    fn engine_get_address(engine: *const RawEngine, address: *mut u8, prefix: *mut u8);
     fn engine_configure(
         engine: *mut RawEngine,
         end: End,
@@ -60,6 +77,8 @@ unsafe extern "C" {
         length: usize,
         text: *mut c_char,
     ) -> i32;
+    fn engine_get_flow(engine: *const RawEngine, end: End, flow: *mut Flow) -> bool;
+    fn engine_clear(engine: *mut RawEngine, end: End);
     fn engine_connect(engine: *mut RawEngine, end: End, text: *mut c_char) -> i32;
     fn engine_set_started(engine: *mut RawEngine, end: End, is_started: bool) -> i32;
     fn engine_disconnect(engine: *mut RawEngine, end: End);
@@ -112,6 +131,8 @@ fn check(call: impl FnOnce(*mut c_char) -> i32) -> Result<(), Error> {
 pub struct Config {
     /// Has an IPv4 address.
     pub interface: String,
+    /// What the output's SDP calls it.
+    pub name: String,
     /// Where the output goes until it is given an SDP.
     pub destination: String,
     pub port: u16,
@@ -137,10 +158,12 @@ impl Engine {
             CString::new(s).map_err(|_| Error::Unsupported("there is a NUL in a name".into()))
         };
         let interface = string(&config.interface)?;
+        let name = string(&config.name)?;
         let destination = string(&config.destination)?;
         let recording = config.recording.as_deref().map(string).transpose()?;
         let raw = RawConfig {
             interface: interface.as_ptr(),
+            name: name.as_ptr(),
             destination: destination.as_ptr(),
             recording: recording.as_ref().map_or(ptr::null(), |s| s.as_ptr()),
             link_offset: config.link_offset,
@@ -165,12 +188,33 @@ impl Engine {
         unsafe { engine_recorded_from(self.0.as_ptr()) }
     }
 
-    /// Checks and remembers an SDP, opening nothing. If it is refused, nothing changes;
+    /// The interface's address, and how many bits of it are the network's.
+    pub fn address(&self) -> (Ipv4Addr, u8) {
+        let (mut address, mut prefix) = ([0; 4], 0);
+        unsafe { engine_get_address(self.0.as_ptr(), address.as_mut_ptr(), &mut prefix) }
+        (address.into(), prefix)
+    }
+
+    /// Checks and remembers an SDP, whose first stream is the one meant, opening nothing. If it is refused, nothing changes;
     /// otherwise a connected stream is disconnected.
     pub fn configure(&self, end: End, sdp: &str) -> Result<(), Error> {
         check(|text| unsafe {
             engine_configure(self.0.as_ptr(), end, sdp.as_ptr().cast(), sdp.len(), text)
         })
+    }
+
+    /// What it was configured with: the output is, to begin with.
+    pub fn flow(&self, end: End) -> Option<Flow> {
+        let mut flow = MaybeUninit::uninit();
+        // it is filled in if there is one
+        unsafe {
+            engine_get_flow(self.0.as_ptr(), end, flow.as_mut_ptr()).then(|| flow.assume_init())
+        }
+    }
+
+    /// Disconnects, and forgets the SDP.
+    pub fn clear(&self, end: End) {
+        unsafe { engine_clear(self.0.as_ptr(), end) }
     }
 
     /// Opens the socket and joins the group.

@@ -42,7 +42,7 @@ blocks and searches work. So does connection management (CM4), following drafts 
 adaptations:
 
 - `ferroca::milan`, which the [Zephyr AVB example](examples/zephyr-avb) uses.
-- `ferroca::aes67`, by SDP. The [AES67 example](examples/aes67) does not use it yet.
+- `ferroca::aes67`, by SDP. The [AES67 example](examples/aes67) uses it to send and receive audio.
 
 Every other method answers `NotImplemented` unless the device handles it.
 There is no TLS, WebSocket or mDNS.

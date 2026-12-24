@@ -5,18 +5,22 @@
 #include "padl/aes67/aes67_sender.hpp"
 #include "padl/aes67/aes67_udp_transport.hpp"
 #include "padl/mediaclock/mediaclock_ptp_clock.hpp"
+#include "padl/sdp/sdp_error.hpp"
 #include "padl/sdp/sdp_session.hpp"
 
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <cerrno>
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
 #include <fcntl.h>
+#include <ifaddrs.h>
 #include <memory>
 #include <mutex>
+#include <netinet/in.h>
 #include <optional>
 #include <pthread.h>
 #include <string>
@@ -36,6 +40,9 @@ constexpr uint64_t SECOND_NS = 1'000'000'000;
 /// How long an input goes without packets before it is said to be interrupted: 100 ms.
 constexpr uint64_t SILENCE = 4800;
 constexpr uint16_t MAX_CHANNELS = 16;
+/// Beside a packet's own length, how long before it is played it has to have been sent: 2 ms,
+/// a tick at each end.
+constexpr uint32_t MARGIN = 96;
 
 /// Which sample it is now. PTP time is TAI, which the system's clock has once it is told how
 /// far it is from UTC, as ptp4l or phc2sys does.
@@ -107,6 +114,7 @@ struct engine
         : transport_{std::move(transport)}
         , format_{.encoding = sdp::Encoding::l24, .channels = config.channels}
         , is_tone_{config.is_tone}
+        , name_{config.name}
         , link_offset_{config.link_offset}
         , playout_{config.link_offset, config.channels}
         , recorded_from_{now() - config.link_offset}
@@ -148,25 +156,73 @@ struct engine
     [[nodiscard]] auto is_realtime() const noexcept -> bool { return is_realtime_; }
     [[nodiscard]] auto recorded_from() const noexcept -> uint64_t { return recorded_from_; }
 
-    [[nodiscard]] auto configure(engine_end const end, sdp::Session session) -> statusbar::Status
+    [[nodiscard]] auto local_address() const noexcept -> statusbar::ip::IPv4Address { return transport_->local_address(); }
+
+    [[nodiscard]] auto configure(engine_end const end, sdp::Session session, char* const text) -> engine_result
     {
+        if (session.media.empty()) {
+            return explain(text, ENGINE_UNSUPPORTED, "it is not of audio");
+        }
+        session = sdp::leg_session(session, 0);
+        auto& media = session.media.front();
+        (void)media.prefer(format_.encoding);
         Trial trial{*transport_};
         if (end == ENGINE_INPUT) {
             Receiver receiver{format_, {}, trial};
             if (auto const configured = receiver.configure(session); !configured) {
-                return configured;
+                return explain(text, ENGINE_UNSUPPORTED, configured.error().message());
             }
-            disconnect_input();
-            input_ = std::move(session);
+            if (media.frames_per_packet() + MARGIN > link_offset_) {
+                return explain(text, ENGINE_UNSUPPORTED, "its packets are too long for the link offset");
+            }
         } else {
-            auto sender = make_sender(trial);
-            if (auto const configured = sender->configure(session); !configured) {
-                return configured;
+            if (auto const configured = make_sender(trial)->configure(session); !configured) {
+                return explain(text, ENGINE_UNSUPPORTED, configured.error().message());
             }
-            disconnect_output();
-            output_ = std::move(session);
+            if (media.frames_per_packet() != format_.frames_per_packet) {
+                return explain(text, ENGINE_UNSUPPORTED, "packets are only sent every 1 ms");
+            }
         }
-        return statusbar::success();
+        disconnect(end);
+        (end == ENGINE_INPUT ? input_ : output_) = std::move(session);
+        return ENGINE_OK;
+    }
+
+    void clear(engine_end const end) noexcept
+    {
+        disconnect(end);
+        (end == ENGINE_INPUT ? input_ : output_).reset();
+    }
+
+    [[nodiscard]] auto flow(engine_end const end) const -> std::optional<engine_flow>
+    {
+        auto const& session = end == ENGINE_INPUT ? input_ : output_;
+        if (!session) {
+            return std::nullopt;
+        }
+        auto const& media = session->media.front();
+        auto const connection = *session->effective_connection(media);  // or it would not be configured
+        engine_flow flow{
+            .source = {},
+            .destination = {},
+            .sample_rate = media.sample_rate,
+            .frames_per_packet = media.frames_per_packet(),
+            .timestamp_offset = 0,
+            .destination_port = media.port,
+            .channels = media.channels,
+            .time_to_live = connection.effective_ttl(),
+            .payload_type = media.payload_type,
+        };
+        put_address(flow.destination, connection.address);
+        if (end == ENGINE_OUTPUT) {
+            put_address(flow.source, local_address());
+        } else {
+            flow.timestamp_offset = session->effective_media_clock_offset(media).value_or(0);
+            if (auto const filter = session->effective_source_filter(media)) {
+                put_address(flow.source, filter->source);
+            }
+        }
+        return flow;
     }
 
     [[nodiscard]] auto is_configured(engine_end const end) const noexcept -> bool
@@ -203,6 +259,7 @@ struct engine
             if (is_sending_ && !is_started) {
                 sender_->pause();
             }
+            count_sending(is_started);
             is_sending_ = is_started;
         }
         return true;
@@ -211,31 +268,17 @@ struct engine
     [[nodiscard]] auto status(engine_end const end) noexcept -> engine_status
     {
         std::scoped_lock const lock{mutex_};
-        engine_status status{};
-        Counters counters{};
-        if (end == ENGINE_INPUT) {
-            if (receiver_) {
-                counters = receiver_->counters();
-            }
-            status.late = playout_.late;
-            status.early = playout_.early;
-            status.missing = missing_;
-            status.interruptions = interruptions_;
-            status.unrecorded = unrecorded_;
-            status.peak = static_cast<float>(std::exchange(peak_, 0)) / 0x1p31F;
-            status.is_connected = receiver_ != nullptr;
-            status.is_started = is_playing_;
-            status.is_receiving = heard_at_.has_value();
-        } else {
-            if (sender_) {
-                counters = sender_->counters();
-            }
-            status.is_connected = sender_ != nullptr;
-            status.is_started = is_sending_;
+        if (end == ENGINE_OUTPUT) {
+            auto status = sent_;
+            status.packets += sender_ ? sender_->counters().packets : 0;
+            return status;
         }
-        status.packets = counters.packets;
-        status.lost = counters.lost;
-        status.dropped = counters.dropped;
+        auto status = received_;
+        if (receiver_) {
+            add(status, receiver_->counters());
+        }
+        status.late = playout_.late;
+        status.early = playout_.early;
         return status;
     }
 
@@ -247,13 +290,33 @@ struct engine
     }
 
   private:
+    static void put_address(uint8_t (&out)[4], statusbar::ip::IPv4Address const& address) noexcept
+    {
+        for (size_t i = 0; i < 4; ++i) {
+            out[i] = address.octet(i);
+        }
+    }
+
+    static void add(engine_status& status, Counters const& counters) noexcept
+    {
+        status.packets += counters.packets;
+        status.unsupported += counters.drops.payload_type + counters.drops.size;
+    }
+
+    /// Before `is_sending_` changes.
+    void count_sending(bool const is_started) noexcept
+    {
+        sent_.starts += is_started && !is_sending_ ? 1 : 0;
+        sent_.stops += !is_started && is_sending_ ? 1 : 0;
+    }
+
     [[nodiscard]] auto make_sender(Transport& transport) -> std::unique_ptr<Sender>
     {
         FrameProvider provider = [this](uint64_t const index, uint32_t, std::span<uint8_t> const out) {
             (is_tone_ ? make_tone : make_ramp)(index, format_.channels, out);
             return Supply::frames;
         };
-        return std::make_unique<Sender>(format_, std::move(provider), transport, "ferroca");
+        return std::make_unique<Sender>(format_, std::move(provider), transport, name_);
     }
 
     [[nodiscard]] auto connect_input() -> statusbar::Status
@@ -277,8 +340,14 @@ struct engine
         std::unique_ptr<Receiver> receiver;
         std::scoped_lock const lock{mutex_};
         receiver_.swap(receiver);
-        is_playing_ = is_heard_ = is_audible_ = false;
+        if (receiver) {
+            add(received_, receiver->counters());
+        }
+        received_.stops += heard_at_ ? 1 : 0;
+        received_.is_interrupted = false;
+        is_playing_ = is_heard_ = false;
         heard_at_.reset();
+        lost_ = 0;
         // `lock` goes before `receiver`, which closes its socket
     }
 
@@ -303,6 +372,8 @@ struct engine
         {
             std::scoped_lock const lock{mutex_};
             sender_.swap(sender);
+            sent_.packets += sender ? sender->counters().packets : 0;
+            count_sending(false);
             is_sending_ = false;
         }
         if (sender) {
@@ -348,12 +419,18 @@ struct engine
     /// The receiver does not say when its sender has gone, only when packets come.
     void listen(uint64_t const index) noexcept
     {
+        uint64_t const lost = receiver_->counters().lost;  // less, once a packet that was late comes
+        received_.gaps += lost > lost_ ? 1 : 0;
+        lost_ = lost;
         if (std::exchange(is_heard_, false)) {
+            received_.starts += heard_at_ ? 0 : 1;
+            received_.is_interrupted = false;
             heard_at_ = index;
         } else if (heard_at_ && index > *heard_at_ + SILENCE) {
             heard_at_.reset();
-            is_audible_ = false;
-            ++interruptions_;
+            received_.is_interrupted = true;
+            ++received_.stops;
+            ++received_.interruptions;
         }
     }
 
@@ -367,20 +444,12 @@ struct engine
         std::array<Sample, MAX_CHANNELS> samples{};
         auto const frame = std::span{samples}.first(format_.channels);
         while (playout_.next() < until) {
-            bool const is_here = playout_.take(frame);
+            playout_.take(frame);
             if (!is_playing_) {
                 std::ranges::fill(frame, 0);
-                is_audible_ = false;
-            } else if (is_here) {
-                is_audible_ = true;
-            } else if (is_audible_) {
-                ++missing_;
-            }
-            for (int64_t const sample : frame) {
-                peak_ = std::max(peak_, std::abs(sample));
             }
             if (recorder_ && !recorder_->write(frame)) {
-                ++unrecorded_;
+                ++received_.unrecorded;
             }
         }
     }
@@ -389,6 +458,7 @@ struct engine
     std::unique_ptr<UdpTransport> transport_;
     StreamFormat format_;
     bool is_tone_;
+    std::string name_;
     bool is_realtime_{false};
     uint32_t link_offset_;
     std::optional<sdp::Session> input_;
@@ -402,14 +472,12 @@ struct engine
     std::optional<Recorder> recorder_;
     uint64_t recorded_from_;
     std::optional<uint64_t> heard_at_;  ///< when the last packet came, unless that is too long ago
-    uint64_t missing_{0};
-    uint64_t interruptions_{0};
-    uint64_t unrecorded_{0};
-    int64_t peak_{0};
+    uint64_t lost_{0};                  ///< the receiver's count of samples, as last seen
+    engine_status received_{};          ///< less what `receiver_` and `playout_` count
+    engine_status sent_{};
     bool is_playing_{false};
     bool is_sending_{false};
-    bool is_heard_{false};    ///< since the last tick
-    bool is_audible_{false};  ///< a frame of this run of the stream has been played
+    bool is_heard_{false};  ///< since the last tick
 
     std::atomic<bool> is_closing_{false};
     std::thread audio_;
@@ -463,14 +531,13 @@ engine_result engine_configure(
     engine* const engine, engine_end const end, char const* const sdp, size_t const length, char* const text) noexcept
 {
     auto session = sdp::parse({sdp, length});
+    if (!session && session.error() == sdp::SdpError::unsupported_encoding) {
+        return explain(text, ENGINE_UNSUPPORTED, session.error().message());
+    }
     if (!session) {
         return explain(text, ENGINE_BAD_SDP, session.error().message());
     }
-    if (auto const configured = engine->configure(end, std::move(*session)); !configured) {
-        bool const is_empty = configured.error() == Aes67Error::no_media;
-        return explain(text, is_empty ? ENGINE_BAD_SDP : ENGINE_UNSUPPORTED, configured.error().message());
-    }
-    return ENGINE_OK;
+    return engine->configure(end, std::move(*session), text);
 }
 
 engine_result engine_connect(engine* const engine, engine_end const end, char* const text) noexcept
@@ -504,4 +571,44 @@ size_t engine_get_sdp(engine const* const engine, char* const sdp, size_t const 
     auto const text = engine->sdp();
     std::memcpy(sdp, text.data(), std::min(text.size(), size));
     return text.size();
+}
+
+void engine_clear(engine* const engine, engine_end const end) noexcept
+{
+    engine->clear(end);
+}
+
+bool engine_get_flow(engine const* const engine, engine_end const end, engine_flow* const out) noexcept
+{
+    auto const flow = engine->flow(end);
+    if (flow) {
+        *out = *flow;
+    }
+    return flow.has_value();
+}
+
+void engine_get_address(engine const* const engine, uint8_t address[4], uint8_t* const prefix) noexcept
+{
+    auto const local = engine->local_address();
+    for (size_t i = 0; i < 4; ++i) {
+        address[i] = local.octet(i);
+    }
+    *prefix = 32;
+    ifaddrs* all = nullptr;
+    if (getifaddrs(&all) != 0) {
+        return;
+    }
+    for (auto const* one = all; one != nullptr; one = one->ifa_next) {
+        if (one->ifa_addr == nullptr || one->ifa_netmask == nullptr || one->ifa_addr->sa_family != AF_INET) {
+            continue;
+        }
+        sockaddr_in is{};
+        sockaddr_in mask{};
+        std::memcpy(&is, one->ifa_addr, sizeof(is));
+        std::memcpy(&mask, one->ifa_netmask, sizeof(mask));
+        if (std::memcmp(&is.sin_addr, address, 4) == 0) {
+            *prefix = static_cast<uint8_t>(std::popcount(mask.sin_addr.s_addr));
+        }
+    }
+    freeifaddrs(all);
 }

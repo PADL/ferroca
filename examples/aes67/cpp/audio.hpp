@@ -28,13 +28,13 @@ class Playout
     [[nodiscard]] auto next() const noexcept -> uint64_t { return next_; }
     [[nodiscard]] auto size() const noexcept -> uint64_t { return indices_.size(); }
 
-    /// Keeps frames of 24-bit samples, as they are on the wire.
+    /// Keeps a packet's frames, of 24-bit samples as they are on the wire.
     void keep(uint64_t index, std::span<uint8_t const> frames) noexcept;
-    /// Takes the next frame into `out`, or silence and false if it never came.
-    [[nodiscard]] auto take(std::span<Sample> out) noexcept -> bool;
+    /// Takes the next frame into `out`, or silence if it never came.
+    void take(std::span<Sample> out) noexcept;
 
-    uint64_t late{0};
-    uint64_t early{0};
+    uint64_t late{0};   ///< packets with a frame whose time to be played had passed
+    uint64_t early{0};  ///< and with one too far ahead to keep
 
   private:
     size_t channels_;

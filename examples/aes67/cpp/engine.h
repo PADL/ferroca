@@ -38,6 +38,8 @@ enum engine_end {
 struct engine_config {
 	/* has an IPv4 address */
 	const char *interface;
+	/* what the output's SDP calls it */
+	const char *name;
 	/* where the output goes until it is given an SDP */
 	const char *destination;
 	/* where what the input plays is written, if anywhere: 32-bit samples in this machine's byte
@@ -51,24 +53,41 @@ struct engine_config {
 	bool is_tone;
 };
 
+/* How a stream goes over the network. */
+struct engine_flow {
+	/* zero if it is not known */
+	uint8_t source[4];
+	uint8_t destination[4];
+	uint32_t sample_rate;
+	uint32_t frames_per_packet;
+	/* how far ahead of the PTP clock's its timestamps are, in samples */
+	uint32_t timestamp_offset;
+	uint16_t destination_port;
+	uint16_t channels;
+	uint8_t time_to_live;
+	uint8_t payload_type;
+};
+
+/* What has happened since the engine was opened. Only an output's `packets`, `starts` and
+ * `stops` are counted. */
 struct engine_status {
 	uint64_t packets;
-	/* packets' samples that never came, or that were never sent */
-	uint64_t lost;
-	uint64_t dropped;
-	/* the rest are the input's: samples that came too late to play, or too soon to keep */
+	/* times that a stream was first heard, or sent, and that it was no longer */
+	uint64_t starts;
+	uint64_t stops;
+	/* times that it stopped being heard although connected */
+	uint64_t interruptions;
+	/* times that packets were missing from it */
+	uint64_t gaps;
+	/* packets not of the format in the SDP */
+	uint64_t unsupported;
+	/* packets that came too late to play all of, or too soon to keep */
 	uint64_t late;
 	uint64_t early;
-	/* samples that were not there to be played, while the stream was */
-	uint64_t missing;
-	uint64_t interruptions;
 	/* samples that could not be written to the recording in time */
 	uint64_t unrecorded;
-	/* the loudest since last asked, of 1 */
-	float peak;
-	bool is_connected;
-	bool is_started;
-	bool is_receiving;
+	/* whether it is interrupted now */
+	bool is_interrupted;
 };
 
 /* Those that take `text` say there why they failed, in ENGINE_TEXT bytes. */
@@ -79,10 +98,16 @@ bool engine_is_realtime(const struct engine *engine) ENGINE_NOEXCEPT;
 /* Which sample the recording starts with. */
 uint64_t engine_recorded_from(const struct engine *engine) ENGINE_NOEXCEPT;
 
-/* Checks and remembers an SDP, opening nothing. If it is refused, nothing changes; otherwise a
+void engine_get_address(const struct engine *engine, uint8_t address[4], uint8_t *prefix) ENGINE_NOEXCEPT;
+
+/* Checks and remembers an SDP, whose first stream is the one meant, opening nothing. If it is refused, nothing changes; otherwise a
  * connected stream is disconnected. */
 enum engine_result engine_configure(struct engine *engine, enum engine_end end, const char *sdp,
 				    size_t length, char *text) ENGINE_NOEXCEPT;
+/* What it was configured with: the output is, to begin with. False if nothing. */
+bool engine_get_flow(const struct engine *engine, enum engine_end end, struct engine_flow *flow) ENGINE_NOEXCEPT;
+/* Disconnects, and forgets the SDP. */
+void engine_clear(struct engine *engine, enum engine_end end) ENGINE_NOEXCEPT;
 /* Opens the socket and joins the group. An output can now say what its SDP is. */
 enum engine_result engine_connect(struct engine *engine, enum engine_end end, char *text) ENGINE_NOEXCEPT;
 /* Plays or sends audio; stopped, an input is silent and an output sends nothing. */
