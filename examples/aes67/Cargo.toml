@@ -1,0 +1,13 @@
+[package]
+name = "ferroca-aes67"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT"
+publish = false
+
+[build-dependencies]
+cc = { version = "1.2", features = ["parallel"] }
+
+# unlike the library, it has to call C
+[workspace]
