@@ -15,7 +15,6 @@ endif()
 target_include_directories(app PRIVATE ${STATUSBAR_DIR}/core ${STATUSBAR_DIR}/avb)
 target_sources(app PRIVATE
   src/packet.c
-  src/support.c
   src/avb.cpp
   ${core}/buffer/buffer_error.cpp
   ${core}/tsn/tsn_error.cpp
@@ -23,6 +22,15 @@ target_sources(app PRIVATE
   ${avb}/atdecc/atdecc_acmp_milan_listener.cpp
   ${avb}/atdecc/atdecc_acmp_milan_talker.cpp
   ${avb}/atdecc/atdecc_adp.cpp
+  ${avb}/gptp/gptp_base.cpp
+  ${avb}/gptp/gptp_config.cpp
+  ${avb}/gptp/gptp_error.cpp
+  ${avb}/gptp/gptp_link_delay.cpp
+  ${avb}/gptp/gptp_md_pdelay_req.cpp
+  ${avb}/gptp/gptp_messages.cpp
+  ${avb}/gptp/gptp_port_state_sm.cpp
+  ${avb}/gptp/gptp_servo.cpp
+  ${avb}/gptp/gptp_slave_port.cpp
   ${avb}/nanoavb/nanoavb_adp.cpp
   ${avb}/nanoavb/nanoavb_adp_adv_sm.cpp
   ${avb}/nanoavb/nanoavb_base.cpp
@@ -38,3 +46,8 @@ target_sources(app PRIVATE
   ${avb}/srp/srp_msrp_participant.cpp
   ${avb}/srp/srp_mvrp.cpp
 )
+target_sources_ifdef(CONFIG_PTP_CLOCK app PRIVATE src/clock.c)
+if(NOT CONFIG_NATIVE_LIBC)
+  target_sources(app PRIVATE src/support.c)
+endif()
+target_sources_ifdef(CONFIG_PTP_CLOCK_NATIVE app PRIVATE test/clock.c)

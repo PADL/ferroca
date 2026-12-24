@@ -6,6 +6,7 @@
 #include <zephyr/net/net_if.h>
 #include <zephyr/net/dhcpv4.h>
 #include <zephyr/net/net_mgmt.h>
+#include <zephyr/net/ptp_time.h>
 #include <zephyr/net/socket.h>
 #include <zephyr/sys/sys_io.h>
 
@@ -71,7 +72,49 @@ int packet_open(uint8_t mac[6])
 	    zsock_bind(packet_fd, (struct sockaddr *)&address, sizeof(address)) < 0) {
 		return -errno;
 	}
+#if defined(CONFIG_PTP_CLOCK)
+	uint8_t timestamping = ZSOCK_SOF_TIMESTAMPING_RX_HARDWARE;
+
+	if (zsock_setsockopt(packet_fd, SOL_SOCKET, SO_TIMESTAMPING, &timestamping,
+			     sizeof(timestamping)) < 0) {
+		return -errno;
+	}
+#endif
 	return packet_fd;
+}
+
+bool packet_is_link_up(void)
+{
+	return net_if_is_up(net_if_get_default());
+}
+
+/* A frame, if one is waiting, and when it came by the PTP clock, or zero if unknown. */
+int packet_receive(uint8_t *frame, size_t size, int64_t *received)
+{
+	uint8_t control[CMSG_SPACE(sizeof(struct net_ptp_time))] __aligned(8);
+	struct iovec data = {.iov_base = frame, .iov_len = size};
+	struct msghdr message = {
+		.msg_iov = &data,
+		.msg_iovlen = 1,
+		.msg_control = control,
+		.msg_controllen = sizeof(control),
+	};
+	int len = zsock_recvmsg(packet_fd, &message, ZSOCK_MSG_DONTWAIT);
+
+	*received = 0;
+	if (len < 0) {
+		return -errno;
+	}
+	for (struct cmsghdr *part = CMSG_FIRSTHDR(&message); part != NULL;
+	     part = CMSG_NXTHDR(&message, part)) {
+		if (part->cmsg_level == SOL_SOCKET && part->cmsg_type == SO_TIMESTAMPING) {
+			struct net_ptp_time time;
+
+			memcpy(&time, CMSG_DATA(part), sizeof(time));
+			*received = net_ptp_time_to_ns(&time);
+		}
+	}
+	return len;
 }
 
 void avb_send(const uint8_t *frame, size_t len)

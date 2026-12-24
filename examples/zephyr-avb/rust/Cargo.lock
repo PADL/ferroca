@@ -29,7 +29,6 @@ dependencies = [
 name = "ferroca-zephyr-avb"
 version = "0.1.0"
 dependencies = [
- "embedded-io-async",
  "ferroca",
  "futures-util",
  "zephyr-port",

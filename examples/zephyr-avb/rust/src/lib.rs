@@ -7,7 +7,7 @@ extern crate alloc;
 mod avb;
 
 use alloc::{boxed::Box, format, vec};
-use avb::{Avb, Refused};
+use avb::{Avb, Refused, Time};
 use core::cell::Cell;
 use ferroca::milan::{Binding, Description, Entity, Listener, Stream, StreamID, aaf};
 use ferroca::types::{Manufacturer, ONo, Product};
@@ -58,27 +58,47 @@ impl Listener for Streams {
     }
 }
 
-/// Says on the console how the streams are, when that is new.
-fn say(last: &Cell<Option<(Option<Binding>, bool)>>, avb: &Avb) {
-    let (input, is_wanted) = (avb.input(), avb.is_output_wanted());
-    let (old_input, was_wanted) = last.replace(Some((input, is_wanted))).unwrap_or_default();
-    if input != old_input {
-        match input {
-            None => println!("input: unbound"),
-            Some(Binding {
-                talker,
-                started,
-                progress,
-                ..
-            }) => {
-                let started = if started { "started" } else { "stopped" };
-                println!("input: {talker}, {started}, {progress:x?}");
+/// What was last said on the console.
+#[derive(Default)]
+struct Said {
+    input: Cell<Option<Binding>>,
+    is_wanted: Cell<bool>,
+    time: Cell<Time>,
+}
+
+impl Said {
+    /// Says how the streams and the clock are, when that is new.
+    fn say(&self, avb: &Avb) {
+        let input = avb.input();
+        if input != self.input.replace(input) {
+            match input {
+                None => println!("input: unbound"),
+                Some(Binding {
+                    talker,
+                    started,
+                    progress,
+                    ..
+                }) => {
+                    let started = if started { "started" } else { "stopped" };
+                    println!("input: {talker}, {started}, {progress:x?}");
+                }
             }
         }
-    }
-    if is_wanted != was_wanted {
-        let whether = if is_wanted { "a" } else { "no" };
-        println!("output: {whether} listener is ready");
+        let is_wanted = avb.is_output_wanted();
+        if is_wanted != self.is_wanted.replace(is_wanted) {
+            let whether = if is_wanted { "a" } else { "no" };
+            println!("output: {whether} listener is ready");
+        }
+        let time = avb.time();
+        let is_news = |old: Time| {
+            // the rest of it is never still
+            (old.grandmaster, old.is_capable, old.is_synchronized)
+                != (time.grandmaster, time.is_capable, time.is_synchronized)
+        };
+        if is_news(self.time.get()) {
+            self.time.set(time);
+            println!("time: {time:x?}");
+        }
     }
 }
 
@@ -134,13 +154,13 @@ fn run(reactor: &'static Reactor) -> Result<(), zephyr_port::Error> {
     entity.listen(streams());
 
     // a binding may be changed by any controller of Milan's, and by the network
-    let last = Cell::new(None);
+    let said = Said::default();
     let streams = streams();
     let changed = || {
         streams.report();
         // no audio is sent, listener or not
         streams.entity.set_output(0, Some(avb.output()), false);
-        say(&last, avb);
+        said.say(avb);
     };
     reactor.block_on(ferroca::net::try_both(
         serve(&device, reactor),

@@ -9,7 +9,6 @@ publish = false
 crate-type = ["staticlib"]
 
 [dependencies]
-embedded-io-async = "0.7"
 ferroca = { path = "../../../crates/ferroca" }
 futures-util = { version = "0.3.31", default-features = false }
 zephyr-port = { path = "../../zephyr/port" }

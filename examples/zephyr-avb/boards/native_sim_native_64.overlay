@@ -1,0 +1,11 @@
+/* Zephyr's own clock for this cannot be set, so gPTP would have nothing to steer. */
+&ptp_clock {
+	compatible = "ferroca,test-clock";
+};
+
+/ {
+	/* but the Ethernet driver only uses one if there is one of these */
+	unused-clock {
+		compatible = "zephyr,native-ptp-clock";
+	};
+};

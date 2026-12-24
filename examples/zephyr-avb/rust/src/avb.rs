@@ -2,7 +2,6 @@
 
 use core::pin::pin;
 use core::time::Duration;
-use embedded_io_async::Read;
 use ferroca::Clock;
 use ferroca::milan::{Binding, Progress, StreamID, Transport};
 use futures_util::future::{Either, select};
@@ -29,10 +28,24 @@ struct Input {
     started: bool,
 }
 
+/// How gPTP is doing, in nanoseconds. All zero where there is no PTP clock.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Time {
+    pub grandmaster: u64,
+    pub offset: i64,
+    pub link_delay: i64,
+    pub is_capable: bool,
+    pub is_synchronized: bool,
+}
+
 unsafe extern "C" {
     fn packet_open(mac: *mut u8) -> i32;
+    fn packet_is_link_up() -> bool;
+    fn packet_receive(frame: *mut u8, size: usize, received: *mut i64) -> i32;
     fn avb_start(mac: *const u8, now: i64) -> u64;
-    fn avb_receive(frame: *const u8, len: usize, now: i64);
+    fn avb_set_link(is_up: bool, now: i64);
+    fn avb_receive(frame: *const u8, len: usize, received: i64, now: i64);
     fn avb_tick(now: i64);
     fn avb_bind(talker: u64, talker_output: u16, now: i64) -> u8;
     fn avb_unbind(now: i64) -> u8;
@@ -40,6 +53,7 @@ unsafe extern "C" {
     fn avb_get_input() -> Input;
     fn avb_get_output() -> Stream;
     fn avb_is_output_wanted() -> bool;
+    fn avb_get_time() -> Time;
 }
 
 impl From<Stream> for Transport {
@@ -90,18 +104,26 @@ impl Avb {
     /// Runs the stack, calling `changed` whenever anything may have.
     pub async fn run(&self, mut changed: impl FnMut()) -> Result<(), Error> {
         let mut frame = [0; 1514];
-        let mut packets = &self.packets;
+        let mut was_up = false;
         loop {
-            let received = {
+            let (mut len, mut received) = (0, 0);
+            {
                 let tick = pin!(self.reactor.sleep(Duration::from_millis(10)));
-                match select(pin!(packets.read(&mut frame)), tick).await {
-                    Either::Left((len, _)) => len?,
-                    Either::Right(_) => 0,
+                let packet = pin!(self.packets.read_with(|| unsafe {
+                    packet_receive(frame.as_mut_ptr(), frame.len(), &mut received)
+                }));
+                if let Either::Left((result, _)) = select(packet, tick).await {
+                    len = result?;
                 }
-            };
+            }
             let now = now(self.reactor);
-            if received > 0 {
-                unsafe { avb_receive(frame.as_ptr(), received, now) };
+            let is_up = unsafe { packet_is_link_up() };
+            if is_up != was_up {
+                was_up = is_up;
+                unsafe { avb_set_link(is_up, now) };
+            }
+            if len > 0 {
+                unsafe { avb_receive(frame.as_ptr(), len, received, now) };
             }
             unsafe { avb_tick(now) };
             changed();
@@ -157,6 +179,10 @@ impl Avb {
 
     pub fn is_output_wanted(&self) -> bool {
         unsafe { avb_is_output_wanted() }
+    }
+
+    pub fn time(&self) -> Time {
+        unsafe { avb_get_time() }
     }
 }
 

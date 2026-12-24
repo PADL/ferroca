@@ -279,6 +279,12 @@ impl<'a> Socket<'a> {
         check(fd).map(|_| Self { fd, reactor })
     }
 
+    /// Makes a call of the application's own that reads from the socket, again whenever there
+    /// is more if it returns a negated `EAGAIN`.
+    pub async fn read_with(&self, attempt: impl FnMut() -> i32) -> Result<usize, Error> {
+        self.reactor.retry(self.fd, POLLIN, attempt).await
+    }
+
     pub fn listen(reactor: &'a Reactor, port: u16) -> Result<Self, Error> {
         Self::from_fd(reactor, unsafe { port_bind(true, port) })
     }

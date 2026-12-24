@@ -2,6 +2,7 @@
 
 #include "statusbar/atdecc/atdecc_acmp_milan_listener.hpp"
 #include "statusbar/atdecc/atdecc_acmp_milan_talker.hpp"
+#include "statusbar/gptp/gptp_slave_port.hpp"
 #include "statusbar/ieee/ieee_protocols.hpp"
 #include "statusbar/nanoavb/nanoavb_adp.hpp"
 #include "statusbar/nanoavb/nanoavb_srp.hpp"
@@ -25,8 +26,14 @@ using tsn::StreamId;
 constexpr size_t HEADER = 14;
 constexpr uint16_t INPUT = 0;
 constexpr uint16_t OUTPUT = 0;
+constexpr uint8_t GPTP_DOMAIN = 0;
 /// A 2-channel, 48 kHz, 32-bit AAF frame: its AVTP header and 6 samples of each.
 constexpr uint16_t MAX_FRAME_SIZE = 24 + 2 * 6 * 4;
+#if defined(CONFIG_PTP_CLOCK)
+constexpr bool HAS_CLOCK = true;
+#else
+constexpr bool HAS_CLOCK = false;
+#endif
 
 auto time(int64_t const now) -> TimePoint
 {
@@ -56,7 +63,8 @@ auto describe(Eui64 const& entity) -> aem::DescriptorEntity
     aem::DescriptorEntity descriptor{};
     descriptor.entity_id = entity;
     // not AEM_SUPPORTED: nothing here answers AECP, as OCA is how it is controlled
-    descriptor.entity_capabilities = entity_capabilities::CLASS_A_SUPPORTED;
+    descriptor.entity_capabilities =
+        entity_capabilities::CLASS_A_SUPPORTED | (HAS_CLOCK ? entity_capabilities::GPTP_SUPPORTED : 0U);
     descriptor.talker_stream_sources = 1;
     descriptor.talker_capabilities = talker_capabilities::IMPLEMENTED | talker_capabilities::AUDIO_SOURCE;
     descriptor.listener_stream_sinks = 1;
@@ -64,10 +72,40 @@ auto describe(Eui64 const& entity) -> aem::DescriptorEntity
     return descriptor;
 }
 
+auto clock_ops() -> gptp::GptpClockOps
+{
+    if constexpr (HAS_CLOCK) {
+        return {
+            .get_local_time_ns = [] { return clock_now(); },
+            .send_frame =
+                [](std::span<uint8_t const> const message) {
+                    gptp::TxResult result{};
+                    result.ok = clock_send(message.data(), message.size(), &result.tx_timestamp_ns);
+                    return result;
+                },
+            .adjust_phase_ns = [](int64_t const by) { clock_step(by); },
+            .adjust_frequency_ppb = [](double const ppb) { clock_set_rate(1.0 + ppb / 1e9); },
+            .get_link_speed = [] { return static_cast<gptp::LinkSpeedMbps>(clock_link_speed()); },
+        };
+    }
+    return {};
+}
+
+auto clock_config(Eui64 const& id) -> gptp::GptpConfig
+{
+    auto config = gptp::GptpConfig::standard_defaults();
+    config.local_clock_identity = tsn::ClockIdentity{id.to_uint64()};
+#if defined(CONFIG_PTP_CLOCK_NATIVE)
+    // the test's switch is software, and slower to answer than any cable is long
+    config.neighbor_prop_delay_threshold_ns = 5'000'000;
+#endif
+    return config;
+}
+
 class Entity
 {
   public:
-    Entity(Eui48 const& mac, TimePoint const now)
+    explicit Entity(Eui48 const& mac)
         : mac_{mac}
         , id_{mac.to_modified_eui64()}
         , listener_{id_, 1}
@@ -106,17 +144,50 @@ class Entity
         msrp_.set_on_talker_listener(
             [this](StreamId const&, bool const ready, TimePoint) { is_output_wanted_ = ready; });
         msrp_.set_on_domain_adopted([this](nanoavb::DomainInfo const&, TimePoint const at) { declare(at); });
-
-        (void)msrp_.declare_domain(now);
-        declare(now);
-        advertiser_.link_up(now);
+        if constexpr (HAS_CLOCK) {
+            clock_.emplace(clock_config(id_), clock_ops());
+        }
     }
 
     [[nodiscard]] auto id() const -> uint64_t { return id_.to_uint64(); }
 
-    void receive(std::span<uint8_t const> const frame, TimePoint const now)
+    void start(TimePoint const now)
     {
-        if (frame.size() <= HEADER) {
+        if (clock_) {
+            clock_->start(now, false);
+        }
+    }
+
+    void set_link(bool const is_up, TimePoint const now)
+    {
+        if (is_up) {
+            if (was_up_) {  // what was said meanwhile was lost
+                msrp_.rejoin(now);
+                mvrp_.leave_all(now);
+            }
+            was_up_ = true;
+            (void)msrp_.return_to_configured_domain(now);
+            (void)msrp_.declare_domain(now);
+            declare(now);
+            advertiser_.link_up(now);
+            if constexpr (HAS_CLOCK) {
+                // afresh, as one that has seen its link go down does not start again
+                clock_.emplace(clock_config(id_), clock_ops());
+                clock_->start(now, true);
+            }
+        } else {
+            if (clock_) {
+                clock_->on_link_down(now);
+            }
+            advertiser_.link_down(now);
+            listener_.set_registration(INPUT, MilanTalkerRegistration::none, now);
+        }
+    }
+
+    void receive(std::span<uint8_t const> const frame, int64_t const received, TimePoint const now)
+    {
+        // some of what is sent comes back
+        if (frame.size() <= HEADER || std::ranges::equal(frame.subspan(6, 6), mac_.value)) {
             return;
         }
         auto const payload = frame.subspan(HEADER);
@@ -130,6 +201,12 @@ class Entity
             case ieee::protocols::ETHERTYPE_AVTP:
                 receive_avtp(payload, now);
                 break;
+            case ieee::protocols::ETHERTYPE_GPTP:
+                if (clock_) {
+                    clock_->receive_frame(payload, received, now);
+                    follow_grandmaster(now);
+                }
+                break;
             default:
                 break;
         }
@@ -137,6 +214,10 @@ class Entity
 
     void tick(TimePoint const now)
     {
+        if (clock_) {
+            clock_->tick(now);
+            follow_grandmaster(now);
+        }
         listener_.tick(now);
         advertiser_.tick(now);
         msrp_.tick(now);
@@ -198,6 +279,20 @@ class Entity
 
     [[nodiscard]] auto is_output_wanted() const -> bool { return is_output_wanted_; }
 
+    [[nodiscard]] auto time_state() const -> avb_time
+    {
+        if (!clock_) {
+            return {};
+        }
+        return {
+            .grandmaster = grandmaster_.to_uint64(),
+            .offset = clock_->last_master_offset_ns(),
+            .link_delay = clock_->mean_link_delay_ns(),
+            .is_capable = clock_->as_capable(),
+            .is_synchronized = clock_->is_synchronized(),
+        };
+    }
+
   private:
     static auto match(MilanSinkStream const& stream) -> nanoavb::TalkerMatch
     {
@@ -217,8 +312,7 @@ class Entity
             auto const pdu = read<AdpDu>(payload, AdpDu::LENGTH);
             if (pdu && pdu->is_valid()) {
                 advertiser_.receive_adpdu(*pdu, now);
-                // there is no gPTP here, and a talker that has a grandmaster is not for us
-                listener_.receive_adp(*pdu, {}, 0, now);
+                listener_.receive_adp(*pdu, grandmaster_, GPTP_DOMAIN, now);
             }
         } else if (payload.front() == AvtpSubtype::acmp) {
             // the later, longer form has the earlier one at its start
@@ -245,6 +339,15 @@ class Entity
         }
         if (auto const reply = milan_talker_respond(command, source ? &*source : nullptr, 0)) {
             (void)send(reply->response);
+        }
+    }
+
+    /// Streams are only for those who share a grandmaster, so says which it is.
+    void follow_grandmaster(TimePoint const now)
+    {
+        if (auto const identity = clock_->grandmaster_identity(); identity != grandmaster_) {
+            grandmaster_ = identity;
+            advertiser_.set_gptp_info(identity, GPTP_DOMAIN, now);
         }
     }
 
@@ -307,6 +410,10 @@ class Entity
     Eui64 id_;
     MilanSinkStream output_{};
     bool is_output_wanted_{false};
+    bool was_up_{false};
+    /// Zero when there is none, or no telling.
+    tsn::ClockIdentity grandmaster_{};
+    std::optional<gptp::GptpSlavePort> clock_{};
     MilanListener listener_;
     nanoavb::NanoAvbAdpAdvertiser advertiser_;
     nanoavb::MsrpHandler<> msrp_;
@@ -321,12 +428,18 @@ uint64_t avb_start(uint8_t const mac[6], int64_t const now)
 {
     Eui48 address;
     std::copy_n(mac, address.value.size(), address.value.begin());
-    return entity.emplace(address, time(now)).id();
+    entity.emplace(address).start(time(now));
+    return entity->id();
 }
 
-void avb_receive(uint8_t const* const frame, size_t const len, int64_t const now)
+void avb_set_link(bool const is_up, int64_t const now)
 {
-    entity->receive({frame, len}, time(now));
+    entity->set_link(is_up, time(now));
+}
+
+void avb_receive(uint8_t const* const frame, size_t const len, int64_t const received, int64_t const now)
+{
+    entity->receive({frame, len}, received, time(now));
 }
 
 void avb_tick(int64_t const now)
@@ -364,4 +477,9 @@ avb_stream avb_get_output()
 bool avb_is_output_wanted()
 {
     return entity->is_output_wanted();
+}
+
+avb_time avb_get_time()
+{
+    return entity->time_state();
 }
