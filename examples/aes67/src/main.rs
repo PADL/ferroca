@@ -7,7 +7,6 @@ mod engine;
 mod ptp;
 mod sources;
 
-use device::RATE;
 use engine::{Config, Engine};
 use ferroca::Device;
 use ferroca::aes67::{Clock, Endpoints};
@@ -33,6 +32,7 @@ usage: ferroca-aes67 [options] <interface>
   --port <port>                where controllers connect, over TCP (65000)
   --send-to <address[:port]>   where the output goes, until a controller says (239.69.70.1:5004)
   --channels <n>               in each stream (2)
+  --rate <hz>                  of their samples, until a controller says: 48000 or 96000 (48000)
   --link-offset <ms>           how long after a sample's time it is played (5)
   --launch-lead <us>           make packets this long before they go, for the system to keep: see README.md
   --record <file>              write what the input plays, as raw 32-bit samples
@@ -164,8 +164,9 @@ fn options(mut args: impl Iterator<Item = String>) -> Result<Options, Box<dyn Er
         destination: "239.69.70.1".into(),
         port: 5004,
         recording: None,
-        link_offset: 5 * RATE / 1000,
-        launch_lead: 0,
+        rate: device::RATES[0],
+        link_offset_us: 5000,
+        launch_lead_us: 0,
         channels: 2,
         is_tone: false,
     };
@@ -185,12 +186,13 @@ fn options(mut args: impl Iterator<Item = String>) -> Result<Options, Box<dyn Er
                 config.port = port.parse()?;
             }
             "--channels" => config.channels = value()?.parse()?,
+            "--rate" => config.rate = value()?.parse()?,
             "--link-offset" => {
                 let ms: u32 = value()?.parse()?;
                 if !(3..=1000).contains(&ms) {
                     return Err("the link offset can be 3 to 1000 ms".into());
                 }
-                config.link_offset = ms * RATE / 1000;
+                config.link_offset_us = ms * 1000;
             }
             "--launch-lead" => {
                 let us: u32 = value()?.parse()?;
@@ -198,7 +200,7 @@ fn options(mut args: impl Iterator<Item = String>) -> Result<Options, Box<dyn Er
                 if !(1500..=10_000).contains(&us) {
                     return Err("packets can be made 1500 to 10000 us before they go".into());
                 }
-                config.launch_lead = us * (RATE / 1000) / 1000;
+                config.launch_lead_us = us;
             }
             "--record" => config.recording = Some(value()?),
             "--tone" => config.is_tone = true,
@@ -215,7 +217,7 @@ fn options(mut args: impl Iterator<Item = String>) -> Result<Options, Box<dyn Er
     if config.interface.is_empty() {
         return Err("which interface?".into());
     }
-    if config.launch_lead != 0 && time != Time::System {
+    if config.launch_lead_us != 0 && time != Time::System {
         return Err("--launch-lead needs the time to be the system's".into());
     }
     Ok(Options {

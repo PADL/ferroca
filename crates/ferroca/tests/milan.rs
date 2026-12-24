@@ -3,7 +3,8 @@
 mod common;
 
 use common::{Controller, run};
-use ferroca::milan::{Binding, Description, Endpoint, Entity, Listener, Progress, SessionDetail};
+use ferroca::milan::{ApplicationData, Binding, Clock, Description, Endpoint, Entity};
+use ferroca::milan::{InterfaceSettings, Listener, Progress, Ptp, SessionDetail};
 use ferroca::milan::{Stream, StreamID, Substate, Transport, aaf, crf, input_counter};
 use ferroca::types::*;
 use ferroca::wire::{Decode, Encode};
@@ -197,6 +198,61 @@ fn a_clock_has_no_channels() {
         let sets = entity.application.endpoint_counter_sets.borrow();
         assert_eq!(sets.len(), 1, "there is no second input");
         assert_eq!(sets[&1].counters[1].value, 500);
+    });
+}
+
+#[test]
+fn a_clock_has_a_rate_that_its_sound_goes_by() {
+    run(async {
+        const TIME_SOURCE: ONo = 5000;
+        const MEDIA_CLOCK: ONo = 5001;
+        let device = Device::new();
+        let description = Description {
+            mac_address: [1, 2, 3, 4, 5, 6],
+            inputs: vec![Stream {
+                name: "Input".into(),
+                mode: aaf(48000.0, 2),
+            }],
+            outputs: vec![Stream {
+                name: "Clock Output".into(),
+                mode: crf(48000.0),
+            }],
+            ..Default::default()
+        };
+        let entity = Entity::add(&device, &device.root(), INTERFACE, description).unwrap();
+        let mechanism = TimeDeliveryMechanism::IEEE8021AS;
+        let rates = [48000.0, 96000.0];
+        let clock = Clock::add(&device, &device.root(), TIME_SOURCE, mechanism, &rates).unwrap();
+        entity.set_clock(&clock);
+        let settings = entity.interface.active_network_settings.get();
+        let settings = InterfaceSettings::from_bytes(&settings).unwrap();
+        assert_eq!(settings.time_source_ono, TIME_SOURCE);
+        assert_eq!(settings.mac_address, [1, 2, 3, 4, 5, 6]);
+        let data = ApplicationData::from_bytes(&entity.application.adaptation_data.get()).unwrap();
+        assert_eq!(data.audio_units[0].clock_ono, MEDIA_CLOCK);
+
+        clock.set(Some(Ptp {
+            grandmaster: [0, 0x1d, 0xc1, 0xff, 0xfe, 0x12, 0x34, 0x56],
+            domain: 0,
+            sync_status: TimeSourceSyncStatus::Synchronized,
+        }));
+        let reference = clock.time_source.reference_sdp_description.get();
+        assert_eq!(reference, "ptp=IEEE802.1AS-2011:00-1D-C1-FF-FE-12-34-56");
+
+        let modes = entity.application.media_stream_mode_capabilities.get();
+        assert_eq!(modes[0].sampling_rate_list, rates);
+        assert_eq!(modes[1].sampling_rate_list, [48000.0], "a CRF stream's");
+        entity.set_sampling_rate(96000.0);
+        let endpoints = entity.application.endpoints.get();
+        let has = |index: usize| {
+            let endpoint = &endpoints[index];
+            (
+                endpoint.clock_ono,
+                endpoint.current_stream_mode.sampling_rate,
+            )
+        };
+        assert_eq!(has(0), (MEDIA_CLOCK, 96000.0));
+        assert_eq!(has(1), (MEDIA_CLOCK, 48000.0));
     });
 }
 

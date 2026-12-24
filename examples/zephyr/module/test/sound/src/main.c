@@ -16,6 +16,7 @@
 static const struct device *const codec = DEVICE_DT_GET(DT_NODELABEL(audio_codec));
 /* the number of the next frame to send, which is also what is in it */
 static int32_t next_frame = 1;
+static int frames_per_ms = 48;
 
 static uint16_t reg(uint8_t address)
 {
@@ -25,14 +26,14 @@ static uint16_t reg(uint8_t address)
 /* Sends sound for some milliseconds, unevenly, as an engine that follows PTP does. */
 static void send(int milliseconds, size_t channels)
 {
-	static const size_t sizes[] = {48, 47, 49, 48, 49, 47};
+	static const int uneven[] = {0, -1, 1, 0, 1, -1};
 	struct k_timer tick;
 
 	k_timer_init(&tick, NULL, NULL);
 	k_timer_start(&tick, K_MSEC(1), K_MSEC(1));
 	for (int i = 0; i < milliseconds; i++) {
 		k_timer_status_sync(&tick);
-		for (size_t n = sizes[i % ARRAY_SIZE(sizes)]; n > 0; n--, next_frame++) {
+		for (int n = frames_per_ms + uneven[i % ARRAY_SIZE(uneven)]; n > 0; n--, next_frame++) {
 			const int32_t frame[] = {next_frame, -next_frame, 0x55555555};
 
 			sound_write(frame, channels);
@@ -69,7 +70,7 @@ static struct audio_codec_cfg good_settings(void)
 ZTEST(sound, test_a_registers_after_opening)
 {
 	zassert_equal(reg(0x02), 0x0021, "I2S in and the DAC have power");
-	zassert_equal(reg(0x04), 0x0008, "48 kHz, from 256 times that");
+	zassert_equal(reg(0x04), 0x000a, "48 kHz, from 512 times that");
 	zassert_equal(reg(0x06), 0x0000, "32 bits, I2S, clocked by the processor");
 	zassert_equal(reg(0x0a), 0x0010, "I2S goes to the DAC");
 	zassert_equal(reg(0x0e) & 0x000c, 0, "the DAC is not muted");
@@ -193,7 +194,35 @@ ZTEST(sound, test_f_volume_and_mute)
 	zassert_ok(audio_codec_apply_properties(codec));
 }
 
-ZTEST(sound, test_g_settings)
+ZTEST(sound, test_g_another_rate)
+{
+	const uint16_t volume = reg(0x22), analogue = reg(0x24);
+
+	zassert_equal(sound_set_rate(44100), -ENOTSUP);
+	zassert_ok(sound_set_rate(48000), "it has that already");
+	send(20, 2);
+	for (int rate = 96000; rate >= 48000; rate -= 48000) {
+		const uint32_t interruptions = sound_get_status().interruptions;
+
+		zassert_ok(sound_set_rate(rate));
+		zassert_equal(reg(0x04), rate == 96000 ? 0x000c : 0x000a, "from 24.576 MHz");
+		zassert_equal(reg(0x22), volume, "it is as loud as it was");
+		zassert_equal(reg(0x24), analogue);
+		frames_per_ms = rate / 1000;
+
+		const size_t begin = played_frames;
+		const int32_t first = next_frame;
+
+		send(300, 2);
+		zassert_equal(played[begin][0], first, "nothing is left of the other rate");
+		zassert_true(expect_unbroken(begin, -1) > 290 * frames_per_ms);
+		zassert_equal(sound_get_status().interruptions, interruptions);
+		zassert_between_inclusive(sound_get_status().frames, 3 * frames_per_ms,
+					  5 * frames_per_ms);
+	}
+}
+
+ZTEST(sound, test_h_settings)
 {
 	struct audio_codec_cfg settings = good_settings();
 
@@ -216,6 +245,10 @@ ZTEST(sound, test_g_settings)
 	settings = good_settings();
 	settings.mclk_freq = 24000000;
 	zassert_equal(audio_codec_configure(codec, &settings), -ENOTSUP);
+	settings = good_settings();
+	settings.mclk_freq = 384 * 96000;
+	settings.dai_cfg.i2s.frame_clk_freq = 96000;
+	zassert_equal(audio_codec_configure(codec, &settings), -ENOTSUP, "that is too fast for it");
 	settings = good_settings();
 	settings.dai_cfg.i2s.frame_clk_freq = 44100;
 	zassert_equal(audio_codec_configure(codec, &settings), -ENOTSUP);

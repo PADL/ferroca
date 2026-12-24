@@ -21,17 +21,16 @@ struct Status {
 unsafe extern "C" {
     fn ptp_get_status(status: *mut Status);
     fn address_start();
-    #[link_name = "launch_lead"]
-    fn c_launch_lead() -> u32;
+    fn launch_lead() -> u32;
     fn system_get_address(address: *mut u8, prefix: *mut u8);
 }
 
-/// How long before a packet is to go it is to be made, in samples: none if the hardware does not
-/// send at times that it is given.
-pub fn launch_lead() -> u32 {
+/// How long before a packet is to go it is to be made: zero if the hardware does not send at times
+/// that it is given.
+pub fn launch_lead_us() -> u32 {
     // SAFETY: it only asks the interface's driver
-    let ns = unsafe { c_launch_lead() };
-    ns / 1000 * (crate::device::RATE / 1000) / 1000
+    let ns = unsafe { launch_lead() };
+    ns / 1000
 }
 
 /// The grandmaster that is followed, if one is. `last` is what this returned before.

@@ -16,6 +16,10 @@ extern "C" {
 void player_open(const char *name);
 /* Plays one frame of 32-bit samples. */
 void player_write(const int32_t *samples, size_t channels);
+/* Has what is written from now on be of this many frames in a second, which is 48000 before this is
+ * called. Nothing is to be written meanwhile. Returns zero, or a negated errno, and then it is as
+ * it was. */
+int player_set_rate(uint32_t rate);
 /* For the thread that writes to call about every millisecond, when it has written all there is. */
 void player_tick(void);
 

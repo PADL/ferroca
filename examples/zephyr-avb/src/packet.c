@@ -81,7 +81,7 @@ static enum net_verdict receive_avtp(struct net_if *iface, uint16_t type, struct
 {
 	const size_t tag = type == NET_ETH_PTYPE_VLAN ? TAG_SIZE : 0;
 	const size_t whole = net_pkt_get_len(packet);
-	uint8_t data[TAG_SIZE + MAX(STREAM_AUDIO_SIZE, STREAM_CLOCK_SIZE)];
+	uint8_t data[TAG_SIZE + STREAM_MOST_SIZE];
 	const size_t len = MIN(whole, tag + sizeof(data) - TAG_SIZE);
 
 	net_pkt_cursor_init(packet);

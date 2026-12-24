@@ -79,12 +79,14 @@ unsafe extern "C" {
     fn packet_receive() -> i32;
     fn packet_tick();
     fn audio_start(recording: *const c_char);
+    fn audio_set_rate(rate: u32) -> i32;
     fn audio_get_input(input: u16) -> State;
     fn audio_get_output(output: u16) -> State;
     fn avb_start(mac: *const u8, now: i64) -> u64;
     fn avb_bind(input: u16, talker: u64, talker_output: u16, now: i64) -> u8;
     fn avb_unbind(input: u16, now: i64) -> u8;
     fn avb_set_started(input: u16, started: bool);
+    fn avb_set_rate(rate: u32, now: i64);
     fn avb_get_input(input: u16) -> Input;
     fn avb_get_output(output: u16) -> Stream;
     fn avb_is_output_wanted(output: u16) -> bool;
@@ -126,6 +128,19 @@ pub struct Avb {
 
 /// Each way: `enum stream_kind` has them.
 pub const STREAMS: u16 = 2;
+/// Which of them is of sound, and not of a clock's times.
+const SOUND: u16 = 0;
+/// How many samples of sound there can be in a second. The first is what there is at first.
+pub const RATES: [f32; 2] = [48_000.0, 96_000.0];
+
+/// Why the rate is not another.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RateError {
+    /// Sound is connected.
+    Connected,
+    /// The codec has a reason, which is this errno.
+    Failed(i32),
+}
 
 // SAFETY, of each call here: `new` has started the stack, pointers are to what is said and
 // are not kept, there are the inputs and outputs that are asked about, as `check_index` sees to,
@@ -174,6 +189,22 @@ impl Avb {
 
     pub fn set_started(&self, input: u16, started: bool) {
         unsafe { avb_set_started(check_index(input), started) }
+    }
+
+    /// Has sound be of another of the [`RATES`], if none is connected either way.
+    pub fn set_rate(&self, rate: f32) -> Result<(), RateError> {
+        if self.input(SOUND).is_some()
+            || self.is_output_wanted(SOUND)
+            || self.is_output_running(SOUND)
+        {
+            return Err(RateError::Connected);
+        }
+        let error = unsafe { audio_set_rate(rate as u32) };
+        if error < 0 {
+            return Err(RateError::Failed(-error));
+        }
+        unsafe { avb_set_rate(rate as u32, now(self.reactor)) }
+        Ok(())
     }
 
     pub fn input(&self, index: u16) -> Option<Binding> {

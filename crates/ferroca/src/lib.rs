@@ -38,6 +38,7 @@ pub mod classes;
 mod cm4;
 mod counters;
 mod device;
+mod media_clock;
 pub mod milan;
 pub mod net;
 mod object;

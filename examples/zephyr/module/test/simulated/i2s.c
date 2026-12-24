@@ -12,7 +12,7 @@
 #include <zephyr/drivers/i2s.h>
 #include <zephyr/kernel.h>
 
-int32_t played[4 * 48000][2];
+int32_t played[6 * 48000][2];
 size_t played_frames;
 size_t starved;
 

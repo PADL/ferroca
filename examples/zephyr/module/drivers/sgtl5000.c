@@ -41,6 +41,7 @@ LOG_MODULE_REGISTER(sgtl5000, CONFIG_AUDIO_CODEC_LOG_LEVEL);
 #define DIG_POWER_ADC     BIT(6)
 
 #define CLK_CTRL_48K 0x08
+#define CLK_CTRL_96K 0x0c
 
 /* what comes by I2S goes to the DAC, and what the ADC makes goes out by I2S */
 #define SSS_CTRL_STRAIGHT 0x10
@@ -73,6 +74,13 @@ LOG_MODULE_REGISTER(sgtl5000, CONFIG_AUDIO_CODEC_LOG_LEVEL);
 /* the register counts down, in half decibels */
 #define HP_VOL_MAX 24
 #define HP_VOL_MIN (HP_VOL_MAX - 0x7f)
+
+/* what it was last configured with, but for the sample rate */
+struct sgtl5000_data {
+	/* zero if it has not been */
+	uint16_t power;
+	int length;
+};
 
 static int write_reg(const struct device *dev, uint16_t reg, uint16_t value)
 {
@@ -120,23 +128,29 @@ static int data_length(uint8_t bits)
 	}
 }
 
+/* If all that is new is the sample rate, what else has been set stays: the volume, and whether it
+ * is muted. */
 static int sgtl5000_configure(const struct device *dev, struct audio_codec_cfg *cfg)
 {
+	struct sgtl5000_data *data = dev->data;
 	const struct i2s_config *i2s = &cfg->dai_cfg.i2s;
 	const uint32_t ratio = i2s->frame_clk_freq == 0 ? 0 : cfg->mclk_freq / i2s->frame_clk_freq;
+	const bool is_96k = i2s->frame_clk_freq == AUDIO_PCM_RATE_96K;
 	const int length = data_length(i2s->word_size);
 	uint16_t id, power = 0, analogue = ANA_CTRL_MUTE_HP | ANA_CTRL_MUTE_LINE;
 	int error;
 
 	if (cfg->dai_type != AUDIO_DAI_TYPE_I2S || length < 0 || i2s->channels != 2 ||
-	    i2s->frame_clk_freq != AUDIO_PCM_RATE_48K ||
+	    (i2s->frame_clk_freq != AUDIO_PCM_RATE_48K && !is_96k) ||
 	    (i2s->options & (I2S_OPT_BIT_CLK_TARGET | I2S_OPT_FRAME_CLK_TARGET)) !=
 		    (I2S_OPT_BIT_CLK_TARGET | I2S_OPT_FRAME_CLK_TARGET)) {
 		return -ENOTSUP;
 	}
-	if ((ratio != 256 && ratio != 384 && ratio != 512) ||
+	/* 384 or 512 times 96 kHz is more than the 27 MHz that it takes */
+	if ((ratio != 256 && (is_96k || (ratio != 384 && ratio != 512))) ||
 	    cfg->mclk_freq != ratio * i2s->frame_clk_freq) {
-		LOG_ERR("MCLK is %u Hz, not 256, 384 or 512 times the sample rate", cfg->mclk_freq);
+		LOG_ERR("MCLK is %u Hz, which does not suit %u samples a second", cfg->mclk_freq,
+			i2s->frame_clk_freq);
 		return -ENOTSUP;
 	}
 	switch (cfg->dai_route) {
@@ -165,6 +179,7 @@ static int sgtl5000_configure(const struct device *dev, struct audio_codec_cfg *
 		LOG_ERR("this is not an SGTL5000: %04x", id);
 		return -ENODEV;
 	}
+	const uint16_t clock = (is_96k ? CLK_CTRL_96K : CLK_CTRL_48K) | (ratio / 128 - 2);
 	const uint16_t settings[][2] = {
 		{CHIP_ANA_CTRL, analogue | ANA_CTRL_LINE_IN},
 		{CHIP_LINREG_CTRL, LINREG_CTRL_3V3},
@@ -173,7 +188,7 @@ static int sgtl5000_configure(const struct device *dev, struct audio_codec_cfg *
 		{CHIP_LINE_VOL, LINE_VOL_3V3},
 		{CHIP_SHORT_CTRL, SHORT_CTRL_75MA},
 		{CHIP_ANA_POWER, ANA_POWER_ALL},
-		{CHIP_CLK_CTRL, CLK_CTRL_48K | (ratio / 128 - 2)},
+		{CHIP_CLK_CTRL, clock},
 		/* I2S, by the 64 bits to a frame that it is sent */
 		{CHIP_I2S_CTRL, length << 4},
 		{CHIP_SSS_CTRL, SSS_CTRL_STRAIGHT},
@@ -183,11 +198,17 @@ static int sgtl5000_configure(const struct device *dev, struct audio_codec_cfg *
 		{CHIP_ADCDAC_CTRL, ADCDAC_CTRL_RAMP_VOLUME},
 	};
 
+	if (data->power == power && data->length == length) {
+		return write_reg(dev, CHIP_CLK_CTRL, clock);
+	}
+	data->power = 0;
 	for (size_t i = 0; i < ARRAY_SIZE(settings) && error >= 0; i++) {
 		error = write_reg(dev, settings[i][0], settings[i][1]);
 	}
 	if (error >= 0) {
 		k_msleep(RAMP_MS);
+		data->power = power;
+		data->length = length;
 	}
 	return error;
 }
@@ -266,7 +287,8 @@ static DEVICE_API(audio_codec, sgtl5000_api) = {
 
 #define SGTL5000(n)                                                                                \
 	static const struct i2c_dt_spec bus_##n = I2C_DT_SPEC_INST_GET(n);                         \
-	DEVICE_DT_INST_DEFINE(n, sgtl5000_init, NULL, NULL, &bus_##n, POST_KERNEL,                 \
+	static struct sgtl5000_data data_##n;                                                      \
+	DEVICE_DT_INST_DEFINE(n, sgtl5000_init, NULL, &data_##n, &bus_##n, POST_KERNEL,            \
 			      CONFIG_AUDIO_CODEC_INIT_PRIORITY, &sgtl5000_api);
 
 DT_INST_FOREACH_STATUS_OKAY(SGTL5000)

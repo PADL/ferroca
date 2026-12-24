@@ -14,16 +14,20 @@ extern "C" {
 
 /* The entity has one of each as an input, and one as an output. */
 enum stream_kind {
-	/* AAF: 2 channels at 48 kHz, of 32-bit samples */
+	/* AAF: 2 channels at 48 or 96 kHz, of 32-bit samples */
 	STREAM_AUDIO,
-	/* CRF: when every 96th of a 48 kHz clock's samples is */
+	/* CRF: when every 96th of a 48 kHz clock's samples is, whichever sound has */
 	STREAM_CLOCK,
 	STREAM_KINDS,
 };
 
-/* What a frame of each has in it, from AVTP's header on. */
-#define STREAM_AUDIO_SIZE (24 + 6 * 2 * 4)
-#define STREAM_CLOCK_SIZE (20 + 8)
+#define STREAM_FIRST_RATE 48000
+#define STREAM_MOST_RATE  96000
+
+/* What a frame of each has in it, from AVTP's header on: 125 us of sound, or one time. */
+#define STREAM_AUDIO_SIZE(rate) (24 + (rate) / 8000 * 2 * 4)
+#define STREAM_CLOCK_SIZE       (20 + 8)
+#define STREAM_MOST_SIZE        STREAM_AUDIO_SIZE(STREAM_MOST_RATE)
 
 /* How a stream has been since the device started. An output only has the first three and `frames`. */
 struct stream_state {
@@ -48,6 +52,10 @@ struct stream_state {
  * which they are. Frames are made `lead` before they are to go, for the hardware to keep until then, or
  * if that is zero, when they are to. */
 void streams_start(uint32_t offset, uint32_t lead, bool is_tone);
+
+/* Has sound be of this many samples in a second, STREAM_FIRST_RATE or STREAM_MOST_RATE, each way
+ * and in what is played. That is for when there is none, as what is there breaks off. */
+void streams_set_rate(uint32_t rate);
 
 /* Has an input take the stream with an ID, or none if that is zero. Samples are counted by gPTP's
  * own clock until something comes for STREAM_CLOCK, and again once it has none to take. If that goes

@@ -33,7 +33,12 @@ int sound_open(void);
 int sound_set_gain(int half_decibels);
 int sound_set_mute(bool is_muted);
 
-/* Sends a frame of 32-bit samples, at 48 kHz. Its first two channels are played, or the only one on
+/* Has what is sent from now on be at 48000 frames a second, as it is to begin with, or 96000. What
+ * is waiting to be played is not. Nothing is to be sent meanwhile. Returns zero, also if there is
+ * no sound open, or a negated errno. */
+int sound_set_rate(uint32_t rate);
+
+/* Sends a frame of 32-bit samples. Its first two channels are played, or the only one on
  * both sides. This never waits, and does nothing if there is no sound open. */
 void sound_write(const int32_t *samples, size_t channels);
 

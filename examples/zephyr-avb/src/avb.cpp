@@ -29,8 +29,6 @@ using tsn::StreamId;
 
 constexpr uint16_t INPUTS = STREAM_KINDS;
 constexpr uint16_t OUTPUTS = STREAM_KINDS;
-/// What a frame of each output has in it.
-constexpr std::array<uint16_t, OUTPUTS> FRAME_SIZES{STREAM_AUDIO_SIZE, STREAM_CLOCK_SIZE};
 constexpr uint8_t GPTP_DOMAIN = 0;
 #if defined(CONFIG_PTP_CLOCK)
 constexpr bool HAS_CLOCK = true;
@@ -284,6 +282,14 @@ class Entity
 
     void set_started(uint16_t const input, bool const started) { (void)inputs_[input].set_streaming_wait(!started); }
 
+    void set_rate(uint32_t const rate, TimePoint const now)
+    {
+        frame_sizes_[STREAM_AUDIO] = static_cast<uint16_t>(STREAM_AUDIO_SIZE(rate));
+        if (is_up_) {
+            declare(now);
+        }
+    }
+
     [[nodiscard]] auto input(uint16_t const index) const -> avb_input
     {
         auto const& machine = inputs_[index];
@@ -464,7 +470,7 @@ class Entity
                     .stream_id = stream_id(outputs_[i].stream_id),
                     .dest_address = outputs_[i].stream_dest_mac,
                     .vlan_id = msrp_.domain().sr_class_vid,
-                    .max_frame_size = FRAME_SIZES[i],
+                    .max_frame_size = frame_sizes_[i],
                     .max_interval_frames = 1,
                 },
                 now);
@@ -488,6 +494,8 @@ class Entity
     Eui64 id_;
     std::array<MilanTalkerStream, OUTPUTS> outputs_{};
     std::array<bool, OUTPUTS> is_output_wanted_{};
+    /// What a frame of each has in it.
+    std::array<uint16_t, OUTPUTS> frame_sizes_{STREAM_AUDIO_SIZE(STREAM_FIRST_RATE), STREAM_CLOCK_SIZE};
     bool is_up_{false};
     /// The stream that each input's reservation is for.
     std::array<StreamId, INPUTS> attached_{};
@@ -549,6 +557,11 @@ uint8_t avb_unbind(uint16_t const input, int64_t const now)
 void avb_set_started(uint16_t const input, bool const started)
 {
     entity->set_started(input, started);
+}
+
+void avb_set_rate(uint32_t const rate, int64_t const now)
+{
+    entity->set_rate(rate, time(now));
 }
 
 avb_input avb_get_input(uint16_t const input)

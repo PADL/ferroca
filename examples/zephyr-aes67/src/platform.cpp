@@ -84,10 +84,11 @@ class Input final : public ReceivePort
 class Output final : public SendPort
 {
   public:
-    Output(platform::Socket socket, Endpoint const& destination) noexcept
+    Output(platform::Socket socket, SendPlan const& plan) noexcept
         : socket_{std::move(socket)}
-        , to_{octets(destination.address)}
-        , port_{destination.port}
+        , to_{octets(plan.destination.address)}
+        , port_{plan.destination.port}
+        , format_{plan.format}
     {}
 
     auto send_rendered(rtp::RtpHeader const& header, size_t const length, PayloadRenderer const& render) noexcept
@@ -106,7 +107,7 @@ class Output final : public SendPort
         if (!offset || !render(std::span{buffer_}.subspan(*offset, length))) {
             return false;
         }
-        uint64_t const launch = departure == 0 ? 0 : launch_time(header.timestamp, departure);
+        uint64_t const launch = departure == 0 ? 0 : launch_time(format_, header.timestamp, departure);
         refused_ += udp_send(socket_.get(), buffer_.data(), *offset + length, to_.data(), port_, launch) ? 0 : 1;
         return true;
     }
@@ -117,6 +118,7 @@ class Output final : public SendPort
     platform::Socket socket_;
     Octets to_;
     uint16_t port_;
+    StreamFormat format_;
     size_t refused_{0};
     std::array<uint8_t, MAX_DATAGRAM> buffer_{};
 };
@@ -152,16 +154,22 @@ class ZephyrTransport final : public Transport
         return std::make_unique<Input>(platform::Socket{fd});
     }
 
-    [[nodiscard]] auto open_send(SendOptions const& options) -> StatusValue<std::unique_ptr<SendPort>> override
+    /// This has to be told what is in the packets, to say when they are to go.
+    [[nodiscard]] auto open_send(SendOptions const& /*options*/) -> StatusValue<std::unique_ptr<SendPort>> override
     {
-        if (options.vlan) {
+        return statusbar::failure(std::errc::operation_not_supported);
+    }
+
+    [[nodiscard]] auto open_send_stream(SendPlan const& plan) -> StatusValue<std::unique_ptr<SendPort>> override
+    {
+        if (plan.vlan) {
             return statusbar::failure(std::errc::operation_not_supported);
         }
-        int const fd = udp_open_sender(options.ttl, options.dscp);
+        int const fd = udp_open_sender(plan.ttl, plan.dscp);
         if (fd < 0) {
             return make_failure(fd);
         }
-        return std::make_unique<Output>(platform::Socket{fd}, options.destination);
+        return std::make_unique<Output>(platform::Socket{fd}, plan);
     }
 };
 
@@ -388,6 +396,14 @@ auto Player::write(std::span<Sample const> const frame) noexcept -> bool
 void Player::end_tick() noexcept
 {
     player_tick();
+}
+
+auto Player::set_rate(uint32_t const rate) noexcept -> Status
+{
+    if (int const error = player_set_rate(rate); error < 0) {
+        return make_failure(error);
+    }
+    return statusbar::success();
 }
 
 }  // namespace platform

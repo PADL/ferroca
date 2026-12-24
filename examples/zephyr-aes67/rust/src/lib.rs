@@ -33,8 +33,8 @@ use zephyr_port::{Board, Controls, Reactor, Socket};
 
 const PORT: u16 = 65000;
 const CHANNELS: u16 = 2;
-/// How long after a sample's own time it is played: 5 ms.
-const LINK_OFFSET: u32 = 5 * device::RATE / 1000;
+/// How long after a sample's own time it is played.
+const LINK_OFFSET_US: u32 = 5000;
 
 type Error = Box<dyn core::error::Error>;
 
@@ -112,8 +112,9 @@ async fn run(reactor: &Reactor) -> Result<(), Error> {
         // so that no two have the same, until a controller says
         destination: format!("239.69.{e}.{f}"),
         port: 5004,
-        link_offset: LINK_OFFSET,
-        launch_lead: ptp::launch_lead(),
+        rate: device::RATES[0],
+        link_offset_us: LINK_OFFSET_US,
+        launch_lead_us: ptp::launch_lead_us(),
         channels: CHANNELS,
         // a board may have headphones, and a test looks at which samples they are
         is_tone: cfg!(target_os = "none"),

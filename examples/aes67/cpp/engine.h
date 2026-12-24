@@ -1,6 +1,6 @@
 /* An AES67 device with one input stream and one output, on statusbar's AES67 stack. Everything
  * here is called on one thread; the audio runs on another. Samples are counted from the PTP
- * epoch, at 48 kHz. `src/engine.rs` says all this again. */
+ * epoch. `src/engine.rs` says all this again. */
 
 #pragma once
 
@@ -27,6 +27,8 @@ enum engine_result {
 	ENGINE_UNSUPPORTED,
 	/* not configured, or not connected */
 	ENGINE_NOT_READY,
+	/* it cannot be done while a stream is connected */
+	ENGINE_CONNECTED,
 	ENGINE_FAILED,
 };
 
@@ -45,11 +47,13 @@ struct engine_config {
 	/* where what the input plays is written, if anywhere: 32-bit samples in this machine's byte
 	 * order, silence and all */
 	const char *recording;
-	/* how long after a sample's own time it is played, in samples */
-	uint32_t link_offset;
-	/* how long before a packet is to go it is made, in samples, for what sends it to keep until
-	 * then; or none, and it is sent when it is to go */
-	uint32_t launch_lead;
+	/* samples in a second: 48000 or 96000 */
+	uint32_t rate;
+	/* how long after a sample's own time it is played, in microseconds */
+	uint32_t link_offset_us;
+	/* how long before a packet is to go it is made, in microseconds, for what sends it to keep
+	 * until then; or zero, and it is sent when it is to go */
+	uint32_t launch_lead_us;
 	uint16_t port;
 	uint16_t channels;
 	/* send a tone, rather than samples that say which they are */
@@ -131,6 +135,11 @@ bool engine_is_realtime(const struct engine *engine) ENGINE_NOEXCEPT;
 uint64_t engine_recording_start(const struct engine *engine) ENGINE_NOEXCEPT;
 
 void engine_get_address(const struct engine *engine, uint8_t address[4], uint8_t *prefix) ENGINE_NOEXCEPT;
+
+/* Has every stream be of this many samples in a second, unless one is connected. An output still
+ * goes to where it did, and an input forgets its SDP, which was of another rate. What is played
+ * after this is of that rate, the recording included. */
+enum engine_result engine_set_rate(struct engine *engine, uint32_t rate, char *text) ENGINE_NOEXCEPT;
 
 /* Has the output's SDP name the PTP clock that this follows, or with null, that it follows
  * none. */

@@ -7,14 +7,15 @@ extern crate alloc;
 mod avb;
 
 use alloc::{boxed::Box, ffi::CString, format, vec};
-use avb::{Avb, Refused, STREAMS, Time};
+use avb::{Avb, RATES, RateError, Refused, STREAMS, Time};
 use core::cell::Cell;
+use core::future::ready;
 use core::time::Duration;
 use ferroca::classes::CounterNotifier;
-use ferroca::milan::{
-    Binding, Description, Endpoint, Entity, Listener, Stream, StreamID, aaf, crf,
-};
-use ferroca::types::{Manufacturer, ModelGUID, ONo, Product};
+use ferroca::milan::{self, Binding, Description, Endpoint, Entity, Listener};
+use ferroca::milan::{Ptp, Stream, StreamID, aaf, crf};
+use ferroca::types::{Frequency, Manufacturer, ModelGUID, ONo, Product};
+use ferroca::types::{TimeDeliveryMechanism, TimeSourceSyncStatus};
 use ferroca::{Clock, Config, Device, Status};
 use zephyr_port::{Board, Controls, Reactor, Socket, println};
 
@@ -22,6 +23,8 @@ const PORT: u16 = 65000;
 /// Where the network interface is, and next the application and the session agent.
 const FIRST_ONO: ONo = 4096;
 const NOTIFIER: ONo = 4099;
+/// The time source, and next the media clock.
+const CLOCK: ONo = 4100;
 
 /// Answers what controllers ask, by asking it of the AVB stack.
 struct Streams {
@@ -55,6 +58,32 @@ impl Streams {
             self.entity.set_counters(Endpoint::Output(index), &counts);
         }
     }
+}
+
+/// Has sound be of another rate, if none is connected.
+fn set_rate(avb: &Avb, entity: &Entity, rate: Frequency) -> Result<(), Status> {
+    avb.set_rate(rate).map_err(|error| {
+        println!("the rate stays as it is: {error:?}");
+        match error {
+            RateError::Connected => Status::InvalidRequest,
+            RateError::Failed(_) => Status::DeviceError,
+        }
+    })?;
+    entity.set_sampling_rate(rate);
+    println!("{rate} samples a second");
+    Ok(())
+}
+
+/// How gPTP is doing, as the clock's object has it.
+fn describe(time: Time) -> Option<Ptp> {
+    (time.grandmaster != 0).then(|| Ptp {
+        grandmaster: time.grandmaster.to_be_bytes(),
+        domain: 0,
+        sync_status: match time.is_synchronized {
+            true => TimeSourceSyncStatus::Synchronized,
+            false => TimeSourceSyncStatus::Synchronizing,
+        },
+    })
 }
 
 impl Listener for Streams {
@@ -177,10 +206,11 @@ fn run(reactor: &'static Reactor) -> Result<(), zephyr_port::Error> {
         vec![
             Stream {
                 name: sound.into(),
-                mode: aaf(48000.0, 2),
+                mode: aaf(RATES[0], 2),
             },
             Stream {
                 name: clock.into(),
+                // whichever sound has
                 mode: crf(48000.0),
             },
         ]
@@ -204,6 +234,12 @@ fn run(reactor: &'static Reactor) -> Result<(), zephyr_port::Error> {
             CounterNotifier::new("Counter Notifier"),
         )
         .expect("nor is this one's taken");
+    let gptp = TimeDeliveryMechanism::IEEE8021AS;
+    let clock =
+        milan::Clock::add(&device, &device.root(), CLOCK, gptp, &RATES).expect("nor are these");
+    entity.set_clock(&clock);
+    let of_sound = entity.clone();
+    clock.on_set_rate(move |rate| ready(set_rate(avb, &of_sound, rate)));
     let controls = Controls::add(&device, &board).expect("and so are these");
     let streams = || Streams {
         avb,
@@ -217,8 +253,13 @@ fn run(reactor: &'static Reactor) -> Result<(), zephyr_port::Error> {
     // a binding may be changed by any controller of Milan's, and by the network
     let said = Said::default();
     let streams = streams();
+    let time = Cell::new(None);
     let changed = || {
         streams.report();
+        let now = describe(avb.time());
+        if now != time.replace(now) {
+            clock.set(now);
+        }
         said.say(avb, reactor.now());
     };
     let counting = async {

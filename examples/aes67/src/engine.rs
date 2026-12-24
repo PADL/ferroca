@@ -30,8 +30,9 @@ struct RawConfig {
     name: *const c_char,
     destination: *const c_char,
     recording: *const c_char,
-    link_offset: u32,
-    launch_lead: u32,
+    rate: u32,
+    link_offset_us: u32,
+    launch_lead_us: u32,
     port: u16,
     channels: u16,
     is_tone: bool,
@@ -88,6 +89,7 @@ unsafe extern "C" {
     fn engine_recording_start(engine: *const RawEngine) -> u64;
     fn engine_knows_tai() -> bool;
     fn engine_read_clock(path: *const c_char, ahead_of_utc: *mut i64) -> bool;
+    fn engine_set_rate(engine: *mut RawEngine, rate: u32, text: *mut c_char) -> i32;
     fn engine_set_grandmaster(engine: *mut RawEngine, identity: *const u8, domain: u8);
     fn engine_set_time(engine: *mut RawEngine, ahead_of_utc: i64);
     fn engine_poll(engine: *mut RawEngine);
@@ -184,6 +186,8 @@ pub enum Error {
     Unsupported(String),
     /// Not configured, or not connected.
     NotReady,
+    /// Not while a stream is connected.
+    Connected,
     Failed(String),
 }
 
@@ -193,6 +197,7 @@ impl fmt::Display for Error {
             Self::BadSdp(why) => write!(f, "bad SDP: {why}"),
             Self::Unsupported(why) => write!(f, "unsupported: {why}"),
             Self::NotReady => write!(f, "not ready"),
+            Self::Connected => write!(f, "a stream is connected"),
             Self::Failed(why) => write!(f, "failed: {why}"),
         }
     }
@@ -213,6 +218,7 @@ fn check(call: impl FnOnce(*mut c_char) -> i32) -> Result<(), Error> {
         1 => Err(Error::BadSdp(why())),
         2 => Err(Error::Unsupported(why())),
         3 => Err(Error::NotReady),
+        4 => Err(Error::Connected),
         _ => Err(Error::Failed(why())),
     }
 }
@@ -228,11 +234,13 @@ pub struct Config {
     pub port: u16,
     /// Where what the input plays is written.
     pub recording: Option<String>,
-    /// How long after a sample's own time it is played, in samples.
-    pub link_offset: u32,
-    /// How long before a packet is to go it is made, in samples, for what sends it to keep until
-    /// then. If this is zero, it is sent when it is to go.
-    pub launch_lead: u32,
+    /// Samples in a second, to begin with: one of `device::RATES`.
+    pub rate: u32,
+    /// How long after a sample's own time it is played, in microseconds.
+    pub link_offset_us: u32,
+    /// How long before a packet is to go it is made, in microseconds, for what sends it to keep
+    /// until then. If this is zero, it is sent when it is to go.
+    pub launch_lead_us: u32,
     pub channels: u16,
     /// Send a tone, rather than samples that say which they are.
     pub is_tone: bool,
@@ -259,8 +267,9 @@ impl Engine {
             name: name.as_ptr(),
             destination: destination.as_ptr(),
             recording: recording.as_ref().map_or(ptr::null(), |s| s.as_ptr()),
-            link_offset: config.link_offset,
-            launch_lead: config.launch_lead,
+            rate: config.rate,
+            link_offset_us: config.link_offset_us,
+            launch_lead_us: config.launch_lead_us,
             port: config.port,
             channels: config.channels,
             is_tone: config.is_tone,
@@ -287,6 +296,12 @@ impl Engine {
         let (mut address, mut prefix) = ([0; 4], 0);
         unsafe { engine_get_address(self.0.as_ptr(), address.as_mut_ptr(), &mut prefix) }
         (address.into(), prefix)
+    }
+
+    /// Has every stream be of this many samples in a second, unless one is connected. An output
+    /// still goes to where it did, and an input forgets its SDP, which was of another rate.
+    pub fn set_rate(&self, rate: u32) -> Result<(), Error> {
+        check(|text| unsafe { engine_set_rate(self.0.as_ptr(), rate, text) })
     }
 
     /// Has the output's SDP name the PTP clock that this follows, and its domain.

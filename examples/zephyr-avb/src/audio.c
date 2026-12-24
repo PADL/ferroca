@@ -61,6 +61,18 @@ void audio_start(const char *recording)
 	k_thread_name_set(&thread, "audio");
 }
 
+int audio_set_rate(uint32_t rate)
+{
+	k_mutex_lock(&lock, K_FOREVER);
+	const int error = player_set_rate(rate);
+
+	if (error == 0) {
+		streams_set_rate(rate);
+	}
+	k_mutex_unlock(&lock);
+	return error;
+}
+
 void audio_follow(void)
 {
 	atomic_set(&is_certain, avb_get_time().is_synchronized);
@@ -90,7 +102,7 @@ void audio_receive(const uint8_t *avtp, size_t len, size_t whole)
 /* On the audio thread, which has the lock. */
 void streams_send(enum stream_kind kind, const uint8_t *avtp, size_t len, uint64_t launch)
 {
-	uint8_t tagged[4 + MAX(STREAM_AUDIO_SIZE, STREAM_CLOCK_SIZE)];
+	uint8_t tagged[4 + STREAM_MOST_SIZE];
 
 	sys_put_be16(STREAM_PRIORITY << 13 | outputs[kind].vlan, tagged);
 	sys_put_be16(NET_ETH_PTYPE_TSN, tagged + 2);
@@ -120,6 +132,11 @@ struct stream_state audio_get_output(uint16_t output)
 
 void audio_start(const char *recording)
 {
+}
+
+int audio_set_rate(uint32_t rate)
+{
+	return 0;
 }
 
 void audio_follow(void)

@@ -21,8 +21,8 @@ namespace platform {
 
 using statusbar::StatusValue;
 
-/// The fewest frames that are kept until they are played.
-constexpr size_t LEAST_KEPT = 4096;
+/// The fewest frames that are kept until they are played: 85 ms at 96 kHz.
+constexpr size_t LEAST_KEPT = 8192;
 
 using Mutex = std::mutex;
 
@@ -77,6 +77,8 @@ class Player
     /// False if there is no room.
     [[nodiscard]] auto write(std::span<Sample const> frame) noexcept -> bool;
     void end_tick() noexcept {}
+    /// The file has only samples in it, whatever their rate.
+    [[nodiscard]] auto set_rate(uint32_t /*rate*/) noexcept -> statusbar::Status { return statusbar::success(); }
 
   private:
     void run() noexcept;

@@ -12,8 +12,9 @@ using Sample = int32_t;
 /// the low 20 bits of the index and 4 of the channel, in the highest 24. Each has `wire_bytes`, which
 /// is 3 or 4.
 void make_ramp(uint64_t index, uint16_t channels, std::span<uint8_t> out, size_t wire_bytes) noexcept;
-/// The same, with 1 kHz at -20 dBFS.
-void make_tone(uint64_t index, uint16_t channels, std::span<uint8_t> out, size_t wire_bytes) noexcept;
+/// The same, with 1 kHz at -20 dBFS. `rate` is samples in a second: 96000, or something that goes
+/// into that.
+void make_tone(uint64_t index, uint32_t rate, uint16_t channels, std::span<uint8_t> out, size_t wire_bytes) noexcept;
 
 /// The received stream's frames, kept by index until it is time to play them.
 class Playout

@@ -815,11 +815,17 @@ fn a_registry_entry_on_the_wire() {
     assert_eq!(entry.to_bytes().unwrap(), expected.concat());
 }
 
+fn add_clock(device: &Device) -> Clock {
+    let mechanism = TimeDeliveryMechanism::IEEE1588_2008;
+    let rates = [48000.0, 96000.0];
+    Clock::add(device, &device.root(), TIME_SOURCE, mechanism, &rates).unwrap()
+}
+
 #[test]
 fn a_clock_says_what_it_follows() {
     run(async {
         let (device, endpoints, _) = device();
-        let clock = Clock::add(&device, &device.root(), TIME_SOURCE, 48000.0).unwrap();
+        let clock = add_clock(&device);
         let mut controller = Controller::connect(&device);
         for (id, expected) in [
             (INPUT, Status::InvalidRequest),
@@ -880,6 +886,81 @@ fn a_clock_says_what_it_follows() {
             .unwrap();
         let precedence = controller.call(INTERFACE, (2, 11), 0, ()).await;
         assert_eq!(precedence, Ok(300u16));
+    });
+}
+
+#[test]
+fn a_controller_chooses_the_sampling_rate() {
+    run(async {
+        const SET_RATE: (u16, u16) = (3, 4);
+        let (device, endpoints, _) = device();
+        let clock = add_clock(&device);
+        endpoints.set_clock(&clock);
+        let mut controller = Controller::connect(&device);
+        let rate = |nominal_rate| MediaClockRate {
+            nominal_rate,
+            ..Default::default()
+        };
+        let wanted = (rate(96000.0), TIME_SOURCE);
+        let set: Result<(), _> = controller.call(MEDIA_CLOCK, SET_RATE, 2, wanted).await;
+        assert_eq!(set, Err(Status::NotImplemented), "the device has to let it");
+
+        let (streams, asked) = (endpoints.clone(), Rc::new(Cell::new(0)));
+        let count = asked.clone();
+        clock.on_set_rate(move |rate| {
+            count.set(count.get() + 1);
+            let streams = streams.clone();
+            async move {
+                let status = streams.status(Endpoint::Input(0)).unwrap();
+                if status.state == MediaStreamEndpointState::Running {
+                    return Err(Status::InvalidRequest);
+                }
+                streams.set_sampling_rate(rate);
+                Ok(())
+            }
+        });
+        let capabilities: Vec<MediaStreamModeCapability> =
+            controller.call(APPLICATION, (3, 15), 0, ()).await.unwrap();
+        assert_eq!(capabilities[0].sampling_rate_list, [48000.0, 96000.0]);
+
+        for (rate, source, expected) in [
+            (rate(44100.0), TIME_SOURCE, Err(Status::ParameterOutOfRange)),
+            (rate(96000.0), MEDIA_CLOCK, Err(Status::BadONo)),
+            (rate(48000.0), TIME_SOURCE, Ok(())),
+        ] {
+            let set: Result<(), _> = controller
+                .call(MEDIA_CLOCK, SET_RATE, 2, (rate, source))
+                .await;
+            assert_eq!(set, expected);
+        }
+        assert_eq!(asked.get(), 0, "there was nothing to do");
+
+        // a controller may say more of a rate than its number
+        let wanted = MediaClockRate {
+            accuracy: 1.0,
+            ..rate(96000.0)
+        };
+        let wanted = (wanted, TIME_SOURCE);
+        controller
+            .call::<()>(MEDIA_CLOCK, SET_RATE, 2, wanted)
+            .await
+            .unwrap();
+        assert_eq!((asked.get(), clock.sampling_rate()), (1, 96000.0));
+        let now: (MediaClockRate, ONo) = controller.call(MEDIA_CLOCK, (3, 3), 0, ()).await.unwrap();
+        assert_eq!(now, (rate(96000.0), TIME_SOURCE));
+        for id in [INPUT, OUTPUT] {
+            let (endpoint, _) = endpoint(&mut controller, id).await;
+            assert_eq!(endpoint.current_stream_mode.sampling_rate, 96000.0);
+        }
+
+        endpoints.set_flow(Endpoint::Input(0), Some(flow([239, 1, 2, 3])));
+        apply(&mut controller, INPUT, Command::ConnectAndStart)
+            .await
+            .unwrap();
+        let wanted = (rate(48000.0), TIME_SOURCE);
+        let set: Result<(), _> = controller.call(MEDIA_CLOCK, SET_RATE, 2, wanted).await;
+        assert_eq!(set, Err(Status::InvalidRequest));
+        assert_eq!(clock.sampling_rate(), 96000.0);
     });
 }
 

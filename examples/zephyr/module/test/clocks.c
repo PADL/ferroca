@@ -31,10 +31,10 @@ static double jitter(double most)
 	return most * (2.0 * rand() / RAND_MAX - 1);
 }
 
-/* When a talker's clock, `ppm` fast, has sample `index`. */
-static uint64_t talker(double ppm, uint64_t index)
+/* When a talker's clock of `rate`, `ppm` fast, has sample `index`. */
+static uint64_t talker(uint32_t rate, double ppm, uint64_t index)
 {
-	return EPOCH + (uint64_t)(index * (1e9 / RATE) / (1 + ppm * 1e-6));
+	return EPOCH + (uint64_t)(index * (1e9 / rate) / (1 + ppm * 1e-6));
 }
 
 static void follows_ptp(void)
@@ -58,23 +58,25 @@ static void follows_ptp(void)
 }
 
 /* The talker's timestamps are 100 ns out, one in ten is lost and one in a hundred comes twice. */
-static void follows_crf(double ppm)
+static void follows_crf(uint32_t rate, double ppm)
 {
+	/* the times are as often whatever the rate */
+	const uint32_t interval = INTERVAL * (rate / RATE);
 	struct media_clock clock;
 	double worst = 0;
 	int jumps = 0;
 	uint64_t first = 0, begun = 0;
 
-	media_clock_follow_ptp(&clock, RATE);
-	for (uint64_t index = 0; index < 60 * RATE; index += INTERVAL) {
+	media_clock_follow_ptp(&clock, rate);
+	for (uint64_t index = 0; index < 60 * rate; index += interval) {
 		if (index != 0 && rand() % 10 == 0) {
 			continue;
 		}
-		const uint64_t timestamp = talker(ppm, index) + (int64_t)jitter(100);
+		const uint64_t timestamp = talker(rate, ppm, index) + (int64_t)jitter(100);
 
-		jumps += !media_clock_follow_crf(&clock, timestamp, INTERVAL);
+		jumps += !media_clock_follow_crf(&clock, timestamp, interval);
 		if (rand() % 100 == 0) {
-			jumps += !media_clock_follow_crf(&clock, timestamp, INTERVAL);
+			jumps += !media_clock_follow_crf(&clock, timestamp, interval);
 		}
 		if (index == 0) {
 			first = clock.index;
@@ -82,9 +84,9 @@ static void follows_crf(double ppm)
 		}
 		/* the middle of a sample some way on, so that only a whole sample's error shows */
 		const uint64_t ahead = index + 480;
-		const uint64_t middle = (talker(ppm, ahead) + talker(ppm, ahead + 1)) / 2;
+		const uint64_t middle = (talker(rate, ppm, ahead) + talker(rate, ppm, ahead + 1)) / 2;
 
-		if (index > 5 * RATE) {
+		if (index > 5 * rate) {
 			const double out = (double)(int64_t)(media_clock_index(&clock, middle) - first -
 							     (ahead - begun));
 			worst = fmax(worst, fabs(out));
@@ -92,22 +94,22 @@ static void follows_crf(double ppm)
 	}
 	check(jumps == 1, "CRF: begins once", jumps);
 	check(worst == 0, "CRF: every sample is where the talker has it", worst);
-	const double learnt = (1e9 / RATE / clock.period - 1) * 1e6;
+	const double learnt = (1e9 / rate / clock.period - 1) * 1e6;
 
 	check(fabs(learnt - ppm) < 0.5, "CRF: learns the talker's rate, in ppm", learnt);
 
-	const int64_t early = media_clock_time(&clock, first + 61 * RATE) - talker(ppm, 61 * RATE);
+	const int64_t early = media_clock_time(&clock, first + 61 * rate) - talker(rate, ppm, 61 * rate);
 
 	check(llabs(early) < 1000, "CRF: knows when one will be, within ns", early);
 
 	/* it stops for 5 s: this goes on, less than half a sample out */
-	const uint64_t later = 65 * RATE;
-	const uint64_t at = media_clock_index(&clock, talker(ppm, later) + 10000) - first;
+	const uint64_t later = 65 * rate;
+	const uint64_t at = media_clock_index(&clock, talker(rate, ppm, later) + 500000000 / rate) - first;
 
 	check(llabs((long long)(at - later)) <= 1, "CRF: goes on when the stream stops",
 	      (double)(int64_t)(at - later));
-	check(media_clock_age(&clock, talker(ppm, later)) > 4900000000ULL, "CRF: knows that it has", 0);
-	check(!media_clock_follow_crf(&clock, talker(ppm, later) + 7000, INTERVAL),
+	check(media_clock_age(&clock, talker(rate, ppm, later)) > 4900000000ULL, "CRF: knows that it has", 0);
+	check(!media_clock_follow_crf(&clock, talker(rate, ppm, later) + 7000, interval),
 	      "CRF: says when it may have jumped", 0);
 }
 
@@ -131,8 +133,8 @@ static void keeps_level(double sender, double player, double most_late, bool is_
 
 		const uint64_t time = EPOCH + (uint64_t)(now * 1e9);
 
-		while (is_crf && talker(sender, crf_index) <= time) {
-			media_clock_follow_crf(&clock, talker(sender, crf_index) + (int64_t)jitter(100),
+		while (is_crf && talker(RATE, sender, crf_index) <= time) {
+			media_clock_follow_crf(&clock, talker(RATE, sender, crf_index) + (int64_t)jitter(100),
 					       INTERVAL);
 			crf_index += INTERVAL;
 		}
@@ -146,7 +148,7 @@ static void keeps_level(double sender, double player, double most_late, bool is_
 		const double seen = target + (index - start) - played - 2.0 * rand() / RAND_MAX;
 		float ppb;
 
-		if (rate_update(&rate, (float)(floor(seen) - target), &ppb)) {
+		if (rate_update(&rate, (float)((floor(seen) - target) / RATE), &ppb)) {
 			ppb_now = ppb;
 		}
 		/* before this tick's came, less what a block that is not whole yet holds back */
@@ -169,9 +171,15 @@ static void keeps_level(double sender, double player, double most_late, bool is_
 int main(void)
 {
 	follows_ptp();
-	follows_crf(0);
-	follows_crf(87);
-	follows_crf(-100);
+	for (uint32_t rate = RATE; rate <= 2 * RATE; rate += RATE) {
+		printf("     %u samples a second\n", rate);
+		follows_crf(rate, 0);
+		follows_crf(rate, 87);
+		follows_crf(rate, -100);
+		/* as far apart as two clocks may be that are each 100 out */
+		follows_crf(rate, 200);
+		follows_crf(rate, -200);
+	}
 	keeps_level(0, 0, 0, false);
 	keeps_level(0, 50, 0.0002, false);
 	keeps_level(0, -100, 0.0008, false);

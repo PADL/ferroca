@@ -18,7 +18,7 @@ struct rate {
 	int count;
 };
 
-/* Given how many frames too many are waiting, every millisecond: it is tuned for that. True if
+/* Given how much too much is waiting, in seconds, every millisecond: it is tuned for that. True if
  * there is a new rate, as there is every tenth of a second: `ppb` faster than the player would be
  * by itself. */
 bool rate_update(struct rate *rate, float excess, float *ppb);

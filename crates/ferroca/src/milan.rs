@@ -6,15 +6,16 @@
 //!
 //! It says what they count with [`Entity::set_counters`].
 //!
-//! Two things in AES70-22 are left to the device: the media clocks, and changing which channel
-//! goes to which port.
+//! A [`Clock`] is optional: it says how the device keeps to gPTP, and may let controllers choose
+//! the sample rate. Changing which channel goes to which port is left to the device.
 
 use crate::classes::{MediaTransportApplication, MediaTransportSessionAgent, NetworkInterface};
 use crate::cm4::{self, FIRST_INPUT, LastCounts, blob, nth_endpoint, refuse, set_entry};
 pub use crate::cm4::{CounterKind, Endpoint, Stream, input_counter, output_counter};
+pub use crate::media_clock::{Clock, Ptp};
 use crate::types::*;
 use crate::wire::Decode;
-use crate::{AddError, Device, classes::Block};
+use crate::{AddError, Device, Object, classes::Block};
 use alloc::{collections::BTreeMap, rc::Rc, string::String, vec, vec::Vec};
 use core::fmt;
 use futures_util::future::ready;
@@ -318,6 +319,31 @@ impl Entity {
                     this.set_started(input, is_enabled).await
                 }
             });
+    }
+
+    /// Has the streams go by `clock`, and those of sound be able to have any of its rates.
+    pub fn set_clock(&self, clock: &Clock) {
+        cm4::set_clock(&self.application, clock);
+        let settings = &self.interface.active_network_settings;
+        // only this module writes these
+        if let Ok(old) = InterfaceSettings::from_bytes(&settings.get()) {
+            settings.set(blob(&InterfaceSettings {
+                time_source_ono: clock.time_source.root().ono(),
+                ..old
+            }));
+        }
+        let data = &self.application.adaptation_data;
+        if let Ok(mut new) = ApplicationData::from_bytes(&data.get()) {
+            for unit in &mut new.audio_units {
+                unit.clock_ono = clock.ono();
+            }
+            data.set(blob(&new));
+        }
+    }
+
+    /// Says that the clock's rate is another, and so each stream's of sound.
+    pub fn set_sampling_rate(&self, rate: Frequency) {
+        cm4::set_sampling_rate(&self.application, rate);
     }
 
     /// Says how an input stream is getting on, `None` being that it is bound to nothing.

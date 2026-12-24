@@ -18,6 +18,11 @@ void player_write(const int32_t *samples, size_t channels)
 	}
 }
 
+int player_set_rate(uint32_t rate)
+{
+	return IS_ENABLED(CONFIG_FERROCA_SOUND) ? sound_set_rate(rate) : 0;
+}
+
 void player_tick(void)
 {
 	if (IS_ENABLED(CONFIG_FERROCA_SOUND)) {

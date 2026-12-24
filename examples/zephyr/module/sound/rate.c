@@ -4,13 +4,12 @@
 
 /* As a loop this is critically damped, with both poles at 0.2 rad/s and 74 degrees of phase margin.
  * It settles in half a minute, for which there is enough waiting, and hardly hears the jitter of
- * when sound is sent: twice the speed would let twice as much through. A frame too many is 1/48000
- * s. */
+ * when sound is sent: twice the speed would let twice as much through. */
 #define UPDATES_EVERY  100
 #define UPDATE_SECONDS 0.1f
 #define SPEED          0.2f
-#define PER_FRAME      (2 * SPEED / 48000 * 1e9f)
-#define PER_FRAME_LEARNT (SPEED * SPEED / 48000 * 1e9f * UPDATE_SECONDS)
+#define PER_SECOND     (2 * SPEED * 1e9f)
+#define PER_SECOND_LEARNT (SPEED * SPEED * 1e9f * UPDATE_SECONDS)
 /* two crystals are never this far apart */
 #define MOST_PPB       300000.0f
 
@@ -28,8 +27,8 @@ bool rate_update(struct rate *rate, float excess, float *ppb)
 	const float mean = rate->sum / UPDATES_EVERY;
 
 	rate_restart(rate);
-	rate->learnt_ppb = limit(rate->learnt_ppb + mean * PER_FRAME_LEARNT);
-	*ppb = limit(rate->learnt_ppb + mean * PER_FRAME);
+	rate->learnt_ppb = limit(rate->learnt_ppb + mean * PER_SECOND_LEARNT);
+	*ppb = limit(rate->learnt_ppb + mean * PER_SECOND);
 	return true;
 }
 

@@ -29,7 +29,8 @@ Avnet's guide and its own programs. These are still to be seen:
 `sound/sound.h` plays through the board's SGTL5000, whose driver is `drivers/sgtl5000.c`. The
 processor gives the codec its clock, and adjusts it so that as much sound is always waiting. The
 codec then runs at the rate that the sound comes at, whatever clock that is by. This waits for 4 ms
-of sound.
+of sound. That may be at 48 or 96 kHz, and changing it leaves the volume as it was. The codec's clock
+is the same for both: 24.576 MHz.
 
 `sound/media_clock.h` says which sample it is at a given time. It goes by PTP's own time, as AES67
 does, or by a CRF stream's timestamps, as Milan may. The Milan example uses it, and the AES67 one has

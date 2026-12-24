@@ -25,7 +25,8 @@
 
 namespace {
 
-constexpr uint32_t RATE = 48000;
+/// Frames that can be waiting to be written: a second's, at the most that there are of them.
+constexpr size_t MOST_WAITING = 96000;
 constexpr long TICK_NS = 1'000'000;
 constexpr uint64_t SECOND_NS = 1'000'000'000;
 
@@ -48,9 +49,10 @@ class TimedOutput final : public SendPort
     /// For `tc` to tell them by. No IP type of service is given this one, so nothing else has it.
     static constexpr int PRIORITY = 5;
 
-    TimedOutput(statusbar::net::FileDescriptor fd, Endpoint const& destination) noexcept
+    TimedOutput(statusbar::net::FileDescriptor fd, SendPlan const& plan) noexcept
         : fd_{std::move(fd)}
-        , destination_{statusbar::net::ipv4_sockaddr_in(destination.address, destination.port)}
+        , destination_{statusbar::net::ipv4_sockaddr_in(plan.destination.address, plan.destination.port)}
+        , format_{plan.format}
     {}
 
     auto send_rendered(rtp::RtpHeader const& header, size_t const length, PayloadRenderer const& render) noexcept
@@ -70,7 +72,8 @@ class TimedOutput final : public SendPort
             return false;
         }
         // one whose time has passed when it gets there is thrown away, not sent late
-        uint64_t const launch = std::max(launch_time(header.timestamp, departure), platform::ptp_ns() + LEAST_LEFT_NS);
+        uint64_t const launch = std::max(
+            launch_time(format_, header.timestamp, departure), platform::ptp_ns() + LEAST_LEFT_NS);
         refused_ += send(*offset + length, launch) ? 0 : 1;
         return true;
     }
@@ -101,6 +104,7 @@ class TimedOutput final : public SendPort
 
     statusbar::net::FileDescriptor fd_;
     sockaddr_in destination_;
+    StreamFormat format_;
     size_t refused_{0};
     std::array<uint8_t, UdpTransport::MAX_DATAGRAM> buffer_{};
 };
@@ -130,12 +134,19 @@ class TimedTransport final : public Transport
         return udp_->open_receive_from(destination, source);
     }
 
-    [[nodiscard]] auto open_send(SendOptions const& options) -> StatusValue<std::unique_ptr<SendPort>> override
+    /// This has to be told what is in the packets, to say when they are to go.
+    [[nodiscard]] auto open_send(SendOptions const& /*options*/) -> StatusValue<std::unique_ptr<SendPort>> override
     {
-        if (options.vlan) {
+        return statusbar::failure(std::errc::operation_not_supported);
+    }
+
+    [[nodiscard]] auto open_send_stream(SendPlan const& plan) -> StatusValue<std::unique_ptr<SendPort>> override
+    {
+        if (plan.vlan) {
             return statusbar::failure(std::errc::operation_not_supported);
         }
-        auto fd = open_send_socket(interface_, options);
+        auto fd = open_send_socket(
+            interface_, {.destination = plan.destination, .ttl = plan.ttl, .dscp = plan.dscp, .vlan = {}});
         if (!fd) {
             return statusbar::failure(fd.error());
         }
@@ -145,7 +156,7 @@ class TimedTransport final : public Transport
             ::setsockopt(fd->get(), SOL_SOCKET, SO_PRIORITY, &priority, sizeof(priority)) != 0) {
             return statusbar::failure(std::error_code{errno, std::generic_category()});
         }
-        return std::make_unique<TimedOutput>(std::move(*fd), options.destination);
+        return std::make_unique<TimedOutput>(std::move(*fd), plan);
     }
 
   private:
@@ -288,7 +299,7 @@ auto Player::open(char const* const path, uint16_t const channels) -> StatusValu
 
 Player::Player(int const fd, uint16_t const channels)
     : fd_{fd}
-    , ring_(size_t{RATE} * channels)
+    , ring_(MOST_WAITING * channels)
     , thread_{[this] { run(); }}
 {}
 

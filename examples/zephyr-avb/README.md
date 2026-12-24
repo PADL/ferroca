@@ -6,8 +6,8 @@ AVB stack, which does ADP, ACMP, MSRP, MVRP and, on a board with a PTP clock, gP
 
 | Stream | | |
 |---|---|---|
-| 0 | Input, Output | AAF: 2 channels at 48 kHz, of 32-bit samples |
-| 1 | Clock Input, Clock Output | CRF at 48 kHz |
+| 0 | Input, Output | AAF: 2 channels at 48 or 96 kHz, of 32-bit samples |
+| 1 | Clock Input, Clock Output | CRF at 48 kHz, whichever the sound is at |
 
 Samples are counted by gPTP's own clock, or by a CRF stream's while the clock input has one. If that
 goes silent they go on at the rate that it had. What is sent is 1 kHz at -20 dBFS and, built for
@@ -58,6 +58,17 @@ ocacli -h localhost -p 65010 -c 'cd "Milan Sessions"' -c 'reset-session 1'
 
 Session 2 is the clock input's, to be connected to a stream 1 such as `525400fffe000002:1`.
 
+Sound is at 48 kHz to begin with, both ways, and a controller can change that:
+
+```sh
+ocacli -h localhost -p 65010 -c 'cd "Media Clock"' -c 'set-media-clock-rate 96000'
+```
+
+While either sound stream is connected this is refused, so disconnect them first. After a change the
+output cannot be listened to for up to half a minute, as it needs another amount of the network: IEEE
+802.1Q has the bridges forget what was reserved before they are asked again. The rate is not kept when
+the device is restarted.
+
 Controllers find a device by mDNS, as `_oca._tcp`, but not on QEMU's own network. To
 have them on this machine's, join them to a bridge, by QEMU's `qemu-bridge-helper`:
 
@@ -81,7 +92,7 @@ unshare -rn test/gptp.py /tmp/ferroca-avb-linux
 ```
 
 `test/streams.py` runs three. Two send each other sound, by gPTP's clock and then by the third's, which
-is 80 ppm fast, and every sample that they play is looked at.
+is 80 ppm fast, and every sample that they play is looked at. `test/rate.py` does that at 96 kHz.
 
 On a NUCLEO-H753ZI, plugged into an AVB switch or another grandmaster:
 
@@ -106,9 +117,9 @@ been run on any of them.
   them, as here, it is not.
 - Sound is only played properly if its talker goes by the same clock. Otherwise samples are lost
   each time that the two have drifted another two apart.
-- Each input takes the one format, and what is in another is counted as unsupported.
+- Each input takes one format, which for sound has the rate that the device is at. What is in another
+  is counted as unsupported.
 - A frame of each stream goes every 125 us, by the kernel's timer, or on a MaaXBoard RT's gigabit port,
   with a patched driver, by the Ethernet hardware's: see
   [launch times](../zephyr/module/README.md#launch-times). A Nucleo has only the first.
-- The clock has no object of its own in OCA, only its streams.
 - It has run only in simulation, and nothing here has been tried on hardware.

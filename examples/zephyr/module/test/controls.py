@@ -16,13 +16,13 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path += [os.path.join(HERE, folder) for folder in (
     "../../../aes67/test", "../../../zephyr-aes67/test", "../../../zephyr-avb/test")]
 import audio, network, streams, two_devices
-from two_devices import CONNECT_AND_START, OK, OUTPUT, Controller, check, soon
+from two_devices import CONNECT_AND_START, INPUT, OK, OUTPUT, STOP_AND_DISCONNECT, Controller, check, soon
 
 HEADPHONES, GAIN, MUTE, LEFT, RIGHT, CLOCK, INTERRUPTIONS = range(8192, 8199)
 BOARD, IDENTIFY, BUTTON = range(8208, 8211)
 GET, SET = (4, 1), (4, 2)
 MUTED, UNMUTED = 1, 2
-VOLUME, ANALOGUE = 0x22, 0x24
+RATE, VOLUME, ANALOGUE = 0x04, 0x22, 0x24
 BOTH_MUTED = 0x0110
 
 
@@ -117,10 +117,33 @@ def connect_milan(devices):
     one.bind(streams.SOUND, two)
 
 
-def try_sound(boards):
-    """The second sends the first a ramp, which is all of full scale in 22 s."""
+def disconnect(devices, is_aes67):
+    one, two = devices
+    if is_aes67:
+        one.do(INPUT, STOP_AND_DISCONNECT)
+        two.do(OUTPUT, STOP_AND_DISCONNECT)
+    else:
+        one.unbind(streams.SOUND)
+
+
+def try_rate(boards):
+    """Leaves them at 96 kHz."""
     board = boards[0]
-    check("the meters show it", soon(lambda: min(board.levels()) > -60, 10), board.levels())
+    check("the codec is at 48 kHz", board.register(RATE) == 0x000A, board.register(RATE))
+    check("another gain can be set", board.set(GAIN, "f", -10) == OK)
+    check("and reaches the codec", soon(lambda: board.register(VOLUME) == 0x2C2C), board.register(VOLUME))
+    for each in boards:
+        # a Milan talker first has to hear that nobody listens
+        check("it can have 96 kHz", soon(lambda: each.device.set_rate(96000) == OK, 8), each.device.rate())
+        check("and so has its codec", soon(lambda: each.register(RATE) == 0x000C), each.register(RATE))
+    check("whose gain is as it was", (board.gain(), board.register(VOLUME)) == (-10, 0x2C2C), board.register(VOLUME))
+    check("and it is still not muted", not board.register(ANALOGUE) & BOTH_MUTED, board.register(ANALOGUE))
+
+
+def try_sound(boards, within=10):
+    """The second sends the first a ramp, which is all of full scale in 22 s, or half that at 96 kHz."""
+    board = boards[0]
+    check("the meters show it", soon(lambda: min(board.levels()) > -60, within), board.levels())
     before = board.get(INTERRUPTIONS, "III", (5, 1))[0]
     seen = []
     for _ in range(100):
@@ -160,6 +183,10 @@ def main(folder):
         try_identify(board)
         (connect_aes67 if is_aes67 else connect_milan)(devices)
         try_sound(boards)
+        disconnect(devices, is_aes67)
+        try_rate(boards)
+        (connect_aes67 if is_aes67 else connect_milan)(devices)
+        try_sound(boards, 45)  # a Milan talker is slow to be declared again: see `avb_set_rate`
     finally:
         for device in devices:
             device.stop()

@@ -11,8 +11,11 @@
  * is slower than 2 Hz, of which rate.c lets the codec hear what is slower than 0.1 Hz. */
 #define TIME_GAIN 0.02
 #define RATE_GAIN (TIME_GAIN * TIME_GAIN / 4)
-/* In samples. After more than this, which of them a timestamp is for would be a guess. */
-#define MOST_LOST 10000
+/* In nanoseconds. After more than the first, which sample a timestamp is for would be a guess. The
+ * second is how far one may be from where it was expected. While the rate of a clock is learnt that
+ * comes to 74 ns for every part in a million, and a clock and PTP's may be 200 of those apart. */
+#define MOST_LOST  200e6
+#define MOST_ERROR 20000
 
 static uint64_t ptp_index(uint32_t rate, uint64_t time)
 {
@@ -39,15 +42,15 @@ bool media_clock_follow_crf(struct media_clock *clock, uint64_t timestamp, uint3
 	const double expected = clock->period * interval;
 	const double count = clock->period == 0 ? 0 : round(since / expected);
 
-	if (clock->period != 0 && fabs(since) < clock->period / 2) {
+	if (clock->period != 0 && count == 0 && fabs(since) < MOST_ERROR) {
 		return true; /* the last one again */
 	}
-	if (count < 1 || count * interval > MOST_LOST) {
+	if (count < 1 || count * expected > MOST_LOST) {
 		return begin(clock, timestamp);
 	}
 	const double error = since - count * expected;
 
-	if (fabs(error) > clock->period / 2) {
+	if (fabs(error) > MOST_ERROR) {
 		return begin(clock, timestamp);
 	}
 	/* so that `fraction` stays small, whole nanoseconds go to `time` */

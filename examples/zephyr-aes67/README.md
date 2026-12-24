@@ -41,13 +41,16 @@ Zephyr can also be built for Linux, with a PTP clock that is made up:
     west build -b native_sim/native/64 -d /tmp/ferroca-aes67-linux examples/zephyr-aes67
     unshare -rn test/ptp.py /tmp/ferroca-aes67-linux
     unshare -rn test/audio.py /tmp/ferroca-aes67-linux
+    unshare -rn test/rate.py /tmp/ferroca-aes67-linux
 
 The first checks that it keeps to a grandmaster. The second connects two devices to each other
-and checks every sample that they play, and when they send. Neither needs root or a network.
+and checks every sample that they play, and when they send. The third does so at 48 kHz, 96 kHz and
+48 kHz again. None needs root or a network.
 
 ## Limits
 
-- One stream each way, of 24-bit samples in packets of 1 ms.
+- One stream each way, of 24-bit samples in packets of 1 ms, both at 48 or both at 96 kHz. A controller
+  [chooses which](../aes67/README.md#sample-rate).
 - It remembers 32 other sessions at most, of those that it hears of by SAP.
 - If DHCP gives it another address, it has to be restarted.
 - `src/unused` declares the POSIX sockets that the stack's headers mention. Nothing calls them.

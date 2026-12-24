@@ -7,17 +7,19 @@ sample that each one plays:
 Each is in a network namespace of its own, so this needs neither root nor a network. The samples
 that they send say which they are, so one that is lost, repeated, late or in the wrong channel
 shows. The two share this machine's clock, as PTP would have two machines do.
+
+With RATE=96000 before it, this and the other tests here have the devices begin at that rate.
 """
 
 import array, os, re, signal, socket, struct, subprocess, sys, tempfile, threading, time
 
-RATE, CHANNELS = 48000, 2
+RATE, CHANNELS = int(os.environ.get("RATE", 48000)), 2
 LINK_OFFSET = 20  # ms: generous, as the machine may be busy
-STREAMS, REGISTRY, PTP, NOTIFIER = 4097, 4098, 4099, 4101
+STREAMS, REGISTRY, PTP, NOTIFIER = 4097, 4098, 4099, 4101  # the media clock is next to PTP
 INPUT, OUTPUT = 1, 1001
 SET_READY, CONNECT, CONNECT_AND_START, DISCONNECT, STOP_AND_DISCONNECT, START, STOP = range(1, 8)
 NOT_READY, READY, CONNECTED, RUNNING = range(1, 5)
-OK, BAD_FORMAT, PARAMETER_ERROR, INVALID_REQUEST = 0, 4, 6, 9
+OK, BAD_FORMAT, BAD_ONO, PARAMETER_ERROR, OUT_OF_RANGE, INVALID_REQUEST = 0, 4, 5, 6, 7, 9
 LOCKED, UNLOCKED, INTERRUPTED, GAPS, UNSUPPORTED, LATE, EARLY, RECEIVED = 1, 2, 3, 4, 9, 10, 11, 12
 BY_ORDINAL = 1
 UNSYNCHRONIZED, SYNCHRONIZING, SYNCHRONIZED = 1, 2, 3
@@ -38,6 +40,32 @@ def expected(index, channel):
     """The sample that the device sends, in the top 24 bits of 32, and signed."""
     sample = (index << 4 | channel) << 8 & 0xFFFFFFFF
     return sample - (1 << 32) if sample >> 31 else sample
+
+
+def read_runs(path, start):
+    """What was played from `start` bytes into a recording on, as runs of silence, and of samples in order, by how
+    many frames there are in each. They say of themselves which they are, but for the highest bits of that. Also
+    returns the last one's."""
+    samples = array.array("i")
+    with open(path, "rb") as file:
+        file.seek(start)
+        data = file.read()
+    samples.frombytes(data[:len(data) // (4 * CHANNELS) * 4 * CHANNELS])
+    runs, last = [], None
+    for frame in range(len(samples) // CHANNELS):
+        values = [value >> 8 & 0xFFFFFF for value in samples[frame * CHANNELS:(frame + 1) * CHANNELS]]
+        if not any(values):
+            kind, last = "silence", None
+        elif [value & 15 for value in values] == list(range(CHANNELS)) and len({value >> 4 for value in values}) == 1:
+            index = values[0] >> 4
+            kind = "sound" if last is None or index == last + 1 & 0xFFFFF else "jump"
+            last = index
+        else:
+            kind, last = "wrong", None
+        if not runs or runs[-1][0] != kind:
+            runs.append([kind, 0])
+        runs[-1][1] += 1
+    return runs, last
 
 
 def string(text):
@@ -170,6 +198,8 @@ class Controller:
 
 
 class Device:
+    time_source = PTP
+
     def __init__(self, number, program, folder, inside=(), options=()):
         self.number, self.inside = number, list(inside)
         self.recording = f"{folder}/{number}.raw"
@@ -181,7 +211,7 @@ class Device:
             subprocess.run(self.inside + command.split(), check=True)
         self.process = subprocess.Popen(
             self.inside + [program, "--name", self.name, "--ptp4l", self.ptp4l, "--send-to", self.group, "--channels", str(CHANNELS), "--link-offset",
-                           str(LINK_OFFSET), "--record", self.recording, *options, f"cable{number}"],
+                           str(LINK_OFFSET), "--rate", str(RATE), "--record", self.recording, *options, f"cable{number}"],
             stdout=subprocess.PIPE, text=True)
         self.start = int(re.search(r"\d+", self.process.stdout.readline())[0])
         self.started_at = now()
@@ -238,8 +268,21 @@ class Device:
 
     def ptp(self):
         """How it keeps to PTP, and what the clock is."""
-        status = self.controller.call(PTP, (3, 10), 0)[1].take("B")
-        return status, self.controller.call(PTP, (3, 4), 0)[1].blob().decode()
+        status = self.controller.call(self.time_source, (3, 10), 0)[1].take("B")
+        return status, self.controller.call(self.time_source, (3, 4), 0)[1].blob().decode()
+
+    def rate(self):
+        """How many samples there are in a second."""
+        return self.controller.call(self.time_source + 1, (3, 3), 0)[1].take("4fI")[0]
+
+    def rates(self):
+        """And how many there could be."""
+        reader = self.controller.call(self.time_source + 1, (3, 7), 0)[1]
+        return [reader.take("4f")[0] for _ in range(reader.take("H")) for _ in range(reader.take("IH")[1])]
+
+    def set_rate(self, rate, source=None):
+        return self.controller.call(self.time_source + 1, (3, 4), 2, struct.pack(
+            ">4fI", rate, 0, 0, 0, source or self.time_source))[0]
 
     def attach(self, counter):
         """Has the notifier tell of each count of one of the input's counters."""
@@ -333,7 +376,7 @@ def main(program, run=None, options=()):
 
 def test(one, two):
     behind = one.started_at - one.start
-    check("it plays the link offset behind the time", 0 <= behind - LINK_OFFSET * 48 < 50 * 48, behind)
+    check("it plays the link offset behind the time", 0 <= behind - LINK_OFFSET * RATE // 1000 < 50 * RATE // 1000, behind)
     for device in (one, two):
         device.connect()
     check("each is found by mDNS", soon(lambda: found_by_mdns() == {"desk", "stage"}, 10), found_by_mdns())
@@ -345,7 +388,7 @@ def test(one, two):
         device.do(OUTPUT, CONNECT)
     sdp = {device: device.sdp() for device in (one, two)}
     check("the SDP says where and what", all(line in sdp[one] for line in (
-        "s=desk", "c=IN IP4 239.69.70.1", "a=ts-refclk:localmac=", "a=rtpmap:96 L24/48000/2", "a=ptime:1", "a=mediaclk:direct=0")), sdp[one])
+        "s=desk", "c=IN IP4 239.69.70.1", "a=ts-refclk:localmac=", f"a=rtpmap:96 L24/{RATE}/2", "a=ptime:1", "a=mediaclk:direct=0")), sdp[one])
 
     # by SAP, each hears of both
     everything = {"desk": sdp[one], "stage": sdp[two]}
@@ -377,9 +420,9 @@ def test(one, two):
             ("no SDP", "What?", BAD_FORMAT),
             ("an SDP of nothing", "v=0\r\no=- 1 1 IN IP4 192.0.2.2\r\ns=-\r\nt=0 0\r\n", BAD_FORMAT),
             ("a film", session + film, PARAMETER_ERROR),
-            ("another rate", sdp[two].replace("48000", "96000"), PARAMETER_ERROR),
+            ("another rate", sdp[two].replace(str(RATE), str(48000 + 96000 - RATE)), PARAMETER_ERROR),
             ("another encoding", sdp[two].replace("L24", "opus"), PARAMETER_ERROR),
-            ("too many channels", sdp[two].replace("48000/2", "48000/8"), PARAMETER_ERROR),
+            ("too many channels", sdp[two].replace(f"{RATE}/2", f"{RATE}/8"), PARAMETER_ERROR),
             ("too long a packet", sdp[two].replace("ptime:1", "ptime:20"), PARAMETER_ERROR),
             ("another clock", sdp[two].replace("direct=0", "sender"), PARAMETER_ERROR)):
         refused = one.configure(INPUT, text)

@@ -23,6 +23,13 @@ void player_write(const int32_t *samples, size_t channels)
 	}
 }
 
+/* A file has only samples in it, whatever their rate. */
+int player_set_rate(uint32_t rate)
+{
+	(void)rate;
+	return 0;
+}
+
 void player_tick(void)
 {
 }

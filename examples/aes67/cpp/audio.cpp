@@ -16,9 +16,11 @@ void put(std::span<uint8_t> const out, uint32_t const sample) noexcept
     std::ranges::fill(out.subspan(3), 0);
 }
 
+constexpr uint32_t TONE_RATE = 96000;
+
 /// One cycle of 1 kHz.
 auto const TONE = [] {
-    std::array<uint32_t, 48> tone{};
+    std::array<uint32_t, TONE_RATE / 1000> tone{};
     for (size_t i = 0; i < tone.size(); ++i) {
         double const phase = 2 * std::numbers::pi * static_cast<double>(i) / static_cast<double>(tone.size());
         tone[i] = static_cast<uint32_t>(std::lround(std::sin(phase) * 0.1 * 0x7FFFFF));
@@ -48,10 +50,12 @@ void make_ramp(
     });
 }
 
-void make_tone(
-    uint64_t const index, uint16_t const channels, std::span<uint8_t> const out, size_t const wire_bytes) noexcept
+void make_tone(uint64_t const index, uint32_t const rate, uint16_t const channels, std::span<uint8_t> const out,
+               size_t const wire_bytes) noexcept
 {
-    make(index, channels, out, wire_bytes, [](uint64_t const i, uint32_t) { return TONE[i % TONE.size()]; });
+    make(index, channels, out, wire_bytes, [step = TONE_RATE / rate](uint64_t const i, uint32_t) {
+        return TONE[i * step % TONE.size()];
+    });
 }
 
 Playout::Playout(

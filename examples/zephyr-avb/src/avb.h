@@ -71,6 +71,11 @@ uint8_t avb_bind(uint16_t input, uint64_t talker, uint16_t talker_output, int64_
 uint8_t avb_unbind(uint16_t input, int64_t now);
 void avb_set_started(uint16_t input, bool started);
 
+/* Says that sound has this many samples in a second, where it had STREAM_FIRST_RATE, and so needs
+ * more or less of the network. An output is not declared again until the bridge has forgotten what
+ * it was, as IEEE 802.1Q has it: that takes 20 to 30 s, and nobody can listen meanwhile. */
+void avb_set_rate(uint32_t rate, int64_t now);
+
 struct avb_input avb_get_input(uint16_t input);
 struct avb_stream avb_get_output(uint16_t output);
 /* Whether a listener is ready for an output, and so whether it is to be sent. */

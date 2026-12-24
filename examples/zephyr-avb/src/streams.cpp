@@ -22,17 +22,13 @@ namespace {
 
 using namespace statusbar;
 
-constexpr uint32_t RATE = 48000;
 constexpr uint16_t CHANNELS = 2;
 constexpr uint8_t BIT_DEPTH = 32;
 constexpr size_t SAMPLE_SIZE = 4;
-/// Of each channel, in what is sent. As Milan has it, that is 125 us' worth.
-constexpr uint16_t SAMPLES = 6;
+/// Of a CRF stream, as Milan has it: how many samples in a second its clock has, and between the
+/// times.
+constexpr uint32_t CLOCK_RATE = 48000;
 constexpr uint16_t CLOCK_INTERVAL = 96;
-constexpr uint64_t HALF_SAMPLE = 1'000'000'000 / RATE / 2;
-/// How many samples may be made or played at once, for a thread that has been kept from running.
-/// Beyond that it is time that has jumped, and this goes on from there.
-constexpr int64_t MOST_DUE = RATE / 10;
 /// What there is room for if talkers' offsets are more than this one's.
 constexpr size_t LEAST_KEPT = 1024;
 /// Milliseconds after which a stream that nothing comes of has stopped. Of those that go by between
@@ -40,9 +36,9 @@ constexpr size_t LEAST_KEPT = 1024;
 constexpr int64_t SILENCE = 100;
 constexpr int64_t MOST_COUNTED = 5;
 
-static_assert(STREAM_AUDIO_SIZE == avtp::AafPdu::HEADER_LENGTH + SAMPLES * CHANNELS * SAMPLE_SIZE);
+static_assert(STREAM_AUDIO_SIZE(8000) == avtp::AafPdu::HEADER_LENGTH + CHANNELS * SAMPLE_SIZE);
 static_assert(STREAM_CLOCK_SIZE == avtp::CrfPdu::HEADER_LENGTH + avtp::CrfPdu::TIMESTAMP_SIZE);
-static_assert(CLOCK_INTERVAL % SAMPLES == 0);
+static_assert(STREAM_CLOCK_SIZE <= STREAM_MOST_SIZE);
 
 /// An input or output, which has no stream while its ID is zero.
 struct Stream
@@ -95,9 +91,19 @@ class Streams
         : offset_{offset}
         , lead_{lead}
         , is_tone_{is_tone}
-        , playout_{LEAST_KEPT, static_cast<uint32_t>(uint64_t{offset} * RATE / 1'000'000'000), CHANNELS, SAMPLE_SIZE}
+        , playout_{LEAST_KEPT, static_cast<uint32_t>(uint64_t{offset} * STREAM_MOST_RATE / 1'000'000'000), CHANNELS,
+              SAMPLE_SIZE}
     {
-        media_clock_follow_ptp(&clock_, RATE);
+        set_rate(STREAM_FIRST_RATE);
+    }
+
+    void set_rate(uint32_t const rate)
+    {
+        rate_ = rate;
+        samples_ = static_cast<uint16_t>(rate / 8000);
+        // a CRF stream has it again from its next time on
+        media_clock_follow_ptp(&clock_, rate);
+        begin_again();
     }
 
     void listen(stream_kind const kind, uint64_t const id)
@@ -111,7 +117,7 @@ class Streams
         if (kind == STREAM_AUDIO) {
             expected_.reset();
         } else if (id == 0 && clock_.period != 0) {
-            media_clock_follow_ptp(&clock_, RATE);
+            media_clock_follow_ptp(&clock_, rate_);
             begin_again();
         }
     }
@@ -155,10 +161,10 @@ class Streams
 
         uint64_t const end = media_clock_index(&clock_, now) + 1;
         uint64_t const sent_end = media_clock_index(&clock_, now + lead_) + 1;
-        if (is_new_ || std::abs(static_cast<int64_t>(end - playout_.next())) > MOST_DUE) {
+        if (is_new_ || std::abs(static_cast<int64_t>(end - playout_.next())) > most_due()) {
             is_new_ = false;
             playout_.restart(end);
-            next_sent_ = (sent_end / SAMPLES + 1) * SAMPLES;
+            next_sent_ = (sent_end / samples_ + 1) * samples_;
         }
         // time may go back a little when gPTP corrects it, and then nothing is due
         while (playout_.next() < end) {
@@ -166,7 +172,7 @@ class Streams
             playout_.take(samples);
             player_write(samples.data(), samples.size());
         }
-        for (; next_sent_ + SAMPLES <= sent_end; next_sent_ += SAMPLES) {
+        for (; next_sent_ + samples_ <= sent_end; next_sent_ += samples_) {
             send(next_sent_, is_certain);
         }
     }
@@ -184,6 +190,10 @@ class Streams
     [[nodiscard]] auto output(stream_kind const kind) const -> stream_state { return outputs_[kind].state; }
 
   private:
+    /// How many samples may be made or played at once, for a thread that has been kept from
+    /// running: 100 ms. Beyond that it is time that has jumped, and this goes on from there.
+    [[nodiscard]] auto most_due() const -> int64_t { return rate_ / 10; }
+
     /// Goes on from whatever sample it now is.
     void begin_again()
     {
@@ -195,7 +205,7 @@ class Streams
     auto receive_audio(avtp::AafPdu const& pdu, std::span<uint8_t const> const frame, uint64_t const now) -> bool
     {
         auto const payload = avtp::aaf_get_audio_payload(pdu, frame);
-        if (pdu.get_format() != avtp::AafFormat::int_32bit || pdu.nsr() != avtp::AafSampleRate::rate_48_khz ||
+        if (pdu.get_format() != avtp::AafFormat::int_32bit || avtp::aaf_sample_rate_hz(pdu.nsr()) != rate_ ||
             pdu.channels_per_frame() != CHANNELS || payload.empty() || payload.size() % (CHANNELS * SAMPLE_SIZE) != 0 ||
             !pdu.tv()) {
             return false;
@@ -211,20 +221,20 @@ class Streams
     /// it halfway between two of ours, so what follows from the last is preferred.
     [[nodiscard]] auto place(uint64_t const time) const -> uint64_t
     {
-        uint64_t const nearest = media_clock_index(&clock_, time + HALF_SAMPLE);
+        uint64_t const nearest = media_clock_index(&clock_, time + 1'000'000'000 / rate_ / 2);
         if (!expected_) {
             return nearest;
         }
         auto const on = static_cast<int64_t>(nearest - *expected_);
         // whole frames may have been lost
-        int64_t const lost = std::lround(static_cast<double>(on) / SAMPLES) * SAMPLES;
-        return std::abs(on) < MOST_DUE && std::abs(on - lost) <= 1 ? *expected_ + lost : nearest;
+        int64_t const lost = std::lround(static_cast<double>(on) / samples_) * samples_;
+        return std::abs(on) < most_due() && std::abs(on - lost) <= 1 ? *expected_ + lost : nearest;
     }
 
     auto receive_clock(avtp::CrfPdu const& pdu, std::span<uint8_t const> const frame) -> bool
     {
         auto const times = avtp::crf_get_timestamp_data(frame);
-        if (!pdu.is_audio_sample_type() || pdu.base_frequency() != RATE ||
+        if (!pdu.is_audio_sample_type() || pdu.base_frequency() != CLOCK_RATE ||
             pdu.pull() != static_cast<uint8_t>(avtp::CrfPull::multiply_1_0) || pdu.timestamp_interval() == 0 ||
             times.empty()) {
             return false;
@@ -232,7 +242,7 @@ class Streams
         inputs_[STREAM_CLOCK].hear(pdu);
         for (size_t i = 0; i < pdu.timestamp_count(); ++i) {
             auto const time = avtp::crf_get_timestamp(times, i);
-            if (time && !media_clock_follow_crf(&clock_, *time, pdu.timestamp_interval())) {
+            if (time && !media_clock_follow_crf(&clock_, *time, pdu.timestamp_interval() * (rate_ / CLOCK_RATE))) {
                 begin_again();
             }
         }
@@ -244,35 +254,40 @@ class Streams
     {
         uint64_t const time = media_clock_time(&clock_, index) + offset_;
         // when the last of them is
-        uint64_t const launch = lead_ == 0 ? 0 : media_clock_time(&clock_, index + SAMPLES - 1);
+        uint64_t const launch = lead_ == 0 ? 0 : media_clock_time(&clock_, index + samples_ - 1);
         if (auto& output = outputs_[STREAM_AUDIO]; output.id != 0) {
             avtp::AafPdu pdu;
-            pdu.init(to_stream_id(output.id), avtp::AafFormat::int_32bit, avtp::AafSampleRate::rate_48_khz, CHANNELS, BIT_DEPTH);
-            pdu.set_dimensions(SAMPLES, CHANNELS);
+            pdu.init(to_stream_id(output.id), avtp::AafFormat::int_32bit, *avtp::aaf_sample_rate_from_hz(rate_), CHANNELS, BIT_DEPTH);
+            pdu.set_dimensions(samples_, CHANNELS);
             pdu.set_tv(true);
             pdu.set_avtp_timestamp(static_cast<uint32_t>(time));
-            send<STREAM_AUDIO_SIZE>(STREAM_AUDIO, pdu, is_certain, launch, [&](std::span<uint8_t> const payload) {
-                (is_tone_ ? make_tone : make_ramp)(index, CHANNELS, payload, SAMPLE_SIZE);
+            send(STREAM_AUDIO, STREAM_AUDIO_SIZE(rate_), pdu, is_certain, launch, [&](std::span<uint8_t> const payload) {
+                if (is_tone_) {
+                    make_tone(index, rate_, CHANNELS, payload, SAMPLE_SIZE);
+                } else {
+                    make_ramp(index, CHANNELS, payload, SAMPLE_SIZE);
+                }
             });
         }
-        if (auto& output = outputs_[STREAM_CLOCK]; output.id != 0 && index % CLOCK_INTERVAL == 0) {
+        if (auto& output = outputs_[STREAM_CLOCK]; output.id != 0 && index % (CLOCK_INTERVAL * (rate_ / CLOCK_RATE)) == 0) {
             avtp::CrfPdu pdu;
-            pdu.init_audio_sample(to_stream_id(output.id), RATE, avtp::CrfPull::multiply_1_0, CLOCK_INTERVAL, 1);
-            send<STREAM_CLOCK_SIZE>(STREAM_CLOCK, pdu, is_certain, launch, [&](std::span<uint8_t> const payload) {
+            pdu.init_audio_sample(to_stream_id(output.id), CLOCK_RATE, avtp::CrfPull::multiply_1_0, CLOCK_INTERVAL, 1);
+            send(STREAM_CLOCK, STREAM_CLOCK_SIZE, pdu, is_certain, launch, [&](std::span<uint8_t> const payload) {
                 (void)avtp::crf_set_timestamp(payload, 0, time);
             });
         }
     }
 
-    template <size_t SIZE, typename Pdu, typename Fill>
-    void send(stream_kind const kind, Pdu& pdu, bool const is_certain, uint64_t const launch, Fill const fill)
+    template <typename Pdu, typename Fill>
+    void send(stream_kind const kind, size_t const size, Pdu& pdu, bool const is_certain, uint64_t const launch, Fill const fill)
     {
         auto& output = outputs_[kind];
         pdu.set_sequence_num(output.sequence++);
         pdu.set_tu(!is_certain);
-        std::array<uint8_t, SIZE> frame;
+        std::array<uint8_t, STREAM_MOST_SIZE> buffer;
+        auto const frame = std::span{buffer}.first(size);
         std::memcpy(frame.data(), &pdu, sizeof(pdu));
-        fill(std::span{frame}.subspan(sizeof(pdu)));
+        fill(frame.subspan(sizeof(pdu)));
         ++output.state.frames;
         streams_send(kind, frame.data(), frame.size(), launch);
     }
@@ -280,6 +295,8 @@ class Streams
     uint32_t offset_;
     uint32_t lead_;
     bool is_tone_;
+    uint32_t rate_{};
+    uint16_t samples_{};  ///< of each channel, in a frame: as Milan has it, 125 us' worth
     media_clock clock_{};
     std::array<Stream, STREAM_KINDS> inputs_{};
     std::array<Stream, STREAM_KINDS> outputs_{};
@@ -298,6 +315,11 @@ std::optional<Streams> streams;
 void streams_start(uint32_t const offset, uint32_t const lead, bool const is_tone)
 {
     streams.emplace(offset, lead, is_tone);
+}
+
+void streams_set_rate(uint32_t const rate)
+{
+    streams->set_rate(rate);
 }
 
 void streams_listen(stream_kind const kind, uint64_t const id)

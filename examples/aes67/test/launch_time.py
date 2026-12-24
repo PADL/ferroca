@@ -40,7 +40,7 @@ def lateness(group, count=2000):
             missing += last is not None and sequence != last + 1 & 0xFFFF
             last = sequence
             near = at * RATE // 10**9
-            index = near - (near - timestamp - 47 + 2**31) % 2**32 + 2**31
+            index = near - (near - timestamp - RATE // 1000 + 1 + 2**31) % 2**32 + 2**31
             found.append((at - index * 10**9 / RATE) / 1000)
         return sorted(found), missing
 

@@ -1,13 +1,17 @@
 //! The device that controllers see. This and `zephyr-aes67` share it, so it does without `std`.
 
 use crate::engine::{self, Config, End, Engine};
-use alloc::{format, rc::Rc, string::String, vec};
+use alloc::{format, rc::Rc, string::String, vec, vec::Vec};
+use core::{fmt::Debug, future::ready};
 use ferroca::aes67::*;
 use ferroca::classes::CounterNotifier;
-use ferroca::types::{IP4NetworkSettings, ONo};
+use ferroca::types::{Frequency, IP4NetworkSettings, ONo, TimeDeliveryMechanism};
 use ferroca::{AddError, Device, Status};
 
-pub const RATE: u32 = 48_000;
+/// How many samples there can be in a second.
+pub const RATES: [u32; 2] = [48_000, 96_000];
+/// Of samples, that a packet has room for in AES67.
+const MOST_BYTES: u32 = 1440;
 const FIRST_ONO: ONo = 4096;
 const REGISTRY: ONo = 4098;
 /// And the one after it.
@@ -30,13 +34,13 @@ fn which_end(endpoint: Endpoint) -> End {
 }
 
 /// OCA has only a status to say why with, so the rest goes to the console.
-fn refuse(endpoint: Endpoint) -> impl Fn(engine::Error) -> Status {
+fn refuse(what: impl Debug) -> impl Fn(engine::Error) -> Status {
     move |error| {
-        eprintln!("{endpoint:?}: {error}");
+        eprintln!("{what:?}: {error}");
         match error {
             engine::Error::BadSdp(_) => Status::BadFormat,
             engine::Error::Unsupported(_) => Status::ParameterError,
-            engine::Error::NotReady => Status::InvalidRequest,
+            engine::Error::NotReady | engine::Error::Connected => Status::InvalidRequest,
             engine::Error::Failed(_) => Status::ProcessingFailed,
         }
     }
@@ -79,6 +83,27 @@ impl Streams for Audio {
     }
 }
 
+/// Those that 1 ms packets of 24-bit samples have room for: more than 5 channels have only 48 kHz.
+fn possible_rates(channels: u16) -> impl Iterator<Item = u32> {
+    let bytes = move |rate| rate / 1000 * u32::from(channels) * 3;
+    RATES
+        .into_iter()
+        .filter(move |&rate| bytes(rate) <= MOST_BYTES)
+}
+
+/// Has the streams be of another rate, if none of them is connected.
+fn set_rate(engine: &Engine, endpoints: &Endpoints, rate: Frequency) -> Result<(), Status> {
+    engine
+        .set_rate(rate as u32)
+        .map_err(refuse("Media Clock"))?;
+    // what the input was for is forgotten, having had the other rate
+    endpoints.set_flow(INPUT, engine.flow(End::Input));
+    endpoints.set_flow(OUTPUT, engine.flow(End::Output));
+    endpoints.set_sampling_rate(rate);
+    println!("{rate} samples a second");
+    Ok(())
+}
+
 /// Adds the endpoints and what goes with them, to a device that has been given its model and serial
 /// number.
 pub fn build(
@@ -87,7 +112,7 @@ pub fn build(
     config: &Config,
 ) -> Result<(Endpoints, Registry, Clock), AddError> {
     device.device_manager().device_name.set(config.name.clone());
-    let mode = l24(RATE as f32, config.channels, 1e-3);
+    let mode = l24(config.rate as f32, config.channels, 1e-3);
     let stream = |name: &str| Stream {
         name: name.into(),
         mode: mode.clone(),
@@ -105,15 +130,25 @@ pub fn build(
         transmission_capabilities: TransmissionCapabilities::UNICAST
             | TransmissionCapabilities::MULTICAST
             | TransmissionCapabilities::INSECURE,
-        presentation_time_offset: config.link_offset as f32 / RATE as f32,
+        presentation_time_offset: config.link_offset_us as f32 / 1e6,
     };
     let endpoints = Endpoints::add(device, &device.root(), FIRST_ONO, description)?;
     endpoints.control(Audio(engine.clone()));
     endpoints.set_flow(OUTPUT, engine.flow(End::Output));
     let registry = Registry::add(device, &device.root(), REGISTRY)?;
     endpoints.set_registry(&registry);
-    let clock = Clock::add(device, &device.root(), CLOCK, RATE as f32)?;
+    let others = possible_rates(config.channels).filter(|&rate| rate != config.rate);
+    let rates = Vec::from_iter(
+        [config.rate]
+            .into_iter()
+            .chain(others)
+            .map(|rate| rate as f32),
+    );
+    let ptp = TimeDeliveryMechanism::IEEE1588_2008;
+    let clock = Clock::add(device, &device.root(), CLOCK, ptp, &rates)?;
     endpoints.set_clock(&clock);
+    let (this, streams) = (engine.clone(), endpoints.clone());
+    clock.on_set_rate(move |rate| ready(set_rate(&this, &streams, rate)));
     // for controllers to attach to whichever counters they like
     device.add_numbered(
         &device.root(),

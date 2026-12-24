@@ -8,7 +8,7 @@ The samples that they send say which they are, so one that is lost, repeated or 
 channel shows.
 """
 
-import array, os, struct, sys, tempfile, time
+import os, struct, sys, tempfile, time
 
 sys.path += [os.path.join(os.path.dirname(os.path.abspath(__file__)), "../../aes67/test")]
 import network, two_devices
@@ -25,6 +25,8 @@ class Device(network.Device):
     configure, apply, do = two_devices.Device.configure, two_devices.Device.apply, two_devices.Device.do
     state, sdp, sources = two_devices.Device.state, two_devices.Device.sdp, two_devices.Device.sources
     counters, ptp = two_devices.Device.counters, two_devices.Device.ptp
+    rate, rates, set_rate = two_devices.Device.rate, two_devices.Device.rates, two_devices.Device.set_rate
+    time_source = two_devices.PTP
 
     def __init__(self, number, program):
         self.name, self.group = f"ferroca-aes67-0{number}", f"239.69.0.{number}"
@@ -40,29 +42,10 @@ class Device(network.Device):
 
     def played(self, start):
         """From `start` bytes on, runs of silence, and of samples in order, by how many frames there are in each."""
-        samples = array.array("i")
-        with open(self.recording, "rb") as file:
-            file.seek(start)
-            data = file.read()
-        samples.frombytes(data[:len(data) // (4 * CHANNELS) * 4 * CHANNELS])
-        runs, last = [], None
-        for frame in range(len(samples) // CHANNELS):
-            values = [value >> 8 & 0xFFFFFF for value in samples[frame * CHANNELS:(frame + 1) * CHANNELS]]
-            if not any(values):
-                kind, last = "silence", None
-            elif [value & 15 for value in values] == list(range(CHANNELS)) and len({value >> 4 for value in values}) == 1:
-                index = values[0] >> 4
-                kind = "sound" if last is None or index == last + 1 & 0xFFFFF else "jump"
-                last = index
-            else:
-                kind, last = "wrong", None
-            if not runs or runs[-1][0] != kind:
-                runs.append([kind, 0])
-            runs[-1][1] += 1
-        return runs
+        return two_devices.read_runs(self.recording, start)[0]
 
 
-def packets(group, grandmaster, count=500):
+def packets(group, grandmaster, count=500, rate=RATE):
     """How long after its first sample's time each of a stream's packets comes, in ms, and which are missing."""
     listener = network.multicast(5004, group)
     listener.settimeout(2)
@@ -74,15 +57,15 @@ def packets(group, grandmaster, count=500):
         sequence, timestamp = struct.unpack_from(">HI", packet, 2)
         missing += last is not None and sequence != last + 1 & 0xFFFF
         last = sequence
-        delays.append(((at * RATE // 10**9 - timestamp + 2**31) % 2**32 - 2**31) * 1000 / RATE)
+        delays.append(((at * rate // 10**9 - timestamp + 2**31) % 2**32 - 2**31) * 1000 / rate)
     listener.close()
     return delays, missing
 
 
-def is_unbroken(device, seconds, start=0):
+def is_unbroken(device, seconds, start=0, rate=RATE):
     runs = device.played(start)
     sound = [run for run in runs if run[0] != "silence"]
-    is_so = len(sound) == 1 and sound[0][0] == "sound" and sound[0][1] > seconds * RATE
+    is_so = len(sound) == 1 and sound[0][0] == "sound" and sound[0][1] > seconds * rate
     check(f"what device {device.number} played was unbroken", is_so, runs[:20])
 
 

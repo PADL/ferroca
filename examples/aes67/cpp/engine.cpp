@@ -27,14 +27,16 @@ using namespace padl;
 using namespace padl::aes67;
 using statusbar::StatusValue;
 
-/// How long an input goes without packets before it is said to be interrupted: 100 ms.
-constexpr uint64_t SILENCE = 4800;
+/// The fastest that samples can be.
+constexpr uint32_t MOST_RATE = 96000;
+/// How long an input goes without packets before it is said to be interrupted.
+constexpr uint32_t SILENCE_US = 100'000;
 constexpr uint16_t MAX_CHANNELS = 16;
 /// Of a sample, as L24 has it.
 constexpr size_t WIRE_BYTES = 3;
-/// Beside a packet's own length, how long before it is played it has to have been sent: 2 ms,
+/// Beside a packet's own length, how long before it is played it has to have been sent:
 /// a tick at each end.
-constexpr uint32_t MARGIN = 96;
+constexpr uint32_t MARGIN_US = 2000;
 
 /// How far out the time may be before that is put right at once, and how much of that each tick
 /// makes up until then: 500 ppm, which is more than clocks differ by.
@@ -42,10 +44,21 @@ constexpr int64_t STEP_NS = 1'000'000;
 constexpr int64_t SLEW_NS = 500;
 constexpr int64_t NOT_SET = INT64_MIN;
 
-/// Which sample it is now.
-auto now() noexcept -> uint64_t
+/// How many samples there are in some time, which is no more than a second.
+constexpr auto count_frames(uint32_t const rate, uint32_t const us) noexcept -> uint32_t
 {
-    return CLOCK.index_at(platform::ptp_ns());
+    return rate / 1000 * us / 1000;
+}
+
+constexpr auto is_supported(uint32_t const rate) noexcept -> bool
+{
+    return rate == 48000 || rate == MOST_RATE;
+}
+
+/// Packets of 1 ms.
+auto make_format(uint32_t const rate, uint16_t const channels) noexcept -> StreamFormat
+{
+    return {.encoding = sdp::Encoding::l24, .channels = channels, .sample_rate = rate, .frames_per_packet = rate / 1000};
 }
 
 void put_address(uint8_t (&out)[4], statusbar::ip::IPv4Address const& address) noexcept
@@ -154,14 +167,15 @@ struct engine
         : transport_{std::move(transport)}
         , announcer_{std::move(announcer)}
         , discovery_{std::move(discovery)}
-        , format_{.encoding = sdp::Encoding::l24, .channels = config.channels, .frames_per_packet = PACKET_FRAMES}
+        , format_{make_format(config.rate, config.channels)}
+        , clock_{*mediaclock::PtpMediaClock::make(config.rate)}
         , is_tone_{config.is_tone}
         , name_{config.name}
-        , link_offset_{config.link_offset}
-        , launch_lead_{config.launch_lead}
-        , playout_{platform::LEAST_KEPT, config.link_offset, config.channels, WIRE_BYTES}
+        , link_offset_us_{config.link_offset_us}
+        , launch_lead_us_{config.launch_lead_us}
+        , playout_{platform::LEAST_KEPT, count_frames(MOST_RATE, link_offset_us_), config.channels, WIRE_BYTES}
         , player_{std::move(player)}
-        , recording_start_{now() - config.link_offset}
+        , recording_start_{now() - link_offset()}
     {
         playout_.restart(recording_start_);
         discovery_->set_handler([this](sap::SapDirectory::Event const& event) { found(event); });
@@ -177,12 +191,44 @@ struct engine
     [[nodiscard]] auto set_destination(Destination const& destination) -> statusbar::Status
     {
         Trial trial{*transport_};
-        auto sender = make_sender(trial);
+        auto sender = make_sender(format_, trial);
         if (auto const configured = sender->configure(destination); !configured) {
             return configured;
         }
         output_ = sender->session();
         return statusbar::success();
+    }
+
+    [[nodiscard]] auto set_rate(uint32_t const rate, char* const text) -> engine_result
+    {
+        if (receiver_ || sender_) {
+            return ENGINE_CONNECTED;
+        }
+        auto const format = make_format(rate, format_.channels);
+        // the output goes where it did
+        auto output = *output_;
+        auto& media = output.media.front();
+        media.sample_rate = rate;
+        media.alternative_count = 0;
+        Trial trial{*transport_};
+        if (auto const configured = make_sender(format, trial)->configure(output); !configured) {
+            return explain(text, ENGINE_UNSUPPORTED, configured.error().message());
+        }
+        {
+            std::scoped_lock const lock{mutex_};
+            if (player_) {
+                if (auto const set = player_->set_rate(rate); !set) {
+                    return explain(text, ENGINE_FAILED, set.error().message());
+                }
+            }
+            format_ = format;
+            clock_ = *mediaclock::PtpMediaClock::make(rate);
+            uint64_t const time = ahead_ == NOT_SET ? platform::ptp_ns() : local_time();
+            playout_.restart(clock_.index_at(time) - link_offset());
+        }
+        output_ = std::move(output);
+        input_.reset();
+        return ENGINE_OK;
     }
 
     void start() { audio_.emplace([this] { tick(); }); }
@@ -208,14 +254,14 @@ struct engine
             if (auto const configured = receiver.configure(session); !configured) {
                 return explain(text, ENGINE_UNSUPPORTED, configured.error().message());
             }
-            if (media.frames_per_packet() + MARGIN > link_offset_) {
+            if (media.frames_per_packet() + count_frames(format_.sample_rate, MARGIN_US) > link_offset()) {
                 return explain(text, ENGINE_UNSUPPORTED, "its packets are too long for the link offset");
             }
         } else {
-            if (auto const configured = make_sender(trial)->configure(session); !configured) {
+            if (auto const configured = make_sender(format_, trial)->configure(session); !configured) {
                 return explain(text, ENGINE_UNSUPPORTED, configured.error().message());
             }
-            if (media.frames_per_packet() != PACKET_FRAMES) {
+            if (media.frames_per_packet() != format_.frames_per_packet) {
                 return explain(text, ENGINE_UNSUPPORTED, "packets are only sent every 1 ms");
             }
         }
@@ -345,6 +391,15 @@ struct engine
     }
 
   private:
+    /// Which sample it is now.
+    [[nodiscard]] auto now() const noexcept -> uint64_t { return clock_.index_at(platform::ptp_ns()); }
+
+    /// In samples, as they now are.
+    [[nodiscard]] auto link_offset() const noexcept -> uint32_t
+    {
+        return count_frames(format_.sample_rate, link_offset_us_);
+    }
+
     /// Something that another device, or this one, has announced, or its end.
     void found(sap::SapDirectory::Event const& event)
     {
@@ -388,13 +443,17 @@ struct engine
         sent_.stops += !is_started && is_sending_ ? 1 : 0;
     }
 
-    [[nodiscard]] auto make_sender(Transport& transport) -> std::unique_ptr<Sender>
+    [[nodiscard]] auto make_sender(StreamFormat const& format, Transport& transport) -> std::unique_ptr<Sender>
     {
         FrameProvider provider = [this](uint64_t const index, uint32_t, std::span<uint8_t> const out) {
-            (is_tone_ ? make_tone : make_ramp)(index, format_.channels, out, WIRE_BYTES);
+            if (is_tone_) {
+                make_tone(index, format_.sample_rate, format_.channels, out, WIRE_BYTES);
+            } else {
+                make_ramp(index, format_.channels, out, WIRE_BYTES);
+            }
             return Supply::frames;
         };
-        return std::make_unique<Sender>(format_, std::move(provider), transport, name_);
+        return std::make_unique<Sender>(format, std::move(provider), transport, name_);
     }
 
     [[nodiscard]] auto connect_input() -> statusbar::Status
@@ -432,9 +491,11 @@ struct engine
     [[nodiscard]] auto connect_output() -> statusbar::Status
     {
         disconnect_output();
-        auto sender = make_sender(*transport_);
+        auto sender = make_sender(format_, *transport_);
         if (last_sender_) {
             sender->continue_from(*last_sender_);
+            // which is in samples, and they may have had another rate
+            sender->set_send_offset(Sender::default_send_offset(format_));
         }
         sender->set_grandmaster(grandmaster_);
         if (auto const configured = sender->configure(*output_); !configured) {
@@ -477,12 +538,18 @@ struct engine
             receiver_->drain(index);
             listen(index);
         }
-        play(index - link_offset_);
+        play(index - link_offset());
         if (is_sending_) {
-            uint64_t const due = index + launch_lead_;
-            sender_->tick(due, launch_lead_ == 0 ? 0 : CLOCK.time_for(due));
+            uint64_t const due = index + count_frames(format_.sample_rate, launch_lead_us_);
+            sender_->tick(due, launch_lead_us_ == 0 ? 0 : clock_.time_for(due));
         }
         transport_->end_tick();
+    }
+
+    /// PTP's time, by the local clock.
+    [[nodiscard]] auto local_time() const noexcept -> uint64_t
+    {
+        return platform::local_ns() + static_cast<uint64_t>(ahead_);
     }
 
     /// Which sample it is now, by the time that is wanted, or on the way to it.
@@ -492,16 +559,15 @@ struct engine
         if (wanted == NOT_SET) {
             return now();
         }
-        uint64_t const local = platform::local_ns();
         if (ahead_ == NOT_SET) {
-            ahead_ = static_cast<int64_t>(platform::ptp_ns() - local);
+            ahead_ = static_cast<int64_t>(platform::ptp_ns() - platform::local_ns());
         }
         int64_t const out = wanted - ahead_;
         bool const is_step = out > STEP_NS || out < -STEP_NS;
         ahead_ += is_step ? out : std::clamp(out, -SLEW_NS, SLEW_NS);
-        uint64_t const index = CLOCK.index_at(local + static_cast<uint64_t>(ahead_));
+        uint64_t const index = clock_.index_at(local_time());
         if (is_step) {
-            playout_.restart(index - link_offset_);
+            playout_.restart(index - link_offset());
             if (heard_at_) {
                 heard_at_ = index;
             }
@@ -522,7 +588,7 @@ struct engine
             received_.starts += heard_at_ ? 0 : 1;
             received_.is_interrupted = false;
             heard_at_ = index;
-        } else if (heard_at_ && index > *heard_at_ + SILENCE) {
+        } else if (heard_at_ && index > *heard_at_ + count_frames(format_.sample_rate, SILENCE_US)) {
             heard_at_.reset();
             received_.is_interrupted = true;
             ++received_.stops;
@@ -562,11 +628,12 @@ struct engine
     std::deque<Source> found_;
     bool is_returned_{false};  ///< the caller has the first
     std::optional<Grandmaster> grandmaster_;
-    StreamFormat format_;
+    StreamFormat format_;               ///< this and the clock change only while `mutex_` is held
+    mediaclock::PtpMediaClock clock_;  ///< of the format's rate
     bool is_tone_;
     std::string name_;
-    uint32_t link_offset_;
-    uint32_t launch_lead_;
+    uint32_t link_offset_us_;
+    uint32_t launch_lead_us_;
     std::optional<sdp::Session> input_;
     std::optional<sdp::Session> output_;
     std::unique_ptr<Sender> last_sender_;  ///< whose SDP the next one's is a new version of
@@ -594,6 +661,9 @@ struct engine
 
 engine_result engine_open(engine_config const* const config, engine** const out, char* const text) noexcept
 {
+    if (!is_supported(config->rate)) {
+        return explain(text, ENGINE_UNSUPPORTED, "the rate can be 48000 or 96000");
+    }
     if (config->channels == 0 || config->channels > MAX_CHANNELS) {
         return explain(text, ENGINE_UNSUPPORTED, "there can be 1 to 16 channels");
     }
@@ -601,7 +671,7 @@ engine_result engine_open(engine_config const* const config, engine** const out,
     if (!address) {
         return explain(text, ENGINE_UNSUPPORTED, "the destination is not an IPv4 address");
     }
-    auto transport = platform::open_transport(config->interface, config->launch_lead != 0);
+    auto transport = platform::open_transport(config->interface, config->launch_lead_us != 0);
     if (!transport) {
         return explain(text, ENGINE_FAILED, transport.error().message());
     }
@@ -637,6 +707,14 @@ void engine_close(engine* const engine) noexcept
 bool engine_is_realtime(engine const* const engine) noexcept
 {
     return engine->is_realtime();
+}
+
+engine_result engine_set_rate(engine* const engine, uint32_t const rate, char* const text) noexcept
+{
+    if (!is_supported(rate)) {
+        return explain(text, ENGINE_UNSUPPORTED, "the rate can be 48000 or 96000");
+    }
+    return engine->set_rate(rate, text);
 }
 
 uint64_t engine_recording_start(engine const* const engine) noexcept

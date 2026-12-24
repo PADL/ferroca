@@ -2,6 +2,7 @@
 //! described, and how what becomes of them is told.
 
 use crate::classes::MediaTransportApplication;
+use crate::media_clock::Clock;
 use crate::types::*;
 use crate::wire::{Decode, Encode};
 use crate::{Property, Status};
@@ -165,6 +166,42 @@ pub(crate) fn edit_endpoint(
     if endpoints.borrow()[index] != endpoint {
         endpoints.update(PropertyChangeType::ItemChanged, |all| all[index] = endpoint);
     }
+}
+
+/// Has every endpoint go by `clock`, and says that streams of samples can have any of its rates.
+/// The other kind is of another clock's times, at whatever rate that has.
+pub(crate) fn set_clock(application: &MediaTransportApplication, clock: &Clock) {
+    let changed = PropertyChangeType::CurrentChanged;
+    application.endpoints.update(changed, |all| {
+        for endpoint in all {
+            endpoint.clock_ono = clock.ono();
+        }
+    });
+    let supported = clock.media_clock.supported_rates.borrow();
+    let rates = Vec::from_iter(supported.values().flatten().map(|rate| rate.nominal_rate));
+    let capabilities = &application.media_stream_mode_capabilities;
+    capabilities.update(changed, |all| {
+        for capability in all {
+            if !capability
+                .frame_format_list
+                .contains(&MediaFrameFormat::CRF_MILAN)
+            {
+                capability.sampling_rate_list = rates.clone();
+            }
+        }
+    });
+}
+
+/// Has every endpoint be of streams with this rate, but for those of a clock's times.
+pub(crate) fn set_sampling_rate(application: &MediaTransportApplication, rate: Frequency) {
+    let changed = PropertyChangeType::CurrentChanged;
+    application.endpoints.update(changed, |all| {
+        for mode in all.iter_mut().map(|e| &mut e.current_stream_mode) {
+            if mode.frame_format != MediaFrameFormat::CRF_MILAN {
+                mode.sampling_rate = rate;
+            }
+        }
+    });
 }
 
 /// Fills in what a device's streams are, none of them ready, and refuses to change what is

@@ -12,16 +12,15 @@
 //! Left to the device are changing which channel goes to which port, and giving an endpoint
 //! its addresses other than by SDP. There is no session agent, as only SIP needs one.
 
-mod clock;
 mod registry;
 
-pub use clock::{Clock, Ptp};
 pub use registry::*;
 
 use crate::classes::{Block, MediaTransportApplication, NetworkInterface};
 use crate::cm4::{self, LastCounts, blob, refuse, set_entry};
 pub use crate::cm4::{CounterKind, Endpoint, Stream, input_counter, output_counter};
 pub use crate::counters::CounterSetOwner;
+pub use crate::media_clock::{Clock, Ptp};
 use crate::types::*;
 use crate::wire::Decode;
 use crate::{AddError, Device, Operation, Property};
@@ -289,14 +288,14 @@ impl Endpoints {
         ono.set(registry.ono());
     }
 
-    /// Has every endpoint go by `clock`.
+    /// Has every endpoint go by `clock`, and be able to have any of its rates.
     pub fn set_clock(&self, clock: &Clock) {
-        let endpoints = &self.application.endpoints;
-        endpoints.update(PropertyChangeType::CurrentChanged, |all| {
-            for endpoint in all {
-                endpoint.clock_ono = clock.ono();
-            }
-        });
+        cm4::set_clock(&self.application, clock);
+    }
+
+    /// Says that the clock's rate is another, and so each endpoint's.
+    pub fn set_sampling_rate(&self, rate: Frequency) {
+        cm4::set_sampling_rate(&self.application, rate);
     }
 
     /// Says that the SDP of a connected output is no longer what it was, as when its clock

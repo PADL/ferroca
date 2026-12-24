@@ -30,7 +30,9 @@ SOL_PACKET, PACKET_AUXDATA = 263, 8
 
 class Device(network.Device):
     size, played = audio.Device.size, audio.Device.played
-    state, counters = two_devices.Device.state, two_devices.Device.counters
+    state, counters, ptp = two_devices.Device.state, two_devices.Device.counters, two_devices.Device.ptp
+    rate, rates, set_rate = two_devices.Device.rate, two_devices.Device.rates, two_devices.Device.set_rate
+    time_source = 4100
 
     def __init__(self, number, program):
         self.recording = f"ferroca-0{number}.raw"
@@ -38,6 +40,7 @@ class Device(network.Device):
         # it tells the time by this machine's clock, which its own keeps to by jumps that are this long
         super().__init__(number, program, "-rt-period=0.0001")
         self.port = gptp.Neighbour(number)
+        self.declared = []  # MSRP's frames
 
     def connect(self):
         # it listens before it has an address
@@ -82,6 +85,7 @@ class Switch(threading.Thread):
 
     def run(self):
         ports = {device.port.socket: device.port for device in self.devices}
+        declared = {device.port: device.declared for device in self.devices}
         following, count = time.monotonic(), 0
         while True:
             for item in select.select(ports, [], [], max(0, following - time.monotonic()))[0]:
@@ -93,6 +97,8 @@ class Switch(threading.Thread):
                 if kind == gptp.GPTP:
                     port.receive_gptp(frame, received)
                     continue
+                if kind == MSRP:
+                    declared[port].append(frame)
                 for other in ports.values():
                     if other is not port and (kind == MSRP or 3 in (port.number, other.number)):
                         other.socket.send(frame)
@@ -127,7 +133,7 @@ class FastClock(threading.Thread):
             self.sent += 1
 
 
-def watch(device, seconds):
+def watch(device, seconds, rate):
     """What it sends as sound: how fast the clock is that it goes by, and how long before they are to be played its
     frames are seen, in ms, and how long after each other, in us."""
     listener = gptp.listen(device.port.name, True)
@@ -151,7 +157,7 @@ def watch(device, seconds):
         return None, ahead, gaps
     finally:
         listener.close()
-    return (passed[1] / RATE * 1e9 / passed[0] - 1) * 1e6, ahead, gaps
+    return (passed[1] / rate * 1e9 / passed[0] - 1) * 1e6, ahead, gaps
 
 
 def tag(device):
@@ -167,11 +173,11 @@ def tag(device):
             return struct.unpack("IIIHHHH", data)[5], frame[:6]
 
 
-def check_plays(devices, seconds, ppm, what):
+def check_plays(devices, seconds, ppm, what, rate=RATE):
     """Has them play for a while, and be watched meanwhile."""
     before = [device.input(SOUND) for device in devices]
     starts = [device.size() for device in devices]
-    fast_by, ahead, gaps = watch(devices[0], seconds)
+    fast_by, ahead, gaps = watch(devices[0], seconds, rate)
     check(f"{what}, samples are sent by the clock that they should be", fast_by is not None and abs(fast_by - ppm) < 0.5, fast_by)
     print(f"     it is {fast_by:.2f} ppm fast, and frames go {min(ahead):.1f} to {max(ahead):.1f} ms before their time")
     check("and in time", min(ahead) > 0 and max(ahead) < OFFSET / 1e6, (min(ahead), max(ahead)))
@@ -179,14 +185,14 @@ def check_plays(devices, seconds, ppm, what):
     print(f"     {apart:.0%} of them go more than 50 us after the last")
     if devices[0].has_launch_times():
         # when the last of their samples is, to within how far out the clock and this are
-        check("none before its launch time", max(ahead) < OFFSET / 1e6 - 5e3 / RATE + 0.02, max(ahead))
+        check("none before its launch time", max(ahead) < OFFSET / 1e6 - (rate // 8000 - 1) * 1e3 / rate + 0.02, max(ahead))
         # the simulator's ticks are of 100 us, and without launch times this is an eighth
         check("and they are not sent together", apart > 0.35, apart)
     for device, counted, start in zip(devices, before, starts):
         now = device.input(SOUND)
         check(f"device {device.number} has every frame", now[RECEIVED] - counted[RECEIVED] > 7000 * seconds and all(
             now[counter] == counted[counter] for counter in (UNLOCKED, INTERRUPTED, GAPS, UNSUPPORTED, LATE, EARLY)), (counted, now))
-        audio.is_unbroken(device, seconds - 1, start)
+        audio.is_unbroken(device, seconds - 1, start, rate)
 
 
 def main(folder):

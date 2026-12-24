@@ -122,6 +122,7 @@ class Player
     [[nodiscard]] auto write(std::span<Sample const> frame) noexcept -> bool;
     /// All that there is by now has been written.
     void end_tick() noexcept;
+    [[nodiscard]] auto set_rate(uint32_t rate) noexcept -> statusbar::Status;
 };
 
 }  // namespace platform

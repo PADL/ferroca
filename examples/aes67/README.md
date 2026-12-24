@@ -37,10 +37,12 @@ that every sample is played, in its place:
 unshare -rn test/two_devices.py target/debug/ferroca-aes67
 unshare -rn test/ptp_offset.py target/debug/ferroca-aes67
 unshare -rn test/launch_time.py target/debug/ferroca-aes67
+unshare -rn test/rate.py target/debug/ferroca-aes67
 ```
 
 The second is of the option `--ptp-offset` and the third of `--launch-lead`, for which see below. The
-third needs the kernel's `sch_etf` module.
+third needs the kernel's `sch_etf` module. The last changes the sample rate. With `RATE=96000` before
+them, the others are at that rate throughout.
 
 ## Use
 
@@ -83,8 +85,8 @@ ocacli -h desk -c 'cd "AES67 Streams"' -c 'attach-endpoint-counter-notifier 1 3 
 
 `period=10` instead has it told every 10 seconds.
 
-Run it with no arguments for its options. The streams are 24-bit, at 48 kHz, and those sent have 1 ms
-packets. What is sent is samples that say which they are, for the test, or with `--tone`, 1 kHz.
+Run it with no arguments for its options. The streams are 24-bit, and those sent have 1 ms packets.
+What is sent is samples that say which they are, for the test, or with `--tone`, 1 kHz.
 
 To listen, record to a program that plays it:
 
@@ -92,7 +94,25 @@ To listen, record to a program that plays it:
 target/debug/ferroca-aes67 --record >(aplay -t raw -f S32_LE -r 48000 -c 2) eth0
 ```
 
+That program is not told if the rate is changed.
+
 A sound card has its own clock, so this will click now and then as it and PTP drift apart.
+
+## Sample rate
+
+This is 48 kHz to begin with, or 96 kHz with `--rate 96000`, and a controller can change it:
+
+```sh
+ocacli -h stage -c 'cd "Media Clock"' -c 'set-media-clock-rate 96000' -c get-media-clock-rate
+```
+
+It is the rate of the input and the output both. While either is connected a change is refused, as the
+other end of a stream would not know of it, so disconnect them first. The input then forgets its
+stream, which was of the old rate. The output has new SDP when it is next connected, and is announced
+with that.
+
+A packet of 1 ms has room for 5 channels at 96 kHz, and for 10 at 48 kHz. With more than 5, only 48 kHz
+is offered. The rate is not kept when the device is restarted.
 
 ## Time
 
