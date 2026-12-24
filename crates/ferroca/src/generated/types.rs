@@ -1431,6 +1431,7 @@ enumeration! {
         BufferOverflow = 14,
         PermissionDenied = 15,
         OutOfMemory = 16,
+        Busy = 17,
     }
 }
 
@@ -1549,6 +1550,25 @@ enumeration! {
 
 /// Deprecated by AES70.
 pub type TimeNTP = u64;
+
+enumeration! {
+/// Deprecated by AES70.
+    pub enum TimeProtocol: u8 {
+        #[default]
+        Undefined = 0,
+        None = 1,
+        Private = 2,
+        NTP = 3,
+        SNTP = 4,
+        IEEE1588_2002 = 5,
+        IEEE1588_2008 = 6,
+        IEEE_802_1AS = 7,
+        StreamEndpoint = 8,
+        AES11 = 9,
+        Genlock = 10,
+    }
+    vendor from 128
+}
 
 enumeration! {
 /// Deprecated by AES70.

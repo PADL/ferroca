@@ -685,16 +685,56 @@ fn controllers_choose_from_the_registry() {
             (1, PropertyChangeType::ItemDeleted)
         );
         assert_eq!(entries[0].id_external, b"Stage");
+    });
+}
 
-        // which they cannot make
-        for method in [(3, 3), (3, 4)] {
-            let refused: Result<(), _> = controller.call(REGISTRY, method, 1, stage.clone()).await;
-            assert_eq!(refused, Err(Status::NotImplemented));
+#[test]
+fn controllers_change_the_registry() {
+    run(async {
+        const ADD: (u16, u16) = (3, 3);
+        const SET: (u16, u16) = (3, 4);
+        const DELETE: (u16, u16) = (3, 5);
+        let device = Device::new();
+        let registry = Registry::add(&device, &device.root(), REGISTRY).unwrap();
+        let mut controller = Controller::connect(&device);
+        async fn ask(
+            controller: &mut Controller,
+            method: (u16, u16),
+            entry: &StreamEndpointDescriptor,
+        ) -> Result<(), Status> {
+            let entry = entry.clone();
+            controller.call(REGISTRY, method, 1, entry).await
         }
-        let refused: Result<(), _> = controller
-            .call(REGISTRY, (3, 5), 1, b"Stage".to_vec())
-            .await;
-        assert_eq!(refused, Err(Status::NotImplemented));
+        let hall = StreamEndpointDescriptor {
+            id_external: b"Hall".to_vec(),
+            sdp_string: SDP.into(),
+            ..Default::default()
+        };
+        let missing = Err(Status::ParameterOutOfRange);
+        assert_eq!(ask(&mut controller, SET, &hall).await, missing);
+        assert_eq!(ask(&mut controller, ADD, &hall).await, Ok(()));
+        assert!(registry.contains("Hall") && !registry.contains("Desk"));
+        let again = ask(&mut controller, ADD, &hall).await;
+        assert_eq!(again, Err(Status::InvalidRequest));
+
+        // one whose SDP has two streams is to say which
+        let mut two = StreamEndpointDescriptor {
+            sdp_string: format!("{SDP}m=audio 5006 RTP/AVP 97\r\n"),
+            ..hall.clone()
+        };
+        let unclear = ask(&mut controller, SET, &two).await;
+        assert_eq!(unclear, Err(Status::ParameterError));
+        two.media_id_type = MediaIDType::Ordinal;
+        two.media_id = "2".into();
+        assert_eq!(ask(&mut controller, SET, &two).await, Ok(()));
+        assert_eq!(registry.object.registry.borrow()[0].media_id, "2");
+
+        for expected in [Ok(()), missing] {
+            let id = b"Hall".to_vec();
+            let deleted: Result<(), _> = controller.call(REGISTRY, DELETE, 1, id).await;
+            assert_eq!(deleted, expected);
+        }
+        assert!(!registry.contains("Hall"));
     });
 }
 
@@ -732,8 +772,16 @@ fn a_clock_says_what_it_follows() {
     run(async {
         let (device, endpoints, _) = device();
         let clock = Clock::add(&device, &device.root(), TIME_SOURCE, 48000.0).unwrap();
-        endpoints.set_clock(&clock);
         let mut controller = Controller::connect(&device);
+        for (id, expected) in [
+            (INPUT, Status::InvalidRequest),
+            (9, Status::ParameterOutOfRange),
+        ] {
+            let none: Result<(TimeReferenceType, String), _> =
+                controller.call(APPLICATION, (3, 32), 1, id).await;
+            assert_eq!(none, Err(expected));
+        }
+        endpoints.set_clock(&clock);
         for id in [INPUT, OUTPUT] {
             let (endpoint, _) = endpoint(&mut controller, id).await;
             assert_eq!(endpoint.clock_ono, MEDIA_CLOCK);
@@ -758,6 +806,10 @@ fn a_clock_says_what_it_follows() {
             sync_status: TimeSourceSyncStatus::Synchronized,
         }));
         let reference = "ptp=IEEE1588-2008:00-1D-C1-FF-FE-12-34-56:3".to_string();
+        let deprecated = controller.call(TIME_SOURCE, (3, 16), 0, ()).await;
+        assert_eq!(deprecated.as_ref(), Ok(&reference));
+        let protocol = controller.call(TIME_SOURCE, (3, 14), 0, ()).await;
+        assert_eq!(protocol, Ok(TimeProtocol::IEEE1588_2008));
         let synchronized = (true, TimeSourceSyncStatus::Synchronized, reference);
         assert_eq!(read(&mut controller).await, synchronized);
         clock.set(None);
@@ -766,10 +818,20 @@ fn a_clock_says_what_it_follows() {
         let time_source: Result<(TimeReferenceType, String), _> =
             controller.call(APPLICATION, (3, 32), 1, INPUT).await;
         assert_eq!(time_source, Ok((TimeReferenceType::TAI, String::new())));
-        let refused: Result<(), _> = controller
-            .call(TIME_SOURCE, (3, 5), 1, "ptp=traceable")
-            .await;
-        assert_eq!(refused, Err(Status::NotImplemented));
+        for method in [(3, 5), (3, 17)] {
+            let refused: Result<(), _> = controller
+                .call(TIME_SOURCE, method, 1, "ptp=traceable")
+                .await;
+            assert_eq!(refused, Err(Status::NotImplemented));
+        }
+
+        // the network interface is SwiftOCA's too
+        controller
+            .call::<()>(INTERFACE, (2, 12), 1, 300u16)
+            .await
+            .unwrap();
+        let precedence = controller.call(INTERFACE, (2, 11), 0, ()).await;
+        assert_eq!(precedence, Ok(300u16));
     });
 }
 

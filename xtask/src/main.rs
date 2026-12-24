@@ -5,7 +5,9 @@ mod emit;
 mod model;
 mod types;
 
-use model::{Class, Kind, Model, Property, Result};
+use model::{
+    Class, Direction, ElementId, Item, Kind, Model, Operation, Parameter, Property, Result,
+};
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -15,11 +17,56 @@ use std::process::Command;
 #[serde(deny_unknown_fields)]
 struct Overrides {
     class_names: BTreeMap<String, String>,
+    class_versions: BTreeMap<String, u16>,
     typedefs: BTreeMap<String, String>,
     enum_values: BTreeMap<String, BTreeMap<String, i64>>,
+    more_enum_values: BTreeMap<String, BTreeMap<String, i64>>,
     drop_properties: BTreeMap<String, Vec<String>>,
+    more_properties: BTreeMap<String, BTreeMap<String, MoreProperty>>,
+    /// Of all that a method takes and returns.
+    method_types: BTreeMap<String, BTreeMap<String, String>>,
     property_types: BTreeMap<String, BTreeMap<String, String>>,
     initial: BTreeMap<String, BTreeMap<String, String>>,
+}
+
+/// A deprecated property that the model does not have, and its methods.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MoreProperty {
+    r#type: String,
+    index: u16,
+    get: u16,
+    set: u16,
+}
+
+impl MoreProperty {
+    fn add(&self, class: &mut Class, name: &str) {
+        let level = class.id.len() as u16;
+        let id = |index| ElementId { level, index };
+        class.properties.push(Property {
+            id: id(self.index),
+            name: name.into(),
+            ty: self.r#type.clone(),
+            is_static: false,
+            deprecated: true,
+            initial: None,
+        });
+        for (verb, index, direction) in [
+            ("Get", self.get, Direction::Out),
+            ("Set", self.set, Direction::In),
+        ] {
+            class.methods.push(Operation {
+                id: id(index),
+                name: format!("{verb}{name}"),
+                parameters: vec![Parameter {
+                    name: name.into(),
+                    ty: self.r#type.clone(),
+                    direction,
+                }],
+                deprecated: true,
+            });
+        }
+    }
 }
 
 impl Overrides {
@@ -29,6 +76,20 @@ impl Overrides {
             let id: Vec<String> = class.id.iter().map(u16::to_string).collect();
             if let Some(name) = self.class_names.get(&id.join(".")) {
                 class.name.clone_from(name);
+            }
+            if let Some(version) = self.class_versions.get(&class.name) {
+                class.version = *version;
+            }
+            for (name, more) in self.more_properties.get(&class.name).into_iter().flatten() {
+                more.add(class, name);
+            }
+            class.properties.sort_by_key(|p| p.id);
+            for (name, ty) in self.method_types.get(&class.name).into_iter().flatten() {
+                let method = class.methods.iter_mut().find(|m| m.name == *name);
+                let method = method.ok_or_else(|| format!("{} has no {name}", class.name))?;
+                for parameter in &mut method.parameters {
+                    parameter.ty.clone_from(ty);
+                }
             }
             for (name, value) in self.initial.get(&class.name).into_iter().flatten() {
                 property(class, name)?.initial = Some(value.clone());
@@ -52,6 +113,13 @@ impl Overrides {
                 for item in items {
                     item.value = values.get(&item.name).copied().unwrap_or(item.value);
                 }
+            }
+        }
+        for (name, values) in self.more_enum_values {
+            if let Some(Kind::Enum { items, .. }) =
+                model.datatypes.get_mut(&name).map(|d| &mut d.kind)
+            {
+                items.extend(values.into_iter().map(|(name, value)| Item { name, value }));
             }
         }
         Ok(())

@@ -81,7 +81,8 @@ impl Sources {
         let mut names = [name, with_origin.clone()].into_iter().chain(numbered);
         // it keeps the one it had, if that is still one of these, though a better may be free
         let is_old = |name: &String| Some(name.as_str()) == old;
-        let is_free = |name: &String| !self.names.values().any(|other| other == name);
+        // a controller may have added one too
+        let is_free = |name: &String| !self.registry.contains(name) || is_old(name);
         let most = self.names.len() + 3;
         let kept = names.clone().take(most).find(is_old);
         kept.or_else(|| names.find(is_free)).unwrap_or(with_origin)
@@ -95,22 +96,26 @@ mod tests {
     use ferroca::aes67::{Flow, l24};
     use std::time::Duration;
 
+    fn flow() -> Flow {
+        Flow {
+            mode: l24(48000.0, 2, 1e-3),
+            source: [192, 0, 2, 1].into(),
+            source_port: 0,
+            destination: [239, 1, 2, 3].into(),
+            destination_port: 5004,
+            time_to_live: 32,
+            payload_type: 96,
+            timestamp_offset: 0,
+        }
+    }
+
     fn stream(session: &str, name: &str, index: u16, count: u16) -> Heard {
         Heard::Stream(Stream {
             session: session.into(),
             name: name.into(),
             index,
             count,
-            flow: Flow {
-                mode: l24(48000.0, 2, 1e-3),
-                source: [192, 0, 2, 1].into(),
-                source_port: 0,
-                destination: [239, 1, 2, 3].into(),
-                destination_port: 5004,
-                time_to_live: 32,
-                payload_type: 96,
-                timestamp_offset: 0,
-            },
+            flow: flow(),
             sdp: "v=0".into(),
             origin: [192, 0, 2, 1].into(),
             heard_at: Duration::from_secs(1),
@@ -155,5 +160,18 @@ mod tests {
         );
         expect(&[stream("c", "Stage", 0, 1)], &["Stage"]);
         expect(&[gone("c"), stream("d", " - ", 0, 1)], &["192.0.2.1"]);
+        // one that did not come from here is left alone
+        registry.insert(Source {
+            name: "Hall".into(),
+            flow: flow(),
+            sdp: String::new(),
+            info: String::new(),
+            timestamp: Time::default(),
+        });
+        expect(
+            &[gone("d"), stream("e", "Hall", 0, 1)],
+            &["Hall", "Hall at 192.0.2.1"],
+        );
+        expect(&[gone("e")], &["Hall"]);
     }
 }

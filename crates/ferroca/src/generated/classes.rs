@@ -998,6 +998,10 @@ oca_class! {
         property reference_id: Property<String> = 5, get 8, set 9;
         property sync_status: Property<TimeSourceSyncStatus> = 6, get 10;
         property time_delivery_parameters: Property<ParameterRecord> = 7, get 12, set 13;
+        /// Deprecated by AES70.
+        property protocol: Property<TimeProtocol> = 8, get 14, set 15;
+        /// Deprecated by AES70.
+        property parameters: Property<SDPString> = 9, get 16, set 17;
         /// Takes nothing; returns nothing.
         write reset: Operation<(), (), 0, 0> = 11;
     }
@@ -1016,9 +1020,9 @@ oca_class! {
 }
 
 oca_class! {
-    /// Class 1.2.18, version 1.
+    /// Class 1.2.18, version 3.
     pub struct CounterNotifier: Agent {
-        class "OcaCounterNotifier", 1, [1, 2, 18];
+        class "OcaCounterNotifier", 3, [1, 2, 18];
         property filter_parameters: Property<CounterNotifierFilterParameters> = 1, get 2, set 3;
         /// Takes nothing; returns `notifications`.
         read get_last_update: Operation<(), Vec<CounterUpdate>, 0, 1> = 1;
@@ -1027,9 +1031,9 @@ oca_class! {
 }
 
 oca_class! {
-    /// Class 1.2.19, version 1.
+    /// Class 1.2.19, version 3.
     pub struct CounterSetAgent: Agent {
-        class "OcaCounterSetAgent", 1, [1, 2, 19];
+        class "OcaCounterSetAgent", 3, [1, 2, 19];
         property counter_set: Property<CounterSet> = 1, get 1, set 2;
         /// Takes `id`; returns `oca_counter`.
         read get_counter: Operation<ID16, Counter, 1, 1> = 3;
@@ -1401,7 +1405,7 @@ oca_class! {
         property enabled: Property<bool> = 3, get 5, set 6, initially true;
         property system_io_interface_name: Property<String> = 4, get 7, set 8;
         property group_id: Property<u16> = 5, get 9, set 10;
-        property precedence: Property<u16> = 6;
+        property precedence: Property<u16> = 6, get 11, set 12, initially 1;
         property adaptation_identifier: Property<AdaptationIdentifier> = 7, get 13;
         property active_network_settings: Property<AdaptationData> = 8, get 14;
         property target_network_settings: Property<AdaptationData> = 9, get 15, set 16;
@@ -1411,10 +1415,6 @@ oca_class! {
         property counter_set: Property<CounterSet> = 13, get 20;
         /// Takes nothing; returns `role_path`, `ono_path`.
         read get_path: Operation<(), (RolePath, ONoPath), 0, 2> = 4;
-        /// Takes nothing; returns `precedence`.
-        read get_precedence: Operation<(), u8, 0, 1> = 11;
-        /// Takes `precedence`; returns nothing.
-        write set_precedence: Operation<u8, (), 1, 0> = 12;
         /// Takes `counter_id`; returns `counter`.
         read get_counter: Operation<ID16, Counter, 1, 1> = 21;
         /// Takes `counter_id`, `ono`; returns nothing.
@@ -1429,9 +1429,9 @@ oca_class! {
 }
 
 oca_class! {
-    /// Class 1.7, version 1.
+    /// Class 1.7, version 3.
     pub struct NetworkApplication: Root {
-        class "OcaNetworkApplication", 1, [1, 7];
+        class "OcaNetworkApplication", 3, [1, 7];
         property label: Property<String> = 1, get 1, set 2;
         property owner: Property<ONo> = 2, get 3;
         property network_interface_assignments: Property<Vec<NetworkInterfaceAssignment>> = 3, get 5, set 6;

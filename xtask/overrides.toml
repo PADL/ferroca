@@ -4,6 +4,12 @@
 # the model leaves this class's name blank; it is named where others refer to it
 "1.2.18" = "OcaCounterNotifier"
 
+[class_versions]
+# the model has 1; SwiftOCA, which follows its later drafts, has 3
+OcaNetworkApplication = 3
+OcaCounterNotifier = 3
+OcaCounterSetAgent = 3
+
 [typedefs]
 # the model gives only the container of these, and not what it holds
 OcaONoPath = "OcaList<OcaONo>"
@@ -21,6 +27,10 @@ GLONASS = 15
 Beidou = 16
 INRSS = 17
 
+[more_enum_values.OcaStatus]
+# new in AES70-2024
+Busy = 17
+
 [drop_properties]
 # left from before the property was renamed, with the same ID but not marked deprecated
 OcaBitstringActuator = ["Bitstring"]
@@ -30,7 +40,16 @@ OcaBitstringSensor = ["BitString"]
 # the model has OcaID16, but GetEndpointCounterSets returns it by endpoint
 OcaMediaTransportApplication = { EndpointCounterSets = "OcaMap<OcaMediaStreamEndpointID, OcaCounterSet>" }
 
+[method_types]
+# the model has OcaUint8, but the property is an OcaUint16
+OcaNetworkInterface = { GetPrecedence = "OcaUint16", SetPrecedence = "OcaUint16" }
+
+[more_properties.OcaTimeSource]
+# the deprecated names of 3.2 and 3.3, which SwiftOCA has with numbers of their own
+Protocol = { type = "OcaTimeProtocol", index = 8, get = 14, set = 15 }
+Parameters = { type = "OcaSDPString", index = 9, get = 16, set = 17 }
+
 [initial]
 # the model says nothing, but that an object which is not enabled cannot be used
 OcaWorker = { Enabled = "true" }
-OcaNetworkInterface = { Enabled = "true" }
+OcaNetworkInterface = { Enabled = "true", Precedence = "1" }

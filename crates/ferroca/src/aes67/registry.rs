@@ -92,7 +92,7 @@ pub struct Source {
 }
 
 /// The streams that a device knows it could receive, for controllers to choose from. The
-/// device finds them, by SAP for one, and controllers cannot change them.
+/// device finds them, by SAP for one, and controllers can add others, or change and delete any.
 #[derive(Debug, Clone)]
 pub struct Registry {
     pub object: Rc<StreamEndpointRegistry>,
@@ -118,7 +118,51 @@ impl Registry {
             });
             ready(entry.ok_or(Status::ParameterOutOfRange))
         });
-        Ok(Self { object })
+        let this = Self { object };
+        this.edit_on_request();
+        Ok(this)
+    }
+
+    /// Changes what is here as controllers ask. What they add is not saved.
+    fn edit_on_request(&self) {
+        let object = Rc::downgrade(&self.object);
+        let registry = move || {
+            let object = object.upgrade().ok_or(Status::ProcessingFailed)?;
+            Ok::<_, Status>(Self { object })
+        };
+        let add = registry.clone();
+        self.object.add_registry_entry.on_call(move |entry| {
+            ready(add().and_then(|this| {
+                check(&entry)?;
+                if this.position(&entry.id_external).is_some() {
+                    return Err(Status::InvalidRequest);
+                }
+                this.put(entry);
+                Ok(())
+            }))
+        });
+        let set = registry.clone();
+        self.object.set_registry_entry.on_call(move |entry| {
+            ready(set().and_then(|this| {
+                check(&entry)?;
+                let known = this.position(&entry.id_external);
+                known.ok_or(Status::ParameterOutOfRange)?;
+                this.put(entry);
+                Ok(())
+            }))
+        });
+        self.object.delete_registry_entry.on_call(move |id| {
+            ready(registry().and_then(|this| {
+                let index = this.position(&id).ok_or(Status::ParameterOutOfRange)?;
+                this.delete(index);
+                Ok(())
+            }))
+        });
+    }
+
+    /// Whether there is a stream of that name.
+    pub fn contains(&self, name: &str) -> bool {
+        self.position(name.as_bytes()).is_some()
     }
 
     /// What controllers know it by.
@@ -128,9 +172,8 @@ impl Registry {
 
     /// Adds a stream, or changes what there is with its name.
     pub fn insert(&self, source: Source) {
-        let id = source.name.into_bytes();
-        let entry = StreamEndpointDescriptor {
-            id_external: id.clone(),
+        self.put(StreamEndpointDescriptor {
+            id_external: source.name.into_bytes(),
             addresses: vec![StreamTransportAddress {
                 version: IPVersion::IP4,
                 address: source.flow.destination.to_string(),
@@ -149,8 +192,11 @@ impl Registry {
             info_source: source.info.into_bytes(),
             timestamp: source.timestamp,
             ..Default::default()
-        };
-        let known = self.position(&id);
+        });
+    }
+
+    fn put(&self, entry: StreamEndpointDescriptor) {
+        let known = self.position(&entry.id_external);
         let change_type = match known {
             Some(_) => PropertyChangeType::ItemChanged,
             None => PropertyChangeType::ItemAdded,
@@ -165,9 +211,12 @@ impl Registry {
 
     /// Takes a stream away, if there is one of that name.
     pub fn remove(&self, name: &str) {
-        let Some(index) = self.position(name.as_bytes()) else {
-            return;
-        };
+        if let Some(index) = self.position(name.as_bytes()) {
+            self.delete(index);
+        }
+    }
+
+    fn delete(&self, index: usize) {
         let change_type = PropertyChangeType::ItemDeleted;
         let registry = &self.object.registry;
         let entry = registry.update(change_type, |all| all.remove(index));
@@ -179,4 +228,12 @@ impl Registry {
         let entries = self.object.registry.borrow();
         entries.iter().position(|entry| entry.id_external == id)
     }
+}
+
+/// An entry's SDP may be of several streams only if it says which it is for.
+fn check(entry: &StreamEndpointDescriptor) -> Result<(), Status> {
+    let lines = entry.sdp_string.lines();
+    let count = lines.filter(|line| line.starts_with("m=")).count();
+    let is_clear = entry.media_id_type != MediaIDType::None || count <= 1;
+    is_clear.then_some(()).ok_or(Status::ParameterError)
 }

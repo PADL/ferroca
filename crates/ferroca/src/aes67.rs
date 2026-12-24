@@ -8,9 +8,9 @@
 //! Two more things are optional: a [`Registry`] of the streams that the device knows of, for
 //! controllers to choose from, and a [`Clock`] that says how it keeps to PTP.
 //!
-//! AES70-21 is a draft, and this may change with it. Left to the device are changing which
-//! channel goes to which port, and giving an endpoint its addresses other than by SDP. There
-//! is no session agent, as only SIP needs one.
+//! AES70-21 is a draft, and this may change with it: SwiftOCA is what it is kept the same as.
+//! Left to the device are changing which channel goes to which port, and giving an endpoint
+//! its addresses other than by SDP. There is no session agent, as only SIP needs one.
 
 mod clock;
 mod registry;
@@ -376,14 +376,6 @@ impl Endpoints {
                 endpoint.clock_ono = clock.ono();
             }
         });
-        let application = Rc::downgrade(&self.application);
-        let source = clock.time_source.clone();
-        self.application
-            .get_endpoint_time_source
-            .on_call(move |id| {
-                let answer = || (source.reference_type.get(), source.reference_id.get());
-                ready(find(&application, id).map(|_| answer()))
-            });
     }
 
     /// Says that the SDP of a connected output is no longer what it was, as when its clock

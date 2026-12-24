@@ -48,12 +48,16 @@ impl Clock {
         time_source
             .time_delivery_mechanism
             .set(TimeDeliveryMechanism::IEEE1588_2008);
+        // AES70 has deprecated these, but controllers may still ask
+        time_source.protocol.set(TimeProtocol::IEEE1588_2008);
         time_source.reference_type.set(TimeReferenceType::TAI);
         time_source.time_delivery_parameters.set("{}".into());
         refuse! {
             time_source.time_delivery_mechanism.on_set;
             time_source.reference_sdp_description.on_set;
             time_source.reference_type.on_set;
+            time_source.protocol.on_set;
+            time_source.parameters.on_set;
             time_source.reference_id.on_set;
             time_source.time_delivery_parameters.on_set;
         }
@@ -100,10 +104,9 @@ impl Clock {
         source
             .availability
             .set(ptp.map_or(Unavailable, |_| Available));
-        let reference = ptp.map(|ptp| ptp.reference());
-        source
-            .reference_sdp_description
-            .set(reference.unwrap_or_default());
+        let reference = ptp.map(|ptp| ptp.reference()).unwrap_or_default();
+        source.parameters.set(reference.clone());
+        source.reference_sdp_description.set(reference);
         let status = ptp.map(|ptp| ptp.sync_status);
         source
             .sync_status

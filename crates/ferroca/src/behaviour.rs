@@ -2,8 +2,8 @@
 //! object tree, subscriptions, and items of a property that is a collection.
 
 use crate::classes::{
-    Agent, Block, MediaTransportApplication, MediaTransportSessionAgent, NetworkApplication,
-    NetworkInterface, SubscriptionManager, Switch, Worker,
+    Agent, Block, MediaClock3, MediaTransportApplication, MediaTransportSessionAgent,
+    NetworkApplication, NetworkInterface, SubscriptionManager, Switch, TimeSource, Worker,
 };
 use crate::device::{Inner, SessionId, Subscriber, Subscription};
 use crate::object::{Object, Root};
@@ -65,7 +65,7 @@ pub(crate) fn answer(
         ));
     }
     if let (Some(application), 3) = (object.cast::<MediaTransportApplication>(), method.0) {
-        return media_transport(application, method.1, parameters);
+        return media_transport(device, application, method.1, parameters);
     }
     if let (Some(agent), 3) = (object.cast::<MediaTransportSessionAgent>(), method.0) {
         return transport_session(agent, method.1, parameters);
@@ -225,6 +225,7 @@ where
 }
 
 fn media_transport(
+    device: &Inner,
     application: &MediaTransportApplication,
     method: u16,
     parameters: Parameters<'_>,
@@ -267,6 +268,19 @@ fn media_transport(
                 });
                 DONE
             }),
+        32 => parameters.read(1).and_then(|id: MediaStreamEndpointID| {
+            let endpoints = endpoints.borrow();
+            let endpoint = endpoints.iter().find(|e| e.id_internal == id);
+            let clock_ono = endpoint.ok_or(Status::ParameterOutOfRange)?.clock_ono;
+            // there may not be a clock, nor anything that it goes by
+            let clock = device.object(clock_ono).ok_or(Status::InvalidRequest)?;
+            let clock = clock.cast::<MediaClock3>().ok_or(Status::InvalidRequest)?;
+            let source = device.object(clock.time_source_ono.get());
+            let source = source.ok_or(Status::InvalidRequest)?;
+            let source = source.cast::<TimeSource>().ok_or(Status::InvalidRequest)?;
+            let reference = (source.reference_type.get(), source.reference_id.get());
+            Reply::new(2, &reference)
+        }),
         35 => get_entry(&application.endpoint_counter_sets, parameters),
         36 => parameters.read(2).and_then(|(endpoint, id): (_, u16)| {
             let sets = application.endpoint_counter_sets.borrow();
