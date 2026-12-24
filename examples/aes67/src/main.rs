@@ -6,15 +6,18 @@ mod sources;
 
 use engine::{Config, End, Engine};
 use ferroca::aes67::*;
+use ferroca::classes::CounterNotifier;
+use ferroca::net::mdns::{self, Advertisement};
 use ferroca::net::tokio::serve_tcp;
-use ferroca::types::{IP4NetworkSettings, ONo, TimeSourceSyncStatus};
+use ferroca::types::{IP4NetworkSettings, ModelGUID, ONo, TimeSourceSyncStatus};
 use ferroca::{AddError, Device, Status};
 use sources::Sources;
 use std::error::Error;
+use std::future::pending;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::Duration;
-use std::{env, process};
+use std::{env, fs, process};
 use tokio::net::TcpListener;
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::time::{Interval, MissedTickBehavior, interval};
@@ -32,10 +35,19 @@ usage: ferroca-aes67 [options] <interface>
   --ptp4l <socket>             where ptp4l says which clock it follows (/var/run/ptp4lro)
   --ptp-domain <n>             the PTP domain that ptp4l is in (0)";
 
+/// Beginning with whose model it is: PADL's, so a device of your own needs another.
+const MODEL: ModelGUID = ModelGUID {
+    reserved: [0],
+    mfr_code: [0x0a, 0xe9, 0x1b],
+    model_code: [0xfe, 0, 0, 1],
+};
+
 const RATE: u32 = 48_000;
 const FIRST_ONO: ONo = 4096;
 const REGISTRY: ONo = 4098;
+/// And the one after it.
 const CLOCK: ONo = 4099;
+const NOTIFIER: ONo = 4101;
 /// The one thing that an endpoint has an error code for: its stream has stopped coming.
 const INTERRUPTED: u16 = 1;
 
@@ -106,8 +118,16 @@ fn build(
     device: &Device,
     engine: &Rc<Engine>,
     config: &Config,
+    port: u16,
 ) -> Result<(Endpoints, Registry, Clock), AddError> {
-    device.device_manager().device_name.set(config.name.clone());
+    let manager = device.device_manager();
+    manager.device_name.set(config.name.clone());
+    manager.model_guid.set(MODEL);
+    // there may be several of this on one interface
+    let address = format!("/sys/class/net/{}/address", config.interface);
+    let address = fs::read_to_string(address).unwrap_or_default();
+    let address = address.trim().replace(':', "");
+    manager.serial_number.set(format!("{address}-{port}"));
     let mode = l24(RATE as f32, config.channels, 1e-3);
     let stream = |name: &str| Stream {
         name: name.into(),
@@ -135,6 +155,12 @@ fn build(
     endpoints.set_registry(&registry);
     let clock = Clock::add(device, &device.root(), CLOCK, RATE as f32)?;
     endpoints.set_clock(&clock);
+    // for controllers to attach to whichever counters they like
+    device.add_at(
+        &device.root(),
+        NOTIFIER,
+        CounterNotifier::new("Counter Notifier"),
+    )?;
     Ok((endpoints, registry, clock))
 }
 
@@ -216,6 +242,21 @@ async fn watch(engine: &Engine, endpoints: &Endpoints, mut sources: Sources) {
     }
 }
 
+/// Keeps the name by which controllers find the device the same as its own.
+async fn advertise(device: &Device, mut advertisement: Result<Advertisement, mdns::Error>) {
+    let mut ticks = every(1000);
+    while let Ok(advertised) = &mut advertisement {
+        ticks.tick().await;
+        if let Err(error) = advertised.refresh(device) {
+            advertisement = Err(error);
+        }
+    }
+    if let Err(error) = advertisement {
+        eprintln!("controllers will not find this by themselves: {error}");
+    }
+    pending().await
+}
+
 struct Options {
     config: Config,
     control_port: u16,
@@ -290,7 +331,9 @@ async fn run(options: Options) -> Result<(), Box<dyn Error>> {
         eprintln!("the system's time is not PTP's: it does not know how far TAI is from UTC");
     }
     let device = Device::new();
-    let (endpoints, registry, clock) = build(&device, &engine, &config)?;
+    let (endpoints, registry, clock) = build(&device, &engine, &config, port)?;
+    let advertisement =
+        Advertisement::new(&device, listener.local_addr()?, Some(&config.interface));
     if config.recording.is_some() {
         println!("recording from sample {}", engine.recorded_from());
     }
@@ -300,6 +343,7 @@ async fn run(options: Options) -> Result<(), Box<dyn Error>> {
     let mut terminate = signal(SignalKind::terminate())?;
     tokio::select! {
         served = serve_tcp(&device, &listener) => served?,
+        () = advertise(&device, advertisement) => {}
         () = watch(&engine, &endpoints, Sources::new(registry)) => {}
         () = follow(&mut ptp, options.ptp4l, &engine, &clock, &endpoints) => {}
         _ = interrupt.recv() => {}

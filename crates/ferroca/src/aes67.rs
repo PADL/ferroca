@@ -21,9 +21,10 @@ pub use registry::*;
 use crate::classes::{Block, MediaTransportApplication, NetworkInterface};
 pub use crate::cm4::Stream;
 use crate::cm4::{self, FIRST_INPUT, FIRST_OUTPUT, blob, refuse, set_entry};
+pub use crate::counters::CounterSetOwner;
 use crate::types::*;
 use crate::wire::Decode;
-use crate::{AddError, Device, Object, Operation, Property};
+use crate::{AddError, Device, Operation, Property};
 use alloc::rc::{Rc, Weak};
 use alloc::string::{String, ToString};
 use alloc::{collections::BTreeMap, vec, vec::Vec};
@@ -113,16 +114,6 @@ record! {
         pub active_sdp: String,
         pub media_id_type: MediaIDType,
         pub media_id: String,
-    }
-}
-
-record! {
-    /// What a counter set's ID is made of.
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub struct CounterSetOwner {
-        pub owner_ono: ONo,
-        pub property_id: PropertyID,
-        pub endpoint_id: MediaStreamEndpointID,
     }
 }
 
@@ -274,15 +265,15 @@ pub struct Description {
     pub presentation_time_offset: TimeInterval,
 }
 
-/// By endpoint and counter: how far a device's own had got when a controller last reset it.
-type Baselines = RefCell<BTreeMap<(MediaStreamEndpointID, ID16), u64>>;
+/// By endpoint and counter: how far the device's own had got when it last said.
+type Counts = RefCell<BTreeMap<(MediaStreamEndpointID, ID16), u64>>;
 
 /// A device's AES67 streams, and the two objects that there are for them.
 #[derive(Debug, Clone)]
 pub struct Endpoints {
     pub interface: Rc<NetworkInterface>,
     pub application: Rc<Application>,
-    baselines: Rc<Baselines>,
+    last_counts: Rc<Counts>,
 }
 
 impl Endpoints {
@@ -334,10 +325,9 @@ impl Endpoints {
         let this = Self {
             interface,
             application,
-            baselines: Rc::default(),
+            last_counts: Rc::default(),
         };
         this.answer_about_offsets(description.presentation_time_offset);
-        this.reset_counters_on_request();
         Ok(this)
     }
 
@@ -418,64 +408,33 @@ impl Endpoints {
     }
 
     /// Says what an endpoint has counted since the device started: always the same kinds, and
-    /// what it cannot count left out. Controllers see how much that is since they reset it,
-    /// and are not told of changes, but ask.
+    /// what it cannot count left out. Controllers see how much that is since they reset it.
+    /// They are told of it only as the [`CounterNotifier`](crate::classes::CounterNotifier)s
+    /// that they attach have it, of which the device adds as many as it likes.
     pub fn set_counters(&self, endpoint: Endpoint, counts: &[(CounterKind, u64)]) {
         let id = endpoint.id();
         if self.status(endpoint).is_none() {
             return;
         }
-        let baselines = self.baselines.borrow();
-        let counters = counts.iter().map(|&(kind, count)| {
-            let baseline = baselines.get(&(id, kind.id)).copied().unwrap_or(0);
-            Counter {
+        let sets = &self.application.endpoint_counter_sets;
+        let mut set = sets.borrow().get(&id).cloned().unwrap_or_default();
+        let known = core::mem::take(&mut set.counters);
+        let mut last_counts = self.last_counts.borrow_mut();
+        for &(kind, count) in counts {
+            let counter = known.iter().find(|counter| counter.id == kind.id);
+            let mut counter = counter.cloned().unwrap_or_else(|| Counter {
                 id: kind.id,
-                value: count.saturating_sub(baseline),
                 role: kind.role.into(),
                 ..Default::default()
-            }
-        });
-        let sets = &self.application.endpoint_counter_sets;
-        let set = CounterSet {
-            id: blob(&CounterSetOwner {
-                owner_ono: self.application.root().ono(),
-                property_id: sets.id(),
-                endpoint_id: id,
-            }),
-            counters: counters.collect(),
-        };
-        sets.edit_quietly(|sets| sets.insert(id, set));
-    }
-
-    fn reset_counters_on_request(&self) {
-        let application = Rc::downgrade(&self.application);
-        let baselines = self.baselines.clone();
-        // zero is every endpoint, or every counter
-        self.application
-            .reset_endpoint_counter_set
-            .on_call(move |(endpoint, counter)| {
-                let is_found = application.upgrade().is_some_and(|application| {
-                    application.endpoint_counter_sets.edit_quietly(|sets| {
-                        let mut is_found = false;
-                        for (&id, set) in sets {
-                            if endpoint != 0 && endpoint != id {
-                                continue;
-                            }
-                            is_found |= counter == 0;
-                            for wanted in &mut set.counters {
-                                if counter == 0 || counter == wanted.id {
-                                    let mut baselines = baselines.borrow_mut();
-                                    *baselines.entry((id, wanted.id)).or_default() += wanted.value;
-                                    wanted.value = 0;
-                                    is_found = true;
-                                }
-                            }
-                        }
-                        is_found
-                    })
-                });
-                ready(is_found.then_some(()).ok_or(Status::ParameterOutOfRange))
             });
+            let last = last_counts.insert((id, kind.id), count).unwrap_or(0);
+            counter.value += count.saturating_sub(last);
+            set.counters.push(counter);
+        }
+        drop(last_counts);
+        if sets.borrow().get(&id) != Some(&set) {
+            sets.update(PropertyChangeType::ItemChanged, |sets| sets.insert(id, set));
+        }
     }
 
     /// The offset is fixed, whatever the stream.

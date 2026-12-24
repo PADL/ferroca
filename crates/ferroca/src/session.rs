@@ -173,12 +173,16 @@ impl Session {
             fail(ServeError::Unresponsive);
             pending::<Infallible>().await
         });
+        let count = pin!(self.device.keep_time(clock));
         let read = pin!(self.read(&mut source, clock, is_datagram));
-        match select(read, select(write, watch)).await {
+        let others = select(write, select(watch, count));
+        match select(read, others).await {
             Either::Left((result, _)) => failure.take().map_or(result, Err),
-            Either::Right((Either::Left((never, _)) | Either::Right((never, _)), _)) => {
-                match never {}
-            }
+            Either::Right((
+                Either::Left((never, _))
+                | Either::Right((Either::Left((never, _)) | Either::Right((never, _)), _)),
+                _,
+            )) => match never {},
         }
     }
 

@@ -7,7 +7,7 @@ license = "MIT"
 publish = false
 
 [dependencies]
-ferroca = { path = "../../crates/ferroca", features = ["tokio"] }
+ferroca = { path = "../../crates/ferroca", features = ["mdns", "tokio"] }
 tokio = { version = "1.40", features = ["macros", "net", "rt", "signal", "time"] }
 
 [build-dependencies]

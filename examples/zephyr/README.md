@@ -13,5 +13,8 @@ west build -d /tmp/ferroca-zephyr -t run      # ctrl-a x ends it
 ocacli -h localhost -p 65000 -c tree
 ```
 
+On a board, controllers find it by mDNS as `_oca._tcp`, under the device's name. In QEMU they do not,
+as its own network is not one that they can get to.
+
 In QEMU the network stops after some tens of connections opened and dropped within a moment.
 Zephyr's own `samples/net/sockets/echo` does the same.

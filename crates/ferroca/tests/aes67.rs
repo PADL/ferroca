@@ -4,6 +4,7 @@ mod common;
 
 use common::{Controller, run};
 use ferroca::aes67::*;
+use ferroca::classes::CounterNotifier;
 use ferroca::types::*;
 use ferroca::wire::{Decode, Encode};
 use ferroca::{Device, Status};
@@ -571,6 +572,51 @@ fn counters_are_reset() {
         for (endpoint, id) in [(INPUT, 5), (0, 9), (2, 0), (7, 0)] {
             assert_eq!(reset(&mut controller, endpoint, id).await, missing);
         }
+    });
+}
+
+#[test]
+fn a_notifier_stays_attached_as_an_endpoint_counts() {
+    run(async {
+        let (device, endpoints, _) = device();
+        const NOTIFIER: ONo = 5000;
+        let notifier = CounterNotifier::new("Notifier");
+        let notifier = device.add_at(&device.root(), NOTIFIER, notifier).unwrap();
+        let mut controller = Controller::connect(&device);
+        let count = |lost| {
+            let counts = [
+                (input_counter::FRAMES_RX, 1000 * lost),
+                (input_counter::SEQ_NUM_MISMATCH, lost),
+            ];
+            endpoints.set_counters(Endpoint::Input(0), &counts);
+        };
+        count(1);
+        let lost = input_counter::SEQ_NUM_MISMATCH.id;
+        let attached = (INPUT, lost, NOTIFIER);
+        let result: Result<(), _> = controller.call(APPLICATION, (3, 37), 3, attached).await;
+        assert_eq!(result, Ok(()));
+        notifier
+            .filter_parameters
+            .set(CounterNotifierFilterParameters {
+                count_delta: 2,
+                ..Default::default()
+            });
+        async fn last(controller: &mut Controller) -> Vec<(u16, u64)> {
+            let last: Vec<CounterUpdate> = controller.call(NOTIFIER, (3, 1), 0, ()).await.unwrap();
+            last.iter().map(|u| (u.counter_id, u.value)).collect()
+        }
+        count(2);
+        assert_eq!(last(&mut controller).await, []);
+        count(3);
+        assert_eq!(last(&mut controller).await, [(lost, 3)]);
+        // a controller's reset is not undone by what the device counts next
+        let all: Result<(), _> = controller
+            .call(APPLICATION, (3, 39), 2, (INPUT, 0u16))
+            .await;
+        assert_eq!(all, Ok(()));
+        assert_eq!(last(&mut controller).await, [(lost, 0)]);
+        count(5);
+        assert_eq!(last(&mut controller).await, [(lost, 2)]);
     });
 }
 

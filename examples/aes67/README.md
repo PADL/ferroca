@@ -42,7 +42,7 @@ On each of two machines, say `desk` and `stage`:
 target/debug/ferroca-aes67 --name stage --send-to 239.69.70.2 eth0
 ```
 
-Each is an OCA device on TCP port 65000. With [`ocacli`](https://github.com/PADL/SwiftOCA), have
+Each is an OCA device on TCP port 65000, which controllers find by mDNS as `_oca._tcp`. With [`ocacli`](https://github.com/PADL/SwiftOCA), have
 one of them send:
 
 ```sh
@@ -64,6 +64,16 @@ the SDP to give to such equipment is what the output prints when it is connected
 
 `disconnect-endpoint Input` ends it. An input whose stream stops coming has the error code 1 until it
 is back. When a device refuses something, it prints why.
+
+Rather than ask what a stream has counted, a controller can be told. This has it told of each of the
+input's interruptions, which are its counter 3, for the next minute:
+
+```sh
+ocacli -h desk -c 'cd "AES67 Streams"' -c 'attach-endpoint-counter-notifier 1 3 "/Counter Notifier"' \
+  -c 'cd "/Counter Notifier"' -c 'set-counter-filter delta=1' -c 'watch-counters 60'
+```
+
+`period=10` instead has it told every 10 seconds.
 
 Run it with no arguments for its options. The streams are 24-bit, at 48 kHz, and those sent have 1 ms
 packets. What is sent is samples that say which they are, for the test, or with `--tone`, 1 kHz.

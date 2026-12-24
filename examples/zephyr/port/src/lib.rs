@@ -9,16 +9,17 @@
 
 extern crate alloc;
 
-use alloc::{collections::BTreeMap, sync::Arc, task::Wake, vec::Vec};
+use alloc::{collections::BTreeMap, ffi::CString, sync::Arc, task::Wake, vec::Vec};
 use core::alloc::{GlobalAlloc, Layout};
 use core::cell::{Cell, RefCell};
+use core::ffi::c_char;
 use core::fmt::{self, Write as _};
 use core::future::{Future, poll_fn};
 use core::pin::pin;
 use core::sync::atomic::{AtomicBool, Ordering};
 use core::task::{Context, Poll, Waker};
 use core::time::Duration;
-use ferroca::{Clock, Datagrams};
+use ferroca::{Clock, Datagrams, Device, net};
 
 const POLLIN: i16 = 1;
 const POLLOUT: i16 = 4;
@@ -50,6 +51,34 @@ unsafe extern "C" {
     fn port_send(fd: i32, data: *const u8, len: usize, to: *const Address) -> i32;
     fn port_poll(fds: *mut PollFd, count: i32, timeout_ms: i32) -> i32;
     fn port_close(fd: i32);
+    fn port_get_mac(mac: *mut u8);
+    fn port_advertise(name: *const c_char, text: *const u8, size: usize, port: u16) -> i32;
+}
+
+/// The Ethernet address of the network's first interface.
+pub fn mac_address() -> [u8; 6] {
+    let mut mac = [0; 6];
+    // SAFETY: that is as many bytes as C writes
+    unsafe { port_get_mac(mac.as_mut_ptr()) };
+    mac
+}
+
+/// Has controllers find the device by mDNS, from now on and by the name it has now. Call this
+/// once, when it also has its model's GUID and its serial number.
+pub fn advertise(device: &Device, port: u16) -> Result<(), Error> {
+    const EINVAL: i32 = 22;
+    let name = CString::new(net::service_name(device)).map_err(|_| Error(EINVAL))?;
+    let mut text = Vec::new();
+    for (key, value) in net::service_records(device) {
+        let size = u8::try_from(key.len() + 1 + value.len()).map_err(|_| Error(EINVAL))?;
+        text.push(size);
+        text.extend_from_slice(key.as_bytes());
+        text.push(b'=');
+        text.extend_from_slice(value.as_bytes());
+    }
+    let text = text.leak();
+    // SAFETY: neither is ever freed
+    check(unsafe { port_advertise(name.into_raw(), text.as_ptr(), text.len(), port) }).map(drop)
 }
 
 struct Heap;

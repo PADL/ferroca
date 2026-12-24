@@ -2,8 +2,9 @@
 //! object tree, subscriptions, and items of a property that is a collection.
 
 use crate::classes::{
-    Agent, Block, MediaClock3, MediaTransportApplication, MediaTransportSessionAgent,
-    NetworkApplication, NetworkInterface, SubscriptionManager, Switch, TimeSource, Worker,
+    Agent, Block, CounterNotifier, CounterSetAgent, MediaClock3, MediaTransportApplication,
+    MediaTransportSessionAgent, NetworkApplication, NetworkInterface, SubscriptionManager, Switch,
+    TimeSource, Worker,
 };
 use crate::device::{Inner, SessionId, Subscriber, Subscription};
 use crate::object::{Object, Root};
@@ -64,6 +65,9 @@ pub(crate) fn answer(
             parameters,
         ));
     }
+    if let Some(answer) = counting(device, object, method, parameters) {
+        return Some(answer);
+    }
     if let (Some(application), 3) = (object.cast::<MediaTransportApplication>(), method.0) {
         return media_transport(device, application, method.1, parameters);
     }
@@ -80,6 +84,76 @@ pub(crate) fn answer(
         return subscribe(device, session, manager, method, parameters);
     }
     None
+}
+
+/// Answers what is asked of counters, wherever they are.
+fn counting(
+    device: &Inner,
+    object: &dyn Object,
+    method: (u16, u16),
+    parameters: Parameters<'_>,
+) -> Option<Answer> {
+    if object.cast::<CounterNotifier>().is_some() {
+        return (method == (3, 1)).then(|| {
+            parameters.read::<()>(0)?;
+            Reply::new(1, &device.last_update(object.root().ono()))
+        });
+    }
+    if object.cast::<MediaTransportApplication>().is_some() && method.0 == 3 {
+        let result = match method.1 {
+            37 => parameters
+                .read(3)
+                .and_then(|(of, id, ono)| device.attach_notifier(object, Some(of), id, ono)),
+            38 => parameters
+                .read(3)
+                .and_then(|(of, id, ono)| device.detach_notifier(object, Some(of), id, ono)),
+            // zero is every endpoint, or every counter
+            39 => parameters.read(2).and_then(|(wanted, id): (u32, u16)| {
+                let is_chosen = |of: Option<u32>| of.is_some_and(|of| wanted == 0 || of == wanted);
+                device.reset_counters(object, is_chosen, (id != 0).then_some(id))
+            }),
+            _ => return None,
+        };
+        return Some(result.and(DONE));
+    }
+
+    // the same methods, though numbered from elsewhere, and only the agent resets just one
+    let (set, get) = if let Some(interface) = object.cast::<NetworkInterface>() {
+        (&interface.counter_set, (2, 21))
+    } else if let Some(application) = object.cast::<NetworkApplication>() {
+        (&application.counter_set, (2, 11))
+    } else if let Some(agent) = object.cast::<CounterSetAgent>() {
+        (&agent.counter_set, (3, 3))
+    } else {
+        return None;
+    };
+    if method.0 != get.0 {
+        return None;
+    }
+    let is_own = |of: Option<u32>| of.is_none();
+    let result = match method.1.checked_sub(get.1)? {
+        0 => {
+            return Some(parameters.read(1).and_then(|id: u16| {
+                let set = set.borrow();
+                let counter = set.counters.iter().find(|counter| counter.id == id);
+                Reply::new(1, counter.ok_or(Status::ParameterOutOfRange)?)
+            }));
+        }
+        1 => parameters
+            .read(2)
+            .and_then(|(id, ono)| device.attach_notifier(object, None, id, ono)),
+        2 => parameters
+            .read(2)
+            .and_then(|(id, ono)| device.detach_notifier(object, None, id, ono)),
+        3 => parameters
+            .read(0)
+            .and_then(|()| device.reset_counters(object, is_own, None)),
+        4 if get.0 == 3 => parameters
+            .read(1)
+            .and_then(|id| device.reset_counters(object, is_own, Some(id))),
+        _ => return None,
+    };
+    Some(result.and(DONE))
 }
 
 /// An object's roles and numbers from the root block, which is left out, to itself.

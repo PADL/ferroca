@@ -26,7 +26,7 @@
 #![allow(async_fn_in_trait)] // futures here are deliberately not Send
 
 extern crate alloc;
-#[cfg(feature = "tokio")]
+#[cfg(any(feature = "mdns", feature = "tokio"))]
 extern crate std;
 
 #[macro_use]
@@ -36,6 +36,7 @@ pub mod aes67;
 mod behaviour;
 pub mod classes;
 mod cm4;
+mod counters;
 mod device;
 pub mod milan;
 pub mod net;

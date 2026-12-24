@@ -49,15 +49,24 @@ where
     Some(Rc::new(move |argument| handler(argument).boxed_local()))
 }
 
+fn encode_change(
+    property: PropertyID,
+    value: &impl Encode,
+    change: PropertyChangeType,
+) -> Option<Vec<u8>> {
+    let mut data = Vec::new();
+    // a value too long to encode cannot be sent, nor can a getter return it
+    let result = (property, value, change).encode(&mut data);
+    result.is_ok().then_some(data)
+}
+
 pub(crate) fn emit_change(
     emitter: &Emitter,
     property: PropertyID,
     value: &impl Encode,
     change: PropertyChangeType,
 ) {
-    let mut data = Vec::new();
-    // a value too long to encode cannot be sent, nor can a getter return it
-    if (property, value, change).encode(&mut data).is_ok() {
+    if let Some(data) = encode_change(property, value, change) {
         emitter.emit(Root::PROPERTY_CHANGED, Some(property), &data);
     }
 }
@@ -113,11 +122,11 @@ impl<T: Encode + Decode + Clone + PartialEq + 'static> Property<T> {
     /// Changes an item of a collection, telling subscribers how. They are sent all of it.
     pub fn update<R>(&self, change: PropertyChangeType, edit: impl FnOnce(&mut T) -> R) -> R {
         let result = edit(&mut self.value.borrow_mut());
-        emit_change(&self.emitter, self.id, &*self.value.borrow(), change);
+        self.announce(change);
         result
     }
 
-    /// Changes a collection without telling subscribers: one that the model keeps private.
+    /// Changes the value without telling anybody.
     pub(crate) fn edit_quietly<R>(&self, edit: impl FnOnce(&mut T) -> R) -> R {
         edit(&mut self.value.borrow_mut())
     }
@@ -143,7 +152,16 @@ impl<T: Encode + Decode + Clone + PartialEq + 'static> Property<T> {
 
     fn store(&self, value: T, change: PropertyChangeType) {
         self.value.replace(value);
-        emit_change(&self.emitter, self.id, &*self.value.borrow(), change);
+        self.announce(change);
+    }
+
+    fn announce(&self, change: PropertyChangeType) {
+        // let go of the value first, as counters are changed in turn
+        let data = encode_change(self.id, &*self.value.borrow(), change);
+        if let Some(data) = data {
+            let event = Root::PROPERTY_CHANGED;
+            self.emitter.emit(event, Some(self.id), &data);
+        }
     }
 
     async fn fetch(&self) -> Result<T, Status> {

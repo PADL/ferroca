@@ -9,8 +9,17 @@ use crate::wire::{Encode, Result};
 #[doc(hidden)]
 pub use alloc::vec::Vec;
 use alloc::{collections::BTreeMap, string::String};
+use core::fmt;
 
 include!("generated/types.rs");
+
+/// In hexadecimal, without the reserved byte, as DNS-SD has it.
+impl fmt::Display for ModelGUID {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut bytes = self.mfr_code.iter().chain(&self.model_code);
+        bytes.try_for_each(|byte| write!(f, "{byte:02X}"))
+    }
+}
 
 /// An object that a search of a block found. It holds, and is encoded as, only what the
 /// search's [`ActionObjectSearchResultFlags`] asked for.

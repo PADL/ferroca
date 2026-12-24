@@ -23,6 +23,7 @@ serve_tcp(&device, &TcpListener::bind("0.0.0.0:65000").await?).await?;
 - **Standard classes and datatypes** are generated from the AES70-2 2023 model.
 - **Transports:** TCP, UDP and Unix sockets on tokio. Others need only `embedded-io-async`'s
   `Read` and `Write`; the [Zephyr example](examples/zephyr) shows how.
+- **Found by mDNS**, as `_oca._tcp`, with the `mdns` feature or Zephyr's own responder.
 
 ## Try it
 
@@ -38,7 +39,7 @@ theirs, such as a gain.
 ## Status
 
 This is early work, and the API will change. Properties, locks, subscriptions (EV1 and EV2),
-blocks and searches work. So does connection management (CM4), following drafts of its
+blocks, searches and counter notifiers work. So does connection management (CM4), following drafts of its
 adaptations:
 
 - `ferroca::milan`, which the [Zephyr AVB example](examples/zephyr-avb) uses.
@@ -46,7 +47,7 @@ adaptations:
   send and receive audio.
 
 Every other method answers `NotImplemented` unless the device handles it.
-There is no TLS, WebSocket or mDNS.
+There is no TLS or WebSocket.
 
 ## The model
 

@@ -4,11 +4,11 @@
 
 extern crate alloc;
 
-use alloc::{borrow::ToOwned, boxed::Box, vec};
+use alloc::{borrow::ToOwned, boxed::Box, format, vec};
 use core::cell::Cell;
 use core::time::Duration;
 use ferroca::classes::{Block, Delay, Gain, Mute, Polarity, Switch};
-use ferroca::types::{Manufacturer, MuteState, PolarityState, Product};
+use ferroca::types::{Manufacturer, ModelGUID, MuteState, PolarityState, Product};
 use ferroca::{AddError, Clock, Config, Device, Status};
 use zephyr_port::{Reactor, Socket, println};
 
@@ -23,6 +23,15 @@ async fn hardware_request(reactor: &Reactor) -> Result<(), Status> {
 fn build(device: &Device, reactor: &'static Reactor) -> Result<(), AddError> {
     let manager = device.device_manager();
     manager.device_name.set("ferroca on Zephyr".into());
+    // whose begins with PADL's code, so a device of your own needs another
+    manager.model_guid.set(ModelGUID {
+        reserved: [0],
+        mfr_code: [0x0a, 0xe9, 0x1b],
+        model_code: [0xfe, 0, 0, 2],
+    });
+    let [a, b, c, d, e, f] = zephyr_port::mac_address();
+    let serial_number = format!("{a:02x}{b:02x}{c:02x}{d:02x}{e:02x}{f:02x}");
+    manager.serial_number.set(serial_number);
     manager.manufacturer.set(Manufacturer {
         name: "Example".into(),
         ..Default::default()
@@ -76,6 +85,9 @@ async fn serve(device: &Device, reactor: &Reactor) -> Result<(), zephyr_port::Er
     let listener = Socket::listen(reactor, PORT)?;
     let datagrams = Socket::datagram(reactor, PORT)?;
     println!("listening on port {PORT}");
+    if let Err(error) = zephyr_port::advertise(device, PORT) {
+        println!("controllers will not find this by themselves: {error}");
+    }
     let connected = Cell::new(0);
     let tcp = ferroca::net::serve_accepted(
         async || listener.accept().await,

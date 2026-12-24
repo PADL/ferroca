@@ -2,9 +2,10 @@
 
 use crate::behaviour;
 use crate::classes::{
-    Agent, Block, DeviceManager, Manager, NetworkApplication, NetworkInterface, NetworkManager,
-    Root, SubscriptionManager, Worker,
+    Agent, Block, CounterNotifier, DeviceManager, Manager, NetworkApplication, NetworkInterface,
+    NetworkManager, Root, SubscriptionManager, Worker,
 };
+use crate::counters::{self, Counting};
 use crate::object::{Emitter, Object};
 use crate::slots::Reply;
 use crate::sync::{Signal, Ticket};
@@ -13,7 +14,8 @@ use crate::types::{
     SubscriptionManagerState,
 };
 use crate::wire::{
-    Command, NotificationType, Outgoing, encode_notification1, encode_notification2, encode_pdu,
+    Command, NotificationType, Outgoing, Parameters, encode_notification1, encode_notification2,
+    encode_pdu,
 };
 use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::{rc::Rc, vec::Vec};
@@ -179,6 +181,7 @@ pub struct Inner {
     pub(crate) subscriptions: RefCell<BTreeMap<ONo, Vec<Subscription>>>,
     /// What has changed while notifications are disabled.
     pub(crate) unannounced: RefCell<BTreeSet<ONo>>,
+    pub(crate) counting: Counting,
     root: Rc<Block>,
     device_manager: Rc<DeviceManager>,
     pub(crate) subscription_manager: Rc<SubscriptionManager>,
@@ -195,6 +198,9 @@ impl Default for Device {
     }
 }
 
+/// The version of AES70 that a device says it is of, which is later than the model's.
+const AES70_2024: u16 = 4;
+
 impl Device {
     /// A device with a root block and the managers that AES70 requires.
     pub fn new() -> Self {
@@ -210,6 +216,7 @@ impl Device {
             next_session: Cell::new(1),
             subscriptions: RefCell::default(),
             unannounced: RefCell::default(),
+            counting: Counting::default(),
             root: Rc::new(Block::new("")),
             device_manager: Rc::new(DeviceManager::new("Device Manager")),
             subscription_manager: Rc::new(SubscriptionManager::new("Subscription Manager")),
@@ -220,10 +227,7 @@ impl Device {
             .subscription_manager
             .state
             .set(SubscriptionManagerState::Normal);
-        inner
-            .device_manager
-            .oca_version
-            .set(DeviceManager::CLASS.version);
+        inner.device_manager.oca_version.set(AES70_2024);
         inner.device_manager.control_enabled.set(true);
         inner.root.type_.set(1);
         inner.register(ROOT_BLOCK, inner.root.clone());
@@ -359,6 +363,7 @@ impl Device {
         }
         inner.end_subscriptions(ono);
         inner.objects.borrow_mut().remove(&ono);
+        inner.stop_counting(ono);
         object.root().emitter().attach(0, Default::default());
         true
     }
@@ -372,7 +377,12 @@ impl Inner {
     fn register(self: &Rc<Self>, ono: ONo, object: Rc<dyn Object>) {
         let emitter: &Emitter = object.root().emitter();
         emitter.attach(ono, Rc::downgrade(self));
-        self.objects.borrow_mut().insert(ono, object);
+        self.objects.borrow_mut().insert(ono, object.clone());
+        self.start_counting(&*object);
+    }
+
+    pub(crate) fn all_objects(&self) -> Vec<Rc<dyn Object>> {
+        self.objects.borrow().values().cloned().collect()
     }
 
     fn add_manager(self: &Rc<Self>, manager: Rc<dyn Object>) {
@@ -406,8 +416,7 @@ impl Inner {
             subscriptions.retain(|s| s.session != session);
             !subscriptions.is_empty()
         });
-        let objects: Vec<_> = self.objects.borrow().values().cloned().collect();
-        for object in objects {
+        for object in self.all_objects() {
             // fails for all but those it had locked
             let _ = object.root().release_lock(session);
         }
@@ -426,6 +435,16 @@ impl Inner {
 
     /// Sends an event to its subscribers.
     pub(crate) fn notify(&self, event: Event, property: Option<PropertyID>, data: &[u8]) {
+        if let Some(property) = property
+            && let Some(object) = self.object(event.emitter_ono)
+        {
+            if counters::is_private(&*object, property) {
+                return self.counters_changed(&*object);
+            }
+            if object.cast::<CounterNotifier>().is_some() {
+                self.filter_changed();
+            }
+        }
         if *self.subscription_manager.state.borrow() == SubscriptionManagerState::EventsDisabled {
             self.unannounced.borrow_mut().insert(event.emitter_ono);
             return;
@@ -511,7 +530,12 @@ impl Inner {
         {
             return answer;
         }
-        found.slot.perform(found.action, command.parameters).await
+        let instead = self.admit_counting(&*object, method, command.parameters)?;
+        let parameters = match &instead {
+            Some(data) => Parameters { count: 1, data },
+            None => command.parameters,
+        };
+        found.slot.perform(found.action, parameters).await
     }
 
     fn answer_root(

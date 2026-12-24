@@ -3,6 +3,10 @@
 #   pair.sh <build directory> [first port]
 # Their OCA ports are the first port of this machine's, 65010 unless given, and the next.
 # What each says on its console is prefixed with its number. $QEMU may say which QEMU.
+#
+# $BRIDGE may name a bridge of this machine's to join them to instead, such as br0, so that
+# they are on its network, with addresses from its DHCP server, and found there by mDNS. QEMU's
+# qemu-bridge-helper has to be allowed to do that. AVB's traffic goes there too.
 set -eu
 elf=$1/zephyr/zephyr.elf
 port=${2:-65010}
@@ -26,9 +30,15 @@ device() {
 forward() { echo "hostfwd=tcp:127.0.0.1:$1-$2:65000,hostfwd=udp:127.0.0.1:$1-$2:65000"; }
 
 # The first is also joined to QEMU's own network, by which both get to this machine. Its
-# DHCP server gives out addresses in the order they are asked for, hence the wait.
+# DHCP server gives out addresses in the order they are asked for, hence the wait. They are kept
+# from sending to anywhere else: this machine's network would hear their mDNS, and addresses that
+# it cannot get to.
+network="user,id=user,restrict=on,$(forward "$port" 10.0.2.15),$(forward $((port + 1)) 10.0.2.16)"
+if [ -n "${BRIDGE:-}" ]; then
+  network="bridge,id=user,br=$BRIDGE,helper=${BRIDGE_HELPER:-/usr/lib/qemu/qemu-bridge-helper}"
+fi
 device 1 2 -net nic,model=lan9118,macaddr=52:54:00:00:00:01,netdev=hub \
-  -netdev "user,id=user,$(forward "$port" 10.0.2.15),$(forward $((port + 1)) 10.0.2.16)" \
+  -netdev "$network" \
   -netdev hubport,id=hub,hubid=0 \
   -netdev hubport,id=hub-user,hubid=0,netdev=user \
   -netdev hubport,id=hub-link,hubid=0,netdev=link

@@ -43,6 +43,18 @@ ocacli -h localhost -p 65010 -c 'cd "Milan Sessions"' -c get-sessions
 ocacli -h localhost -p 65010 -c 'cd "Milan Sessions"' -c 'reset-session 1'
 ```
 
+Controllers find a device by mDNS, as `_oca._tcp`, but not on QEMU's own network. To
+have them on this machine's, join them to a bridge, by QEMU's `qemu-bridge-helper`:
+
+```sh
+echo "allow br0" | sudo tee -a /etc/qemu/bridge.conf
+sudo setcap cap_net_admin+ep /usr/lib/qemu/qemu-bridge-helper
+BRIDGE=br0 ./pair.sh /tmp/ferroca-avb
+```
+
+Their addresses are then from that network's DHCP server, and their port is 65000. All that they send
+goes there, AVB's traffic included.
+
 ## With a grandmaster
 
 QEMU's board has no PTP clock. Built for Linux, the device has a simulated one that starts at zero

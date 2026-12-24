@@ -4,7 +4,11 @@
 #include <errno.h>
 #include <stdint.h>
 #include <stdlib.h>
+#include <string.h>
 #include <zephyr/kernel.h>
+#include <zephyr/net/hostname.h>
+#include <zephyr/net/mdns_responder.h>
+#include <zephyr/net/net_if.h>
 #include <zephyr/net/socket.h>
 
 void ferroca_main(void);
@@ -121,6 +125,43 @@ int port_poll(struct zsock_pollfd *fds, int count, int timeout_ms)
 void port_close(int fd)
 {
 	zsock_close(fd);
+}
+
+/* Has the network's first interface's address, or zeros. */
+void port_get_mac(uint8_t mac[6])
+{
+	const struct net_linkaddr *address = net_if_get_link_addr(net_if_get_default());
+
+	memset(mac, 0, 6);
+	if (address != NULL && address->len == 6) {
+		memcpy(mac, address->addr, 6);
+	}
+}
+
+/* Has the mDNS responder answer for an OCA device. It keeps `name` and `text`. */
+int port_advertise(const char *name, const uint8_t *text, size_t text_size, uint16_t port)
+{
+#ifdef CONFIG_MDNS_RESPONDER_DNS_SD
+	static uint16_t port_in_order;
+	static struct dns_sd_rec record;
+
+	port_in_order = htons(port);
+	record = (struct dns_sd_rec){
+		.instance = name,
+		.service = "_oca",
+		.proto = "_tcp",
+		.domain = "local",
+		.text = (const char *)text,
+		.text_size = text_size,
+		.port = &port_in_order,
+	};
+	/* Zephyr says that a service is at the host of the same name, so that has to be this */
+	int result = net_hostname_set(name, strlen(name));
+
+	return result < 0 ? result : mdns_responder_set_ext_records(&record, 1);
+#else
+	return -ENOTSUP;
+#endif
 }
 
 int main(void)

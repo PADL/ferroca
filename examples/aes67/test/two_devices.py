@@ -13,7 +13,7 @@ import array, os, re, signal, socket, struct, subprocess, sys, tempfile, threadi
 
 RATE, CHANNELS = 48000, 2
 LINK_OFFSET = 20  # ms: generous, as the machine may be busy
-STREAMS, REGISTRY, PTP = 4097, 4098, 4099
+STREAMS, REGISTRY, PTP, NOTIFIER = 4097, 4098, 4099, 4101
 INPUT, OUTPUT = 1, 1001
 SET_READY, CONNECT, CONNECT_AND_START, DISCONNECT, STOP_AND_DISCONNECT, START, STOP = range(1, 8)
 NOT_READY, READY, CONNECTED, RUNNING = range(1, 5)
@@ -89,7 +89,7 @@ class Controller:
     def __init__(self, address):
         self.socket = socket.create_connection((address, 65000), 5)
         self.unread = b""
-        self.told = []
+        self.told = {STREAMS: [], NOTIFIER: []}  # by whom, and not yet looked at
 
     def receive(self):
         """One message. If this times out, what has come of it is kept."""
@@ -104,7 +104,9 @@ class Controller:
             self.unread += more
         data, self.unread = self.unread[10:1 + size], self.unread[1 + size:]
         if kind == 5:
-            self.told.append(data)
+            # its size, whose it is, which event, and how it is sent
+            _, emitter, _, _ = struct.unpack_from(">IIIB", data)
+            self.told[emitter].append(data[4 + 4 + 4 + 1:])
         return kind, data
 
     def call(self, target, method, count, parameters=b""):
@@ -117,21 +119,34 @@ class Controller:
                 return data[8], Reader(data[10:])
 
     def subscribe(self):
-        """To changes of the streams' properties."""
-        check("it can be subscribed to",
-              self.call(4, (3, 8), 3, struct.pack(">IHHBH", STREAMS, 1, 1, 1, 0))[0] == OK)
+        """To changes of the streams' properties, and to what is counted."""
+        for emitter, level in (STREAMS, 1), (NOTIFIER, 3):
+            check(f"{emitter} can be subscribed to",
+                  self.call(4, (3, 8), 3, struct.pack(">IHHBH", emitter, level, 1, 1, 0))[0] == OK)
 
     def wait_until_told(self, is_so, seconds=3):
         """Whether a change of the endpoints' states is told of that `is_so`."""
+        def is_told(reader):
+            if reader.take("HH") != (3, 11):
+                return False
+            return is_so({reader.take("I"): reader.take("BH") for _ in range(reader.take("H"))})
+        return self.wait_until(STREAMS, is_told, seconds)
+
+    def wait_until_counted(self, counter, value, seconds=3):
+        """Whether the notifier tells of just that."""
+        def is_told(reader):
+            if reader.take("H") != 1:
+                return False
+            reader.blob()  # which set it is in
+            return reader.take("HQ") == (counter, value)
+        return self.wait_until(NOTIFIER, is_told, seconds)
+
+    def wait_until(self, emitter, is_told, seconds):
         until = time.monotonic() + seconds
         while time.monotonic() < until:
-            while self.told:
-                # sizes, whose, which event and property, then a map of states and errors
-                reader = Reader(self.told.pop(0)[4 + 4 + 4 + 1:])
-                if reader.take("HH") == (3, 11):
-                    states = {reader.take("I"): reader.take("BH") for _ in range(reader.take("H"))}
-                    if is_so(states):
-                        return True
+            while self.told[emitter]:
+                if is_told(Reader(self.told[emitter].pop(0))):
+                    return True
             self.socket.settimeout(max(0.01, until - time.monotonic()))
             try:
                 self.receive()
@@ -214,6 +229,12 @@ class Device:
         status = self.controller.call(PTP, (3, 10), 0)[1].take("B")
         return status, self.controller.call(PTP, (3, 4), 0)[1].blob().decode()
 
+    def attach(self, counter):
+        """Has the notifier tell of each count of one of the input's counters."""
+        filter = struct.pack(">QBfQ", 0, 0, 0, 1)
+        return self.controller.call(NOTIFIER, (3, 3), 1, filter)[0] == OK and self.controller.call(
+            STREAMS, (3, 37), 3, struct.pack(">IHI", INPUT, counter, NOTIFIER))[0] == OK
+
     def counters(self, endpoint=INPUT):
         reader = self.controller.call(STREAMS, (3, 35), 1, struct.pack(">I", endpoint))[1]
         reader.blob()
@@ -222,7 +243,8 @@ class Device:
             counter, value, _ = reader.take("HQQ")
             counters[counter] = value
             reader.blob()
-            assert reader.take("H") == 0  # notifiers
+            for _ in range(reader.take("H")):
+                reader.take("I")  # its notifiers
         return counters
 
     def is_in(self, group):
@@ -262,6 +284,23 @@ def soon(is_so, seconds=3):
     return True
 
 
+def found_by_mdns():
+    """Whichever of the two answer for their service on the cable."""
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as browser:
+        browser.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_IF, socket.inet_aton("192.0.2.1"))
+        browser.settimeout(0.5)
+        question = b"\4_oca\4_tcp\5local\0" + struct.pack(">HH", 12, 1)
+        browser.sendto(struct.pack(">6H", 0, 0, 1, 0, 0, 0) + question, ("224.0.0.251", 5353))
+        found = set()
+        try:
+            while True:
+                answer, (address, _) = browser.recvfrom(9000)
+                found |= {name for name, host in (("desk", "192.0.2.1"), ("stage", "192.0.2.2"))
+                          if host == address and bytes([len(name)]) + name.encode() in answer}
+        except TimeoutError:
+            return found
+
+
 def main(program):
     with tempfile.TemporaryDirectory() as folder:
         other = subprocess.Popen(["unshare", "-n", "sleep", "infinity"])
@@ -282,6 +321,7 @@ def run(one, two):
     check("it plays the link offset behind the time", 0 <= behind - LINK_OFFSET * 48 < 50 * 48, behind)
     for device in (one, two):
         device.connect()
+    check("each is found by mDNS", soon(lambda: found_by_mdns() == {"desk", "stage"}, 10), found_by_mdns())
     one.controller.subscribe()
     check("an input is not ready, and an output is", (one.state(INPUT)[0], one.state(OUTPUT)[0]) == (NOT_READY, READY))
     check("an input with no SDP is refused", one.apply(INPUT, CONNECT) == INVALID_REQUEST)
@@ -352,12 +392,14 @@ def run(one, two):
     one.do(INPUT, START)
     time.sleep(1)
 
-    one.controller.told.clear()
+    check("a notifier can be attached to a counter", one.attach(INTERRUPTED))
+    one.controller.told[STREAMS].clear()
     two.do(OUTPUT, STOP)
     check("controllers are told that the stream was interrupted",
           one.controller.wait_until_told(lambda states: states[INPUT] == (RUNNING, 1)))
     time.sleep(1.3)
     counters = one.counters()
+    check("and so does the notifier", one.controller.wait_until_counted(INTERRUPTED, 1))
     check("and it is counted", counters[INTERRUPTED] == 1 and counters[UNLOCKED] == 1, counters)
     two.do(OUTPUT, START)
     check("and that it is back", one.controller.wait_until_told(lambda states: states[INPUT] == (RUNNING, 0)))

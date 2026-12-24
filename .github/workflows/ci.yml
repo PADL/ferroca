@@ -20,9 +20,9 @@ jobs:
         run: '! git ls-files | grep -iE "\.(xmi|eap)$"'
       - run: rustup toolchain install stable --profile minimal --component clippy,rustfmt && rustup default stable
       - run: cargo fmt --all --check
-      - run: cargo clippy --workspace --all-targets --features ferroca/tokio
-      - run: cargo test --workspace --features ferroca/tokio
-      - run: cargo doc -p ferroca --no-deps --features tokio
+      - run: cargo clippy --workspace --all-targets --features ferroca/mdns,ferroca/tokio
+      - run: cargo test --workspace --features ferroca/mdns,ferroca/tokio
+      - run: cargo doc -p ferroca --no-deps --features mdns,tokio
         env:
           RUSTDOCFLAGS: -D warnings
 
@@ -37,3 +37,36 @@ jobs:
         working-directory: examples/zephyr/rust
       - run: cargo build --release --target thumbv7m-none-eabi
         working-directory: examples/zephyr-avb/rust
+
+  # two of the devices, that send each other audio
+  aes67:
+    runs-on: ubuntu-26.04 # for its GCC
+    env:
+      CXX: g++-15
+      STATUSBAR_DIR: ${{ github.workspace }}/statusbar
+    steps:
+      - uses: actions/checkout@v4
+      # the versions that the example's README.md has
+      - uses: actions/checkout@v4
+        with:
+          repository: PADL/statusbar-aes67
+          ref: c97fcbbf3d04afb47aaf20a78afeca844a8686ca
+          path: statusbar/aes67
+      - uses: actions/checkout@v4
+        with:
+          repository: PADL/statusbar-core
+          ref: 3b17831671ba1dbcb0b5a85c88ff79a2a93a0ea3
+          path: statusbar/core
+      - run: rustup toolchain install stable --profile minimal --component clippy,rustfmt && rustup default stable
+      - run: cargo fmt --check
+        working-directory: examples/aes67
+      - run: cargo clippy --all-targets
+        working-directory: examples/aes67
+      - run: cargo test
+        working-directory: examples/aes67
+      - run: cargo build --release
+        working-directory: examples/aes67
+      # Ubuntu does not otherwise let an ordinary user have a network namespace
+      - run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - run: unshare -rn test/two_devices.py target/release/ferroca-aes67
+        working-directory: examples/aes67

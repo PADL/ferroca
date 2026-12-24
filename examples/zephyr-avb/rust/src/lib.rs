@@ -11,7 +11,7 @@ use avb::{Avb, Refused, Time};
 use core::cell::Cell;
 use core::time::Duration;
 use ferroca::milan::{Binding, Description, Entity, Listener, Stream, StreamID, aaf};
-use ferroca::types::{Manufacturer, ONo, Product};
+use ferroca::types::{Manufacturer, ModelGUID, ONo, Product};
 use ferroca::{Clock, Config, Device, Status};
 use zephyr_port::{Reactor, Socket, println};
 
@@ -111,6 +111,9 @@ async fn serve(device: &Device, reactor: &Reactor) -> Result<(), zephyr_port::Er
     let listener = Socket::listen(reactor, PORT)?;
     let datagrams = Socket::datagram(reactor, PORT)?;
     println!("listening on port {PORT}");
+    if let Err(error) = zephyr_port::advertise(device, PORT) {
+        println!("controllers will not find this by themselves: {error}");
+    }
     let tcp = ferroca::net::serve_accepted(
         async || listener.accept().await,
         async |socket: Socket<'_>| {
@@ -123,12 +126,19 @@ async fn serve(device: &Device, reactor: &Reactor) -> Result<(), zephyr_port::Er
 
 fn run(reactor: &'static Reactor) -> Result<(), zephyr_port::Error> {
     let avb: &'static Avb = Box::leak(Box::new(Avb::new(reactor)?));
-    let name = format!("ferroca {:02x}", avb.mac[5]);
+    let name = format!("ferroca-{:02x}", avb.mac[5]);
     println!("{name}: entity {:016x}", avb.entity);
 
     let device = Device::with_config(Config::small());
     let manager = device.device_manager();
     manager.device_name.set(name.clone());
+    // whose begins with PADL's code, so a device of your own needs another
+    manager.model_guid.set(ModelGUID {
+        reserved: [0],
+        mfr_code: [0x0a, 0xe9, 0x1b],
+        model_code: [0xfe, 0, 0, 3],
+    });
+    manager.serial_number.set(format!("{:016x}", avb.entity));
     manager.manufacturer.set(Manufacturer {
         name: "Example".into(),
         ..Default::default()
