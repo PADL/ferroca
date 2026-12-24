@@ -114,17 +114,14 @@ class AudioThread
     std::function<void()> tick_;
 };
 
-/// Plays frames, a millisecond of them at a time.
+/// Plays frames: see `player_write`.
 class Player
 {
   public:
     static auto open(char const* name, uint16_t channels) -> StatusValue<std::unique_ptr<Player>>;
-    explicit Player(uint16_t channels);
     [[nodiscard]] auto write(std::span<Sample const> frame) noexcept -> bool;
-
-  private:
-    std::vector<Sample> samples_;
-    size_t count_{0};
+    /// All that there is by now has been written.
+    void end_tick() noexcept;
 };
 
 }  // namespace platform

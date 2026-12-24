@@ -1,0 +1,16 @@
+if(CONFIG_AUDIO_CODEC_SGTL5000)
+  zephyr_library_named(ferroca_sgtl5000)
+  zephyr_library_sources(drivers/sgtl5000.c)
+endif()
+
+if(CONFIG_FERROCA_SOUND)
+  zephyr_include_directories(sound)
+  zephyr_library_named(ferroca_sound)
+  zephyr_library_sources(sound/sound.c sound/rate.c sound/media_clock.c)
+endif()
+
+if(CONFIG_FERROCA_SIMULATED_BOARD)
+  zephyr_include_directories(test/simulated)
+  zephyr_library_named(ferroca_simulated_board)
+  zephyr_library_sources(test/simulated/codec.c test/simulated/i2s.c test/simulated/button.c)
+endif()

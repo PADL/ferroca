@@ -1,0 +1,43 @@
+/* SPDX-License-Identifier: MIT */
+
+/* The gigabit port, in place of the 100 Mb/s one. */
+
+&enet {
+	status = "disabled";
+};
+
+&enet_mac {
+	status = "disabled";
+};
+
+&enet_mdio {
+	status = "disabled";
+};
+
+&enet_phy {
+	status = "disabled";
+};
+
+&enet_ptp_clock {
+	status = "disabled";
+};
+
+&enet1g {
+	status = "okay";
+};
+
+&enet1g_mac {
+	status = "okay";
+};
+
+&enet1g_mdio {
+	status = "okay";
+};
+
+&enet1g_phy {
+	status = "okay";
+};
+
+&enet1g_ptp_clock {
+	status = "okay";
+};

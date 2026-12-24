@@ -233,8 +233,12 @@ __weak void player_open(const char *name)
 	ARG_UNUSED(name);
 }
 
-__weak void player_write(const int32_t *samples, size_t count)
+__weak void player_write(const int32_t *samples, size_t channels)
 {
 	ARG_UNUSED(samples);
-	ARG_UNUSED(count);
+	ARG_UNUSED(channels);
+}
+
+__weak void player_tick(void)
+{
 }

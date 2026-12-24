@@ -1,0 +1,76 @@
+/* SPDX-License-Identifier: MIT */
+
+#include "media_clock.h"
+
+#include <math.h>
+
+#define SECOND 1000000000ULL
+
+/* How much of what is unexpected about a timestamp is believed: of when it is, and of how fast the
+ * clock is, which are such that this is critically damped. At Milan's 500 a second it follows what
+ * is slower than 2 Hz, of which rate.c lets the codec hear what is slower than 0.1 Hz. */
+#define TIME_GAIN 0.02
+#define RATE_GAIN (TIME_GAIN * TIME_GAIN / 4)
+/* In samples. After more than this, which of them a timestamp is for would be a guess. */
+#define MOST_LOST 10000
+
+static uint64_t ptp_index(uint32_t rate, uint64_t time)
+{
+	return time / SECOND * rate + time % SECOND * rate / SECOND;
+}
+
+void media_clock_follow_ptp(struct media_clock *clock, uint32_t rate)
+{
+	*clock = (struct media_clock){.rate = rate};
+}
+
+static bool begin(struct media_clock *clock, uint64_t timestamp)
+{
+	clock->index = ptp_index(clock->rate, timestamp);
+	clock->time = timestamp;
+	clock->fraction = 0;
+	clock->period = (double)SECOND / clock->rate;
+	return false;
+}
+
+bool media_clock_follow_crf(struct media_clock *clock, uint64_t timestamp, uint32_t interval)
+{
+	const double since = (double)(int64_t)(timestamp - clock->time) - clock->fraction;
+	const double expected = clock->period * interval;
+	const double count = clock->period == 0 ? 0 : round(since / expected);
+
+	if (clock->period != 0 && fabs(since) < clock->period / 2) {
+		return true; /* the last one again */
+	}
+	if (count < 1 || count * interval > MOST_LOST) {
+		return begin(clock, timestamp);
+	}
+	const double error = since - count * expected;
+
+	if (fabs(error) > clock->period / 2) {
+		return begin(clock, timestamp);
+	}
+	/* so that `fraction` stays small, whole nanoseconds go to `time` */
+	const double on = clock->fraction + count * expected + error * TIME_GAIN;
+
+	clock->index += (uint64_t)count * interval;
+	clock->time += (uint64_t)on;
+	clock->fraction = on - (uint64_t)on;
+	clock->period += error * RATE_GAIN / (count * interval);
+	return true;
+}
+
+uint64_t media_clock_at(const struct media_clock *clock, uint64_t time)
+{
+	if (clock->period == 0) {
+		return ptp_index(clock->rate, time);
+	}
+	const double since = (double)(int64_t)(time - clock->time) - clock->fraction;
+
+	return clock->index + (int64_t)floor(since / clock->period);
+}
+
+uint64_t media_clock_age(const struct media_clock *clock, uint64_t time)
+{
+	return clock->period == 0 || time < clock->time ? 0 : time - clock->time;
+}

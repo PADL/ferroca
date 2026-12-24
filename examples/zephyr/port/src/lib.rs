@@ -9,6 +9,10 @@
 
 extern crate alloc;
 
+mod controls;
+
+pub use controls::{Board, Controls};
+
 use alloc::{collections::BTreeMap, ffi::CString, sync::Arc, task::Wake, vec::Vec};
 use core::alloc::{GlobalAlloc, Layout};
 use core::cell::{Cell, RefCell};

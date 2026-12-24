@@ -1,0 +1,37 @@
+/* SPDX-License-Identifier: MIT */
+
+/* A MaaXBoard RT, as far as the examples can tell, for native_sim: a codec that is only registers,
+ * an I2S that plays in the time that it would take, and an LED that shines on a button. */
+
+#include <zephyr/dt-bindings/gpio/gpio.h>
+
+/* the simulator's own, which only pretends */
+/delete-node/ &audio_codec;
+
+/ {
+	aliases {
+		i2s-codec-tx = &i2s;
+		sw0 = &button;
+	};
+
+	i2s: i2s {
+		compatible = "ferroca,test-i2s";
+	};
+
+	keys {
+		compatible = "gpio-keys";
+
+		button: button {
+			gpios = <&gpio0 1 (GPIO_ACTIVE_LOW | GPIO_PULL_UP)>;
+		};
+	};
+};
+
+&i2c0 {
+	status = "okay";
+
+	audio_codec: sgtl5000@a {
+		compatible = "nxp,sgtl5000";
+		reg = <0xa>;
+	};
+};

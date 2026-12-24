@@ -1,0 +1,22 @@
+/* What is played goes to a file in this folder that is named after the device, such as
+ * ferroca-aes67-01.raw, if there is one. */
+
+#include "system.h"
+
+#include <nsi_host_trampolines.h>
+
+static int fd = -1;
+
+void player_open(const char *name)
+{
+	const int for_writing = 1;
+
+	fd = nsi_host_open(name, for_writing);
+}
+
+void player_write(const int32_t *samples, size_t channels)
+{
+	if (fd >= 0) {
+		(void)nsi_host_write(fd, samples, channels * sizeof(*samples));
+	}
+}

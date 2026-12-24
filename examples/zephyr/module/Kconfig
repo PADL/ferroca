@@ -1,0 +1,34 @@
+config AUDIO_CODEC_SGTL5000
+	bool "NXP SGTL5000 codec"
+	default y
+	depends on AUDIO_CODEC && DT_HAS_NXP_SGTL5000_ENABLED
+	select I2C
+
+config FERROCA_SOUND
+	bool "Sound for the examples, through an SGTL5000"
+	default y
+	depends on $(dt_alias_enabled,i2s-codec-tx) && DT_HAS_NXP_SGTL5000_ENABLED
+	select AUDIO
+	select AUDIO_CODEC
+	select I2S
+	select NOCACHE_MEMORY if ARCH_HAS_NOCACHE_MEMORY_SUPPORT && DCACHE
+	help
+	  See sound/sound.h.
+
+if FERROCA_SOUND
+
+# as many as sound.c has
+config I2S_TX_BLOCK_COUNT
+	int
+	default 10
+
+endif
+
+# which the Rust library is then built for
+configdefault FPU
+	default y if CPU_CORTEX_M
+
+config FERROCA_SIMULATED_BOARD
+	bool "What test/simulated/board.overlay has"
+	default y
+	depends on DT_HAS_FERROCA_TEST_I2S_ENABLED

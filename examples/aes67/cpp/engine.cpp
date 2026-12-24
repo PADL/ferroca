@@ -545,6 +545,9 @@ struct engine
                 ++received_.unrecorded;
             }
         }
+        if (player_) {
+            player_->end_tick();
+        }
     }
 
     static constexpr char const* ANNOUNCED = "output";

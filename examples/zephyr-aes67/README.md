@@ -5,8 +5,9 @@ An AES67 device with one stream input and one output, of two channels each, conn
 microcontroller: the engine, the OCA objects and the statusbar AES67 stack are the same, and
 `src/platform.cpp` and `src/system.c` have what those need of Zephyr.
 
-**It has no sound yet.** It sends samples that say which they are, and what it plays goes nowhere.
-It has only run in simulation, not on a board.
+It sends samples that say which they are. What it receives it plays, on a board with a codec that
+[the examples' module](../zephyr/module/README.md) has a driver for, which is the MaaXBoard RT.
+There it also has a gain, a mute and meters. **It has only run in simulation, not on a board.**
 
 ## Building
 
@@ -15,8 +16,9 @@ It has only run in simulation, not on a board.
     export STATUSBAR_DIR=...
     west build -b nucleo_h753zi examples/zephyr-aes67
 
-or `-b mimxrt1170_evk/mimxrt1176/cm7`. Any board needs an Ethernet driver with a PTP clock, as the
-stack has no other way of timing packets, and about 350 KB of RAM. QEMU's boards have no such clock.
+or `-b maaxboard_rt/mimxrt1176/cm7`, or `-b mimxrt1170_evk/mimxrt1176/cm7`, which has no sound. Any
+board needs an Ethernet driver with a PTP clock, as the stack has no other way of timing packets,
+and about 350 KB of RAM. QEMU's boards have no such clock.
 
 It asks for an address by DHCP, and then controllers find it by mDNS. Its output goes to
 239.69.x.y, the last two bytes of its Ethernet address, until a controller says otherwise.

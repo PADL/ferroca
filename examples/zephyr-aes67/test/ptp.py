@@ -44,7 +44,7 @@ def main(folder):
         grandmaster.is_silent = True
         check("it says when there is none", soon(lambda: ptp(controller) == (UNSYNCHRONIZED, ""), 15), ptp(controller))
     finally:
-        device.process.terminate()
+        device.stop()
     print(f"{two_devices.failures} failed" if two_devices.failures else "all passed")
     return two_devices.failures != 0
 

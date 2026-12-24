@@ -2,7 +2,8 @@
 
 A mixer channel (gain, mute, polarity, delay, source) on TCP and UDP port 65000. `rust/src/lib.rs` is
 the device. `port/` is what it needs of Zephyr, for any device: `port.c` wraps the parts that
-Rust cannot call, and the crate beside it is the executor, sockets and clock.
+Rust cannot call, and the crate beside it is the executor, sockets and clock. `module/` is a board, sound, and controls
+for them, which the AES67 and Milan examples use: see [its README](module/README.md).
 
 In QEMU, which needs no board and no privileges:
 

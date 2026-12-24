@@ -1,0 +1,1 @@
+source "boards/nxp/common/mpu/Kconfig"

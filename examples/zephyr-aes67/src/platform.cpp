@@ -20,7 +20,6 @@ using statusbar::ip::IPv4Address;
 constexpr size_t MAX_DATAGRAM = 1500;
 /// How many datagrams a receiver is given at once. It asks again until there are no more.
 constexpr size_t BATCH = 2;
-constexpr size_t FRAMES_PER_WRITE = 48;
 /// How many others' sessions are remembered. There may be more on the network than fit here.
 constexpr size_t MOST_SESSIONS = 32;
 
@@ -361,25 +360,21 @@ AudioThread::~AudioThread()
     audio_stop();
 }
 
-auto Player::open(char const* const name, uint16_t const channels) -> StatusValue<std::unique_ptr<Player>>
+auto Player::open(char const* const name, uint16_t /*channels*/) -> StatusValue<std::unique_ptr<Player>>
 {
     player_open(name);
-    return std::make_unique<Player>(channels);
+    return std::make_unique<Player>();
 }
-
-Player::Player(uint16_t const channels)
-    : samples_(FRAMES_PER_WRITE * channels)
-{}
 
 auto Player::write(std::span<Sample const> const frame) noexcept -> bool
 {
-    std::ranges::copy(frame, samples_.begin() + static_cast<std::ptrdiff_t>(count_));
-    count_ += frame.size();
-    if (count_ == samples_.size()) {
-        player_write(samples_.data(), count_);
-        count_ = 0;
-    }
+    player_write(frame.data(), frame.size());
     return true;
+}
+
+void Player::end_tick() noexcept
+{
+    player_tick();
 }
 
 }  // namespace platform

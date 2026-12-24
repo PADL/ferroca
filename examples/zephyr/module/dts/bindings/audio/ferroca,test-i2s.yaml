@@ -1,0 +1,5 @@
+description: An I2S that keeps what it is given to play
+
+compatible: "ferroca,test-i2s"
+
+include: base.yaml

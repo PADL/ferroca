@@ -15,7 +15,7 @@ jobs:
   test:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: No copy of the model
         run: '! git ls-files | grep -iE "\.(xmi|eap)$"'
       - run: rustup toolchain install stable --profile minimal --component clippy,rustfmt && rustup default stable
@@ -30,13 +30,15 @@ jobs:
   embedded:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - run: rustup toolchain install 1.88 --profile minimal --target thumbv7m-none-eabi,thumbv7em-none-eabihf && rustup default 1.88
       - run: cargo build -p ferroca --target thumbv7m-none-eabi --target thumbv7em-none-eabihf
       - run: cargo build --release --target thumbv7m-none-eabi
         working-directory: examples/zephyr/rust
       - run: cargo build --release --target thumbv7m-none-eabi
         working-directory: examples/zephyr-avb/rust
+      - run: cc -Wall -Wextra -Werror -fsanitize=address,undefined -I../sound clocks.c ../sound/rate.c ../sound/media_clock.c -lm -o /tmp/clocks && /tmp/clocks
+        working-directory: examples/zephyr/module/test
 
   # two of the devices, that send each other audio
   aes67:
@@ -45,14 +47,14 @@ jobs:
       CXX: g++-15
       STATUSBAR_DIR: ${{ github.workspace }}/statusbar
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       # the versions that the example's README.md has
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           repository: PADL/statusbar-aes67
           ref: c97fcbbf3d04afb47aaf20a78afeca844a8686ca
           path: statusbar/aes67
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           repository: PADL/statusbar-core
           ref: 3b17831671ba1dbcb0b5a85c88ff79a2a93a0ea3

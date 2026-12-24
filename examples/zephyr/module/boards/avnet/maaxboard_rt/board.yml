@@ -1,0 +1,6 @@
+board:
+  name: maaxboard_rt
+  full_name: MaaXBoard RT
+  vendor: avnet
+  socs:
+    - name: mimxrt1176

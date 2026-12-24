@@ -1,5 +1,5 @@
 # Builds the Rust library in ${CMAKE_CURRENT_SOURCE_DIR}/rust, whose crate is called `crate`,
-# and links it and port.c into the application.
+# and links it, port.c and controls.c into the application.
 function(ferroca_application crate)
   if(CONFIG_CPU_CORTEX_M3)
     set(target thumbv7m-none-eabi)
@@ -25,6 +25,8 @@ function(ferroca_application crate)
   set_target_properties(rust_library PROPERTIES IMPORTED_LOCATION ${library})
   add_dependencies(rust_library rust_build)
 
-  target_sources(app PRIVATE ${CMAKE_CURRENT_FUNCTION_LIST_DIR}/port.c)
+  target_sources(app PRIVATE
+    ${CMAKE_CURRENT_FUNCTION_LIST_DIR}/controls.c
+    ${CMAKE_CURRENT_FUNCTION_LIST_DIR}/port.c)
   target_link_libraries(app PRIVATE rust_library)
 endfunction()

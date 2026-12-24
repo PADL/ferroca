@@ -16,6 +16,7 @@ from two_devices import (CONNECT_AND_START, EARLY, GAPS, INPUT, LATE, NOT_READY,
                          RUNNING, STOP_AND_DISCONNECT, SYNCHRONIZED, Controller, check, soon)
 
 FIRST, SECOND = b"\x00\x1d\xc1\xff\xfe\x12\x34\x56", b"\x00\x1d\xc1\xff\xfe\x65\x43\x21"
+CLOCK = "ptp=IEEE1588-2008:00-1D-C1-FF-FE-12-34-56:0"  # of the first
 CHANNELS = 2
 
 
@@ -85,29 +86,37 @@ def is_unbroken(device, seconds, start=0):
     check(f"what device {device.number} played was unbroken", is_so, runs[:20])
 
 
+def check_follows(device, clock):
+    check(f"device {device.number} follows {clock[-10:-2]}", soon(lambda: device.ptp() == (SYNCHRONIZED, clock), 30), device.ptp())
+
+
+def connect(device, other):
+    """Has the first play what the second sends."""
+    check(f"device {device.number} hears of the other", soon(lambda: other.name in device.sources(), 5), device.sources())
+    check("and accepts its stream", device.configure(INPUT, device.sources()[other.name]) == OK)
+    device.do(INPUT, CONNECT_AND_START)
+    check("which runs", device.state(INPUT)[0] == RUNNING, device.state(INPUT))
+
+
 def main(folder):
     program = os.path.abspath(os.path.join(folder, "zephyr/zephyr.exe"))
     network.start()
     grandmaster = network.Grandmaster(FIRST)
-    os.chdir(tempfile.mkdtemp(prefix="ferroca-"))
+    folder = tempfile.TemporaryDirectory(prefix="ferroca-")  # until this ends
+    os.chdir(folder.name)
     one, two = devices = [Device(number, program) for number in (1, 2)]
     try:
         for device in devices:
-            if not soon(lambda: any("listening" in line for line in device.log), 15):
-                raise SystemExit(f"device {device.number} does not listen")
+            device.wait_until_listening()
             device.connect()
-        clock = "ptp=IEEE1588-2008:00-1D-C1-FF-FE-12-34-56:0"
         for device in devices:
-            check(f"device {device.number} follows the grandmaster", soon(lambda: device.ptp() == (SYNCHRONIZED, clock), 30), device.ptp())
+            check_follows(device, CLOCK)
         time.sleep(1)
         for device in devices:
             device.do(OUTPUT, CONNECT_AND_START)
-            check("its SDP names the grandmaster", f"ts-refclk:{clock}" in device.sdp(), device.sdp())
+            check("its SDP names the grandmaster", f"ts-refclk:{CLOCK}" in device.sdp(), device.sdp())
         for device, other in (one, two), (two, one):
-            check(f"device {device.number} hears of the other", soon(lambda: other.name in device.sources(), 5), device.sources())
-            check("and accepts its stream", device.configure(INPUT, device.sources()[other.name]) == OK)
-            device.do(INPUT, CONNECT_AND_START)
-            check("which runs", device.state(INPUT)[0] == RUNNING, device.state(INPUT))
+            connect(device, other)
         for device in devices:
             delays, missing = packets(device.group, grandmaster)
             print(f"     device {device.number} sends each packet {min(delays):.2f} to {max(delays):.2f} ms after its time")
@@ -121,9 +130,9 @@ def main(folder):
 
         # the engine starts again at the new time
         grandmaster.ahead, grandmaster.identity = 3600 * 10**9 + 150 * 10**6, SECOND  # by SENT_EVERY's multiple
-        clock = clock.replace("12-34-56", "65-43-21")
+        clock = CLOCK.replace("12-34-56", "65-43-21")
         for device in devices:
-            check(f"device {device.number} follows another", soon(lambda: device.ptp() == (SYNCHRONIZED, clock), 30), device.ptp())
+            check_follows(device, clock)
             check("and its SDP says so", soon(lambda: f"ts-refclk:{clock}" in device.sdp()), device.sdp())
         time.sleep(1)
         before = [device.counters() for device in devices]
@@ -137,6 +146,16 @@ def main(folder):
             delays, _ = packets(device.group, grandmaster)
             check("and sends in time", 0.9 < min(delays) and max(delays) < 4, (min(delays), max(delays)))
 
+        # more than there are buffers for, while streams go on: see CLONE_TIMEOUT in prj.conf
+        everyone = network.multicast(9875, "239.255.255.255")
+        for _ in range(400):
+            everyone.sendto(bytes(300), ("239.255.255.255", 9875))
+        time.sleep(1)
+        received = [device.counters()[RECEIVED] for device in devices]
+        for device, count in zip(devices, received):
+            check(f"device {device.number} gets over a burst", soon(lambda: device.counters()[RECEIVED] > count + 1000), device.counters())
+            check_follows(device, clock)
+
         one.do(OUTPUT, STOP_AND_DISCONNECT)
         check("the other device hears that a stream has gone", soon(lambda: one.name not in two.sources()), two.sources())
         check("no SDP forgets the stream", two.configure(INPUT, "") == OK and two.state(INPUT)[0] == NOT_READY)
@@ -146,7 +165,7 @@ def main(folder):
         check("a stream can be connected again and again", soon(lambda: one.counters()[RECEIVED] > received + 500))
     finally:
         for device in devices:
-            device.process.terminate()
+            device.stop()
     print(f"{two_devices.failures} failed" if two_devices.failures else "all passed")
     return two_devices.failures != 0
 

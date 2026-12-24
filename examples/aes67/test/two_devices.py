@@ -129,9 +129,10 @@ class Controller:
             if kind == 3:
                 return data[8], Reader(data[10:])
 
-    def subscribe(self):
-        """To changes of the streams' properties, and to what is counted."""
-        for emitter, level in (STREAMS, 1), (NOTIFIER, 3):
+    def subscribe(self, events=((STREAMS, 1), (NOTIFIER, 3))):
+        """To changes of the streams' properties, and to what is counted, or to other objects' events."""
+        for emitter, level in events:
+            self.told[emitter] = []
             check(f"{emitter} can be subscribed to",
                   self.call(4, (3, 8), 3, struct.pack(">IHHBH", emitter, level, 1, 1, 0))[0] == OK)
 

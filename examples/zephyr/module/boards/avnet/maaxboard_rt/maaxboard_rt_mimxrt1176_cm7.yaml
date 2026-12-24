@@ -1,0 +1,18 @@
+identifier: maaxboard_rt/mimxrt1176/cm7
+name: Avnet MaaXBoard RT (CM7)
+type: mcu
+arch: arm
+toolchain:
+  - zephyr
+  - gnuarmemb
+ram: 32768
+flash: 32768
+supported:
+  - dma
+  - gpio
+  - i2c
+  - i2s
+  - netif:eth
+  - ptp_clock
+  - watchdog
+vendor: avnet

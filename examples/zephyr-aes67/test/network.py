@@ -120,7 +120,12 @@ class Device:
             [program, f"-eth-if=zeth{number}", f"-mac-addr=52:54:00:00:00:0{number}"],
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         run(f"ip link set zeth{number} master br0 up")
-        threading.Thread(target=self.read_console, daemon=True).start()
+        self.reader = threading.Thread(target=self.read_console, daemon=True)
+        self.reader.start()
+
+    def stop(self):
+        self.process.terminate()
+        self.reader.join()  # or it may be printing when Python ends, which aborts that
 
     def read_console(self):
         for line in self.process.stdout:
@@ -128,6 +133,13 @@ class Device:
             self.log.append(text)
             if not text.startswith("clock:"):
                 print(f"     {self.number}: {text[:200]}", flush=True)
+
+    def wait_until_listening(self):
+        until = time.monotonic() + 15
+        while not any("listening" in line for line in list(self.log)):
+            if time.monotonic() > until:
+                raise SystemExit(f"device {self.number} does not listen")
+            time.sleep(0.05)
 
     def error(self):
         """How far its clock is from this one's, in microseconds, as last said."""

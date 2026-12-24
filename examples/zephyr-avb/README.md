@@ -74,12 +74,15 @@ west flash -d /tmp/ferroca-avb-nucleo
 ```
 
 Its console, at 115200 baud, says its address and how far its clock is from the grandmaster's. It
-also builds for NXP's i.MX RT1170 EVK (`mimxrt1170_evk/mimxrt1176/cm7`). It has not been run on
-either.
+also builds for NXP's i.MX RT1170 EVK (`mimxrt1170_evk/mimxrt1176/cm7`) and the MaaXBoard RT
+(`maaxboard_rt/mimxrt1176/cm7`: see [the examples' module](../zephyr/module/README.md)). It has not
+been run on any of them.
 
 ## What it is not
 
-This manages connections and carries no audio.
+This manages connections and carries no audio. On the MaaXBoard it has the headphones' gain, mute and
+meters, but nothing plays: for that it would need AAF, and CRF for a clock that is not gPTP's. What
+follows a CRF stream's clock is there, in `../zephyr/module/sound`.
 
 - It follows a gPTP grandmaster and cannot be one, so two of them on their own have no common time.
 - There is no AECP, so AVDECC controllers see it but cannot read its descriptors.

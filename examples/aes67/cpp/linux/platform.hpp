@@ -74,6 +74,7 @@ class Player
 
     /// False if there is no room.
     [[nodiscard]] auto write(std::span<Sample const> frame) noexcept -> bool;
+    void end_tick() noexcept {}
 
   private:
     void run() noexcept;

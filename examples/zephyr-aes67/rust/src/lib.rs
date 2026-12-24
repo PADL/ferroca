@@ -29,7 +29,7 @@ use ferroca::types::{Manufacturer, ModelGUID, Product, TimeSourceSyncStatus};
 use ferroca::{Clock as _, Device};
 use futures_util::future::{Either, select};
 use sources::Sources;
-use zephyr_port::{Reactor, Socket};
+use zephyr_port::{Board, Controls, Reactor, Socket};
 
 const PORT: u16 = 65000;
 const CHANNELS: u16 = 2;
@@ -101,6 +101,7 @@ async fn run(reactor: &Reactor) -> Result<(), Error> {
     let name = format!("ferroca-aes67-{f:02x}");
     println!("{name}");
     ptp::start_address();
+    let board = Board::open();
     while !ptp::has_address() {
         reactor.sleep(Duration::from_millis(100)).await;
     }
@@ -137,10 +138,11 @@ async fn run(reactor: &Reactor) -> Result<(), Error> {
     });
     let (endpoints, registry, clock) =
         device::build(&device, &engine, &config).expect("the numbers are all different");
+    let controls = Controls::add(&device, &board).expect("and so are these");
 
     let following = follow(&engine, &clock, &endpoints, reactor);
     let watching = watch(&engine, &endpoints, Sources::new(registry), reactor);
-    let serving = serve(&device, reactor);
+    let serving = ferroca::net::try_both(serve(&device, reactor), controls.run(reactor));
     futures_util::pin_mut!(following, watching, serving);
     let others = select(following, watching);
     match select(serving, others).await {

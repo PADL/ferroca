@@ -13,7 +13,7 @@ use core::time::Duration;
 use ferroca::milan::{Binding, Description, Entity, Listener, Stream, StreamID, aaf};
 use ferroca::types::{Manufacturer, ModelGUID, ONo, Product};
 use ferroca::{Clock, Config, Device, Status};
-use zephyr_port::{Reactor, Socket, println};
+use zephyr_port::{Board, Controls, Reactor, Socket, println};
 
 const PORT: u16 = 65000;
 /// Where the network interface is, and next the application and the session agent.
@@ -125,6 +125,7 @@ async fn serve(device: &Device, reactor: &Reactor) -> Result<(), zephyr_port::Er
 }
 
 fn run(reactor: &'static Reactor) -> Result<(), zephyr_port::Error> {
+    let board = Board::open();
     let avb: &'static Avb = Box::leak(Box::new(Avb::new(reactor)?));
     let name = format!("ferroca-{:02x}", avb.mac[5]);
     println!("{name}: entity {:016x}", avb.entity);
@@ -162,6 +163,7 @@ fn run(reactor: &'static Reactor) -> Result<(), zephyr_port::Error> {
     };
     let entity = Entity::add(&device, &device.root(), FIRST_ONO, description)
         .expect("the numbers are all different");
+    let controls = Controls::add(&device, &board).expect("and so are these");
     let streams = || Streams {
         avb,
         entity: entity.clone(),
@@ -178,7 +180,7 @@ fn run(reactor: &'static Reactor) -> Result<(), zephyr_port::Error> {
         said.say(avb, reactor.now());
     };
     reactor.block_on(ferroca::net::try_both(
-        serve(&device, reactor),
+        ferroca::net::try_both(serve(&device, reactor), controls.run(reactor)),
         avb.run(changed),
     ))
 }

@@ -43,9 +43,12 @@ void udp_close(int fd);
 int udp_receive(int fd, uint8_t *data, size_t size, uint8_t from[4], uint16_t *port);
 bool udp_send(int fd, const uint8_t *data, size_t size, const uint8_t to[4], uint16_t port);
 
-/* Where what is played goes: see test/simulated.c. Without one it goes nowhere. */
+/* Where what is played goes: see player.c and test/recorder.c. Without one it goes nowhere. */
 void player_open(const char *name);
-void player_write(const int32_t *samples, size_t count);
+/* One frame. */
+void player_write(const int32_t *samples, size_t channels);
+/* When all that a tick plays has been written. */
+void player_tick(void);
 
 #ifdef __cplusplus
 }

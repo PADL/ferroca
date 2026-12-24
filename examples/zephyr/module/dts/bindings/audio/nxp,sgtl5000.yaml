@@ -1,0 +1,7 @@
+# SPDX-License-Identifier: MIT
+
+description: NXP SGTL5000 audio codec, given its clock on SYS_MCLK
+
+compatible: "nxp,sgtl5000"
+
+include: i2c-device.yaml
