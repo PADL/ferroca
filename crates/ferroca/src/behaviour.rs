@@ -15,9 +15,9 @@ use crate::object::{Access, Object, Root};
 use crate::slots::{Property, Reply};
 use crate::types::{
     ActionObjectSearchResult, ActionObjectSearchResultFlags as Flags, BlockMember, ClassID, Event,
-    EventID, MediaStreamEndpointID, Method, NetworkAddress, NotificationDeliveryMode, ONo,
-    ObjectListEventData, Port, PortClockMapEntry, PortID, PropertyChangeType, PropertyID, Status,
-    StringComparisonType, SubscriptionManagerState,
+    EventID, MediaStreamEndpointID, Method, NetworkAddress, NotificationDeliveryMode, ONo, Port,
+    PortClockMapEntry, PortID, PropertyChangeType, PropertyID, Status, StringComparisonType,
+    SubscriptionManagerState,
 };
 use crate::wire::{Decode, Encode, Parameters};
 use alloc::{collections::BTreeMap, rc::Rc, string::String, vec::Vec};
@@ -591,17 +591,18 @@ fn subscribe(
             }),
         // DisableNotifications
         (3, 3) => parameters.read(0).and_then(|()| {
+            // nobody would enable them again for a controller that has gone
+            if !device.is_open(controller.session) {
+                return Err(Status::InvalidRequest);
+            }
+            device.disabled_by.borrow_mut().insert(controller.session);
             manager.notifications_disabled.emit(&Default::default());
             manager.state.set(SubscriptionManagerState::EventsDisabled);
             DONE
         }),
         // ReEnableNotifications
         (3, 4) => parameters.read(0).and_then(|()| {
-            manager.state.set(SubscriptionManagerState::Normal);
-            let object_list = device.unannounced.take().into_iter().collect();
-            manager
-                .synchronize_state
-                .emit(&ObjectListEventData { object_list });
+            device.enable_notifications();
             DONE
         }),
         // AddPropertyChangeSubscription

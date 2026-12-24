@@ -11,7 +11,7 @@ keywords = ["aes70", "oca", "audio", "control"]
 [features]
 default = []
 ## TCP, UDP and Unix sockets on tokio.
-tokio = ["dep:tokio", "dep:embedded-io-adapters"]
+tokio = ["dep:tokio", "dep:embedded-io-adapters", "dep:socket2"]
 ## Advertising by mDNS, on a thread of its own.
 mdns = ["dep:mdns-sd"]
 
@@ -20,6 +20,7 @@ embedded-io-async = { version = "0.7", features = ["alloc"] }
 futures-util = { version = "0.3.31", default-features = false, features = ["alloc"] }
 tokio = { version = "1.40", default-features = false, features = ["net", "rt", "time"], optional = true }
 embedded-io-adapters = { version = "0.7", features = ["tokio-1"], optional = true }
+socket2 = { version = "0.6", features = ["all"], optional = true }
 mdns-sd = { version = "0.23", default-features = false, optional = true }
 
 [dev-dependencies]

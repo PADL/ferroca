@@ -5,7 +5,8 @@ use crate::device::{Device, Inner, Outbox};
 use crate::sync::{Signal, Ticket};
 use crate::types::Status;
 use crate::wire::{
-    Incoming, Outgoing, WireError, encode_keep_alive, encode_pdu, encode_response, pdu_len,
+    HEADER_LEN, Incoming, Outgoing, WireError, encode_keep_alive, encode_pdu, encode_response,
+    pdu_len,
 };
 use crate::{Reply, wire::Parameters};
 use alloc::{collections::BTreeMap, collections::VecDeque, rc::Rc, vec::Vec};
@@ -125,8 +126,8 @@ impl Drop for Session {
 }
 
 impl Session {
-    fn open(device: &Device, identity: impl Any, clock: &impl Clock) -> Self {
-        let (session, outbox) = device.0.open_session();
+    fn open(device: &Device, identity: impl Any, clock: &impl Clock, max_pdu_len: usize) -> Self {
+        let (session, outbox) = device.0.open_session(max_pdu_len);
         Self {
             controller: Controller {
                 session,
@@ -152,8 +153,8 @@ impl Session {
         self.outbox.push(pdu, self.device.config.max_backlog);
     }
 
-    /// Serves the controller until it goes. Its commands are then finished, but no longer
-    /// than any may take.
+    /// Serves the controller until it goes. Its commands are then finished, each
+    /// taking no longer than any may.
     async fn run<S: Source, K: Sink<Error = S::Error>>(
         &self,
         mut source: S,
@@ -309,7 +310,8 @@ impl Session {
         }
     }
 
-    /// Carries out a PDU's commands one after another, and answers them all together.
+    /// Carries out a PDU's commands one after another, and answers them all together, or in as
+    /// few PDUs as can be sent.
     async fn carry_out(&self, pdu: Vec<u8>, tickets: Vec<Option<Ticket>>, clock: &impl Clock) {
         let Ok(Incoming::Commands {
             commands,
@@ -318,10 +320,24 @@ impl Session {
         else {
             return;
         };
+        let respond = |responses: &[Vec<u8>]| {
+            if response_required
+                && !responses.is_empty()
+                && let Ok(pdu) = encode_pdu(Outgoing::Response, responses)
+            {
+                self.send(pdu, clock);
+            }
+        };
+        let max_len = self.outbox.max_pdu_len - HEADER_LEN;
         let mut responses = Vec::with_capacity(commands.len());
+        let mut len = 0;
         for (command, ticket) in commands.iter().zip(tickets) {
+            // the wait for others is no part of the time that it may take
+            if let Some(ticket) = &ticket {
+                ticket.turn().await;
+            }
             let timeout = self.device.config.command_timeout;
-            let execute = pin!(self.device.execute(&self.controller, command, ticket));
+            let execute = pin!(self.device.execute(&self.controller, command));
             let result = match select(execute, pin!(clock.sleep(timeout))).await {
                 Either::Left((result, _)) => result,
                 // `Timeout` is only for methods that take one
@@ -335,21 +351,23 @@ impl Session {
                 count: reply.count,
                 data: &reply.data,
             };
-            let response = encode_response(command.handle, status, parameters);
-            responses.extend(response.or_else(|_| {
-                encode_response(
-                    command.handle,
-                    Status::BufferOverflow,
-                    Parameters::default(),
-                )
-            }));
+            let mut response = encode_response(command.handle, status, parameters);
+            if !matches!(&response, Ok(response) if response.len() <= max_len) {
+                let status = Status::BufferOverflow;
+                response = encode_response(command.handle, status, Parameters::default());
+            }
+            let Ok(response) = response else {
+                continue;
+            };
+            if len + response.len() > max_len {
+                respond(&responses);
+                responses.clear();
+                len = 0;
+            }
+            len += response.len();
+            responses.push(response);
         }
-        if response_required
-            && !responses.is_empty()
-            && let Ok(pdu) = encode_pdu(Outgoing::Response, &responses)
-        {
-            self.send(pdu, clock);
-        }
+        respond(&responses);
     }
 }
 
@@ -387,7 +405,7 @@ impl Device {
             received: Vec::new(),
             max_pdu_len: self.0.config.max_pdu_len,
         };
-        Session::open(self, identity, clock)
+        Session::open(self, identity, clock, usize::MAX)
             .run(source, StreamSink(writer), clock, false)
             .await
     }
@@ -429,7 +447,7 @@ impl Device {
             inbox.push(data, config.max_backlog);
             if !is_known {
                 sessions.push(alloc::boxed::Box::pin(async move {
-                    let session = Session::open(self, address.clone(), clock);
+                    let session = Session::open(self, address.clone(), clock, D::MAX_LEN);
                     // why it ended concerns nobody: there is no connection to close
                     let _ = session
                         .run(
@@ -446,10 +464,16 @@ impl Device {
     }
 }
 
+/// What a UDP datagram holds over IPv4, whose length counts both headers.
+const MAX_UDP_LEN: usize = 65_535 - 20 - 8;
+
 /// A socket that carries a PDU, or several, to a datagram.
 pub trait Datagrams {
     type Address: Clone + Ord + 'static;
     type Error;
+
+    /// The most that `send` can take. A longer answer is refused, and a longer event is lost.
+    const MAX_LEN: usize = MAX_UDP_LEN;
 
     /// Receives a datagram: its length and who sent it. Dropping this must lose nothing.
     async fn receive(&self, buffer: &mut [u8]) -> Result<(usize, Self::Address), Self::Error>;

@@ -1,13 +1,16 @@
 //! A device as a controller finds it, over an in-memory stream with tokio's paused clock.
 
 use ferroca::classes::{Block, Gain, Mute, Switch};
+use ferroca::net::tokio::TokioClock;
 use ferroca::types::*;
 use ferroca::wire::{Command, *};
-use ferroca::{Config, Device, ServeError, Status};
+use ferroca::{Config, Datagrams, Device, ServeError, Status};
 use std::cell::RefCell;
+use std::net::SocketAddr;
 use std::rc::Rc;
 use std::time::Duration;
 use tokio::io::AsyncWriteExt;
+use tokio::net::UdpSocket;
 use tokio::time::{Instant, sleep};
 
 mod common;
@@ -294,6 +297,142 @@ fn a_hung_handler_is_given_up_on() {
                 .is_ok()
         );
     });
+}
+
+#[test]
+fn the_wait_for_others_is_not_held_against_a_command() {
+    run(async {
+        let (device, gain, _) = device();
+        gain.gain.on_set(|db| async move {
+            sleep(Duration::from_secs(2)).await;
+            Ok(db)
+        });
+        let mut controller = Controller::connect(&device);
+        for handle in 1..=4 {
+            let db = handle as f32;
+            controller.send(handle, GAIN, (4, 2), 1, db).await;
+        }
+        for handle in 1..=4 {
+            let response = controller.response().await;
+            assert_eq!((response.0, response.1), (handle, Status::OK));
+        }
+        assert_eq!(gain.gain.get(), 4.0);
+    });
+}
+
+#[test]
+fn notifications_are_enabled_again_once_all_who_disabled_them_have_gone() {
+    run(async {
+        let (device, gain, _) = device();
+        let mut subscriber = Controller::connect(&device);
+        subscriber.subscribe(GAIN).await;
+        let mut disablers = [
+            Controller::connect(&device),
+            Controller::connect(&device),
+            Controller::connect(&device),
+        ];
+        for controller in &mut disablers {
+            controller.call::<()>(4, (3, 3), 0, ()).await.unwrap();
+        }
+        let [one, two, mut three] = disablers;
+        for Controller { stream, served } in [one, two] {
+            drop(stream);
+            served.await.unwrap().unwrap();
+            gain.gain.set(gain.gain.get() - 1.0);
+            assert!(subscriber.is_quiet().await);
+        }
+        let event = Event {
+            emitter_ono: 4,
+            event_id: EventID::new(3, 2), // SynchronizeState
+        };
+        let parameters = (event, NotificationDeliveryMode::Normal, Vec::<u8>::new());
+        subscriber
+            .call::<()>(4, (3, 8), 3, parameters)
+            .await
+            .unwrap();
+        three.stream.shutdown().await.unwrap();
+        three.served.await.unwrap().unwrap();
+        // it is told what it missed, the manager's own state included, and of what comes next
+        let (_, pdu) = subscriber.receive().await;
+        type Notification = (Event, u8, Vec<ONo>);
+        let (from, _, missed) = Notification::from_bytes(message(&pdu)).unwrap();
+        assert_eq!((from, missed), (event, vec![4, GAIN]));
+        gain.gain.set(-9.0);
+        assert_eq!(subscriber.change::<f32>().await.1, -9.0);
+    });
+}
+
+/// A socket whose datagrams hold very little.
+struct Small(UdpSocket);
+
+impl Datagrams for Small {
+    type Address = SocketAddr;
+    type Error = std::io::Error;
+    const MAX_LEN: usize = 200;
+
+    async fn receive(&self, buffer: &mut [u8]) -> std::io::Result<(usize, SocketAddr)> {
+        self.0.receive(buffer).await
+    }
+
+    async fn send(&self, data: &[u8], to: &SocketAddr) -> std::io::Result<()> {
+        assert!(data.len() <= Self::MAX_LEN, "{} bytes", data.len());
+        Datagrams::send(&self.0, data, to).await
+    }
+}
+
+#[tokio::test]
+async fn answers_are_no_longer_than_a_datagram() {
+    let (device, _, _) = device();
+    for n in 0..20 {
+        let mute = Mute::new(format!("Mute {n}"));
+        device.add(&device.root(), mute).unwrap();
+    }
+    let socket = Small(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let controller = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let address = socket.0.local_addr().unwrap();
+    controller.connect(address).await.unwrap();
+    let clock = TokioClock::default();
+    let test = async {
+        let heartbeat = encode_keep_alive(Duration::from_secs(60)).unwrap();
+        controller.send(&heartbeat).await.unwrap();
+        // for the root block's members, too many for a datagram, and its class so many times
+        // that they are too much for one together
+        let mut pdu = Vec::new();
+        for handle in 1..=12 {
+            let method = if handle == 1 { (3, 5) } else { (1, 1) };
+            let command = Command {
+                handle,
+                target: 100,
+                method: MethodID::new(method.0, method.1),
+                parameters: Parameters::default(),
+            };
+            pdu.extend(command.to_pdu(true).unwrap().split_off(HEADER_LEN));
+        }
+        let mut header = vec![0x3b, 0, 1];
+        header.extend((pdu.len() as u32 + 9).to_be_bytes());
+        header.extend([1, 0, 12]);
+        controller.send(&[header, pdu].concat()).await.unwrap();
+        let mut answers = Vec::new();
+        let mut buffer = [0; 1024];
+        while answers.len() < 12 {
+            let len = controller.recv(&mut buffer).await.unwrap();
+            let mut reader = Reader::new(&buffer[HEADER_LEN..len]);
+            while !reader.is_empty() {
+                let size = u32::decode(&mut reader).unwrap() as usize;
+                let message = reader.take(size - 4).unwrap();
+                let answer: (u32, Status) = Decode::decode(&mut Reader::new(message)).unwrap();
+                answers.push(answer);
+            }
+        }
+        assert_eq!(answers[0], (1, Status::BufferOverflow));
+        for (answer, handle) in answers[1..].iter().zip(2..) {
+            assert_eq!(*answer, (handle, Status::OK));
+        }
+    };
+    tokio::select! {
+        () = test => {}
+        served = device.serve_datagrams(&socket, &clock) => served.unwrap(),
+    }
 }
 
 #[test]

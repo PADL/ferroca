@@ -76,6 +76,7 @@ dependencies = [
  "embedded-io-async",
  "futures-util",
  "mdns-sd",
+ "socket2",
  "tokio",
 ]
 

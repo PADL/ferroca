@@ -58,6 +58,11 @@ impl Queue {
     }
 }
 
+/// Where a ticket is in a queue, whose numbers only ever go up.
+fn place(waiting: &VecDeque<(u64, Option<Waker>)>, number: u64) -> Option<usize> {
+    waiting.binary_search_by_key(&number, |place| place.0).ok()
+}
+
 impl Ticket {
     /// Waits for everyone ahead to be done.
     pub async fn turn(&self) {
@@ -66,8 +71,8 @@ impl Ticket {
             if waiting.front().is_none_or(|first| first.0 == self.number) {
                 return Poll::Ready(());
             }
-            if let Some(place) = waiting.iter_mut().find(|place| place.0 == self.number) {
-                place.1 = Some(context.waker().clone());
+            if let Some(place) = place(&waiting, self.number) {
+                waiting[place].1 = Some(context.waker().clone());
             }
             Poll::Pending
         })
@@ -78,7 +83,9 @@ impl Ticket {
 impl Drop for Ticket {
     fn drop(&mut self) {
         let mut waiting = self.queue.waiting.borrow_mut();
-        waiting.retain(|place| place.0 != self.number);
+        if let Some(place) = place(&waiting, self.number) {
+            waiting.remove(place);
+        }
         if let Some(waker) = waiting.front_mut().and_then(|first| first.1.take()) {
             waker.wake();
         }

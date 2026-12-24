@@ -11,8 +11,8 @@ use crate::object::{Access, Emitter, Object};
 use crate::slots::Reply;
 use crate::sync::{Signal, Ticket};
 use crate::types::{
-    Event, EventID, ManagerDescriptor, Method, ONo, PropertyChangeType, PropertyID, Status,
-    SubscriptionManagerState,
+    Event, EventID, ManagerDescriptor, Method, ONo, ObjectListEventData, PropertyChangeType,
+    PropertyID, Status, SubscriptionManagerState,
 };
 use crate::wire::{
     Command, NotificationType, Outgoing, Parameters, encode_notification1, encode_notification2,
@@ -45,8 +45,9 @@ pub struct Config {
     /// The most controllers served on one datagram socket.
     pub max_datagram_controllers: usize,
     pub max_subscriptions_per_controller: usize,
-    /// How long a command may take. Its handler is dropped then, wherever it had got to,
-    /// so a transaction that must not be cut short belongs in a task of its own.
+    /// How long a command may take, from when those before it are done. Its handler is dropped
+    /// then, wherever it had got to, so a transaction that must not be cut short belongs in a
+    /// task of its own.
     pub command_timeout: Duration,
 }
 
@@ -110,6 +111,8 @@ pub(crate) struct SessionId(u32);
 pub(crate) struct Outbox {
     pdus: RefCell<VecDeque<Vec<u8>>>,
     len: Cell<usize>,
+    /// The longest PDU that can be sent, which over datagrams is not very long.
+    pub(crate) max_pdu_len: usize,
     pub(crate) ready: Signal,
     /// Set once the controller is to be let go.
     pub(crate) closed: Cell<bool>,
@@ -118,7 +121,8 @@ pub(crate) struct Outbox {
 
 impl Outbox {
     pub(crate) fn push(&self, pdu: Vec<u8>, max_backlog: usize) {
-        if self.closed.get() {
+        // an event too long to send is lost, as any datagram may be
+        if self.closed.get() || pdu.len() > self.max_pdu_len {
             return;
         }
         // one PDU is always taken, however long, so that a long answer can be given
@@ -180,6 +184,8 @@ pub struct Inner {
     sessions: RefCell<BTreeMap<SessionId, Rc<Outbox>>>,
     next_session: Cell<u32>,
     pub(crate) subscriptions: RefCell<BTreeMap<ONo, Vec<Subscription>>>,
+    /// Who has disabled notifications since they were last enabled.
+    pub(crate) disabled_by: RefCell<BTreeSet<SessionId>>,
     /// What has changed while notifications are disabled.
     pub(crate) unannounced: RefCell<BTreeSet<ONo>>,
     pub(crate) counting: Counting,
@@ -217,6 +223,7 @@ impl Device {
             sessions: RefCell::default(),
             next_session: Cell::new(1),
             subscriptions: RefCell::default(),
+            disabled_by: RefCell::default(),
             unannounced: RefCell::default(),
             counting: Counting::default(),
             access_hook: RefCell::default(),
@@ -433,10 +440,13 @@ impl Inner {
             .update(PropertyChangeType::ItemAdded, |all| all.push(descriptor));
     }
 
-    pub(crate) fn open_session(&self) -> (SessionId, Rc<Outbox>) {
+    pub(crate) fn open_session(&self, max_pdu_len: usize) -> (SessionId, Rc<Outbox>) {
         let id = SessionId(self.next_session.get());
         self.next_session.set(id.0 + 1);
-        let outbox = Rc::<Outbox>::default();
+        let outbox = Rc::new(Outbox {
+            max_pdu_len,
+            ..Outbox::default()
+        });
         self.sessions.borrow_mut().insert(id, outbox.clone());
         (id, outbox)
     }
@@ -454,6 +464,21 @@ impl Inner {
             // fails for all but those it had locked
             let _ = object.root().release_lock(session);
         }
+        let was_disabled = self.disabled_by.borrow_mut().remove(&session);
+        if was_disabled && self.disabled_by.borrow().is_empty() {
+            self.enable_notifications();
+        }
+    }
+
+    /// Lets notifications be sent again, and tells of what changed while they were not.
+    pub(crate) fn enable_notifications(&self) {
+        self.disabled_by.take();
+        let manager = &self.subscription_manager;
+        manager.state.set(SubscriptionManagerState::Normal);
+        let object_list = self.unannounced.take().into_iter().collect();
+        manager
+            .synchronize_state
+            .emit(&ObjectListEventData { object_list });
     }
 
     pub(crate) fn is_open(&self, session: SessionId) -> bool {
@@ -534,16 +559,12 @@ impl Inner {
         Some(self.object(target)?.root().queue().join())
     }
 
-    /// Carries out a command once those before it in the object's queue are done.
+    /// Carries out a command, once it is its turn.
     pub(crate) async fn execute(
         self: &Rc<Self>,
         controller: &Controller,
         command: &Command<'_>,
-        ticket: Option<Ticket>,
     ) -> Result<Reply, Status> {
-        if let Some(ticket) = &ticket {
-            ticket.turn().await;
-        }
         let object = self.object(command.target).ok_or(Status::BadONo)?;
         let (root, session) = (object.root(), controller.session);
         let method = (command.method.def_level, command.method.method_index);
