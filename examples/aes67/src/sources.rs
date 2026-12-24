@@ -1,9 +1,9 @@
 //! What to call the streams that are heard of, so that a controller can ask for them by name.
 
 use crate::engine::{Heard, Stream};
+use alloc::{collections::BTreeMap, format, string::String, string::ToString, vec::Vec};
 use ferroca::aes67::{Registry, Source};
 use ferroca::types::Time;
-use std::collections::BTreeMap;
 
 /// Keeps a registry up to date.
 pub struct Sources {
@@ -92,9 +92,9 @@ impl Sources {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use core::time::Duration;
     use ferroca::Device;
     use ferroca::aes67::{Flow, l24};
-    use std::time::Duration;
 
     fn flow() -> Flow {
         Flow {

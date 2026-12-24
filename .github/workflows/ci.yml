@@ -70,3 +70,5 @@ jobs:
       - run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - run: unshare -rn test/two_devices.py target/release/ferroca-aes67
         working-directory: examples/aes67
+      - run: unshare -rn test/ptp_offset.py target/release/ferroca-aes67
+        working-directory: examples/aes67

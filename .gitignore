@@ -1,3 +1,4 @@
 target/
 *.xmi
 *.eap
+__pycache__/

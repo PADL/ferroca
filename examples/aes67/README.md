@@ -9,7 +9,10 @@ nor a sound card, and is connected with OCA, by name or by SDP.
 - `src/ptp.rs` asks `ptp4l` which clock it follows.
 - `cpp/engine.cpp` puts the stack behind `cpp/engine.h`, with a thread for the audio.
 - `cpp/audio.cpp` makes the audio that is sent, and keeps what is received until it is played.
+- `cpp/linux/platform.cpp` has what they need of Linux: threads, clocks and sockets.
 - `src/engine.rs` is `cpp/engine.h` in Rust, and the only unsafe code.
+- `src/device.rs` is the device that controllers see. The [Zephyr example](../zephyr-aes67) shares
+  all of these but the platform.
 - `build.rs` compiles the engine and the 20 of statusbar's files that it needs.
 
 ## Build
@@ -32,7 +35,10 @@ that every sample is played, in its place:
 
 ```sh
 unshare -rn test/two_devices.py target/debug/ferroca-aes67
+unshare -rn test/ptp_offset.py target/debug/ferroca-aes67
 ```
+
+The second is of the option `--ptp-offset`, for which see below.
 
 ## Use
 
@@ -89,11 +95,34 @@ A sound card has its own clock, so this will click now and then as it and PTP dr
 ## Time
 
 Samples are played by PTP time, a fixed `--link-offset` after they were sent, so both ends need the
-same time. They take it from the system's TAI clock, which between machines wants
-[linuxptp](https://linuxptp.nwtime.org): `ptp4l`, and `phc2sys` if the network card has a clock of
-its own.
+same time. Between machines that wants [linuxptp](https://linuxptp.nwtime.org)'s `ptp4l`, and there
+are three ways to take the time from it:
+
+- From the system's TAI clock, if `ptp4l` sets it, or `phc2sys` does. This is what happens unless
+  another is asked for.
+- With `--ptp-clock /dev/ptp0`, from the network card's own clock, if `ptp4l` sets that. The system's
+  clock is left as it is. Reading it may need root.
+- With `--ptp-offset`, from what `ptp4l` measures without setting anything, for a card that has no
+  clock:
+
+  ```sh
+  sudo ptp4l -S -4 -s -i eth0 --free_running 1
+  ```
+
+The last two are also for a grandmaster whose time is not TAI, as that of some audio equipment is not.
+
+`ptp4l` cannot run on a bridge. If that is what has the machine's address, give it a port of its own,
+here with an address on that network that nothing else has:
+
+```sh
+sudo ip link add ptp0 type veth peer name ptp0br
+sudo ip link set ptp0br master br0 up
+sudo ip address add <address>/32 dev ptp0
+sudo ip link set ptp0 up
+```
 
 The device asks `ptp4l` which clock it follows, on the socket that it has for that. Once `ptp4l` is
 synchronized, the SDP names the grandmaster, which other equipment may insist on; until then, it
 names only this machine. The object `PTP` says which it is. If `ptp4l` is not in domain 0, say so with
 `--ptp-domain`. The device takes its word for it: whether `phc2sys` is keeping up is not checked.
+If `ptp4l` stops answering, the time goes on from what it was, and the SDP again names only this machine.

@@ -64,20 +64,31 @@ class Ptp4l(threading.Thread):
 
     UNCALIBRATED, SLAVE = 8, 9
 
-    def __init__(self, path, grandmaster):
+    def __init__(self, path, grandmaster, namespace="self"):
         super().__init__(daemon=True)
+        self.namespace, self.is_open = f"/proc/{namespace}/ns/net", threading.Event()
+        self.path = path
         self.grandmaster, self.state = grandmaster, self.UNCALIBRATED
-        self.socket = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
-        self.socket.bind(path)
+        self.ahead = 0  # how far, in nanoseconds, its time is ahead of the system's
         self.start()
+        self.is_open.wait(5)
 
     def run(self):
+        # the device's address is one that is only known in its own
+        with open(self.namespace) as namespace:
+            os.setns(namespace.fileno(), os.CLONE_NEWNET)
+        self.socket = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+        self.socket.bind(self.path)
+        self.is_open.set()
         while True:
             message, sender = self.socket.recvfrom(1500)
             data = {
                 0x2000: bytes([0, 0, 0, 1]) + bytes(6) + b"\x02\x00\x00\xff\xfe\x00\x00\x01" + bytes(2),
                 0x2002: bytes(24) + self.grandmaster,
+                0x2003: struct.pack(">hBB", 37, 0, 0xA0),
                 0x2004: bytes(10) + bytes([self.state]) + bytes(15),
+                0xC000: struct.pack(">qq22xI", -self.ahead, time.time_ns(), 1) + self.grandmaster,
+                0xC001: struct.pack(">4xhBB", 37, 0, 0xA0),
             }[struct.unpack_from(">H", message, 52)[0]]
             if message[4] == 0:  # its domain
                 self.socket.sendto(message[:46] + b"\2" + message[47:] + data, sender)
@@ -158,7 +169,7 @@ class Controller:
 
 
 class Device:
-    def __init__(self, number, program, folder, inside=()):
+    def __init__(self, number, program, folder, inside=(), options=()):
         self.number, self.inside = number, list(inside)
         self.recording = f"{folder}/{number}.raw"
         self.ptp4l = f"{folder}/ptp4l{number}"
@@ -169,7 +180,7 @@ class Device:
             subprocess.run(self.inside + command.split(), check=True)
         self.process = subprocess.Popen(
             self.inside + [program, "--name", self.name, "--ptp4l", self.ptp4l, "--send-to", self.group, "--channels", str(CHANNELS), "--link-offset",
-                           str(LINK_OFFSET), "--record", self.recording, f"cable{number}"],
+                           str(LINK_OFFSET), "--record", self.recording, *options, f"cable{number}"],
             stdout=subprocess.PIPE, text=True)
         self.start = int(re.search(r"\d+", self.process.stdout.readline())[0])
         self.started_at = now()
@@ -301,7 +312,9 @@ def found_by_mdns():
             return found
 
 
-def main(program):
+def main(program, run=None, options=()):
+    """Has `run`, or what is below, test two of it."""
+    run = run or test
     with tempfile.TemporaryDirectory() as folder:
         other = subprocess.Popen(["unshare", "-n", "sleep", "infinity"])
         try:
@@ -309,14 +322,15 @@ def main(program):
             while os.readlink(f"/proc/{other.pid}/ns/net") == here:
                 time.sleep(0.01)
             subprocess.run("ip link add cable1 type veth peer name cable2 netns".split() + [str(other.pid)], check=True)
-            run(Device(1, program, folder), Device(2, program, folder, ["nsenter", "-n", "-t", str(other.pid)]))
+            run(Device(1, program, folder, (), options),
+                Device(2, program, folder, ["nsenter", "-n", "-t", str(other.pid)], options))
         finally:
             other.kill()
     print(f"{failures} failed" if failures else "all passed")
     return failures != 0
 
 
-def run(one, two):
+def test(one, two):
     behind = one.started_at - one.start
     check("it plays the link offset behind the time", 0 <= behind - LINK_OFFSET * 48 < 50 * 48, behind)
     for device in (one, two):

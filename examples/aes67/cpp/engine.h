@@ -115,6 +115,10 @@ struct engine_source {
 /* Whether the system knows how far TAI is from UTC, without which its time is not PTP's. */
 bool engine_knows_tai(void) ENGINE_NOEXCEPT;
 
+/* How far a PTP hardware clock, such as /dev/ptp0, is ahead of the system's UTC clock. False if it
+ * cannot be read. */
+bool engine_read_clock(const char *path, int64_t *ahead_of_utc) ENGINE_NOEXCEPT;
+
 /* Those that take `text` say there why they failed, in ENGINE_TEXT bytes. */
 enum engine_result engine_open(const struct engine_config *config, struct engine **engine, char *text) ENGINE_NOEXCEPT;
 void engine_close(struct engine *engine) ENGINE_NOEXCEPT;
@@ -128,6 +132,11 @@ void engine_get_address(const struct engine *engine, uint8_t address[4], uint8_t
 /* Has the output's SDP name the PTP clock that this follows, or with null, that it follows
  * none. */
 void engine_set_grandmaster(struct engine *engine, const uint8_t identity[8], uint8_t domain) ENGINE_NOEXCEPT;
+
+/* Has PTP's time be the system's UTC clock's and this many nanoseconds, which may be fewer than
+ * none, rather than its TAI clock's. If that is within 1 ms of what it was, the audio gets there
+ * unheard; otherwise it breaks. */
+void engine_set_time(struct engine *engine, int64_t ahead_of_utc) ENGINE_NOEXCEPT;
 
 /* Announces the connected output by SAP when that is due, and hears of others' streams. To be
  * called several times a second, and `engine_next_source` after it until that returns false. */

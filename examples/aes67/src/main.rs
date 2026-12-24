@@ -1,18 +1,22 @@
 //! An AES67 device with one stream input and one output, connected with OCA.
 
+extern crate alloc;
+
+mod device;
 mod engine;
 mod ptp;
 mod sources;
 
-use engine::{Config, End, Engine};
-use ferroca::aes67::*;
-use ferroca::classes::CounterNotifier;
+use device::RATE;
+use engine::{Config, Engine};
+use ferroca::Device;
+use ferroca::aes67::{Clock, Endpoints};
 use ferroca::net::mdns::{self, Advertisement};
 use ferroca::net::tokio::serve_tcp;
-use ferroca::types::{IP4NetworkSettings, ModelGUID, ONo, TimeSourceSyncStatus};
-use ferroca::{AddError, Device, Status};
+use ferroca::types::{ModelGUID, TimeSourceSyncStatus};
 use sources::Sources;
 use std::error::Error;
+use std::ffi::CString;
 use std::future::pending;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -33,7 +37,9 @@ usage: ferroca-aes67 [options] <interface>
   --record <file>              write what the input plays, as raw 32-bit samples
   --tone                       send 1 kHz, rather than samples that say which they are
   --ptp4l <socket>             where ptp4l says which clock it follows (/var/run/ptp4lro)
-  --ptp-domain <n>             the PTP domain that ptp4l is in (0)";
+  --ptp-domain <n>             the PTP domain that ptp4l is in (0)
+  --ptp-offset                 go by the time that ptp4l measures, not by the system's TAI clock
+  --ptp-clock <device>         or by a network card's clock that ptp4l keeps, such as /dev/ptp0";
 
 /// Beginning with whose model it is: PADL's, so a device of your own needs another.
 const MODEL: ModelGUID = ModelGUID {
@@ -42,147 +48,44 @@ const MODEL: ModelGUID = ModelGUID {
     model_code: [0xfe, 0, 0, 1],
 };
 
-const RATE: u32 = 48_000;
-const FIRST_ONO: ONo = 4096;
-const REGISTRY: ONo = 4098;
-/// And the one after it.
-const CLOCK: ONo = 4099;
-const NOTIFIER: ONo = 4101;
-/// The one thing that an endpoint has an error code for: its stream has stopped coming.
-const INTERRUPTED: u16 = 1;
-
-const INPUT: Endpoint = Endpoint::Input(0);
-const OUTPUT: Endpoint = Endpoint::Output(0);
-
-/// The engine, as `ferroca::aes67` has it do what controllers ask.
-struct Audio(Rc<Engine>);
-
-fn end_of(endpoint: Endpoint) -> End {
-    match endpoint {
-        Endpoint::Input(_) => End::Input,
-        Endpoint::Output(_) => End::Output,
-    }
-}
-
-/// OCA has only a status to say why with, so the rest goes to the console.
-fn refuse(endpoint: Endpoint) -> impl Fn(engine::Error) -> Status {
-    move |error| {
-        eprintln!("{endpoint:?}: {error}");
-        match error {
-            engine::Error::BadSdp(_) => Status::BadFormat,
-            engine::Error::Unsupported(_) => Status::ParameterError,
-            engine::Error::NotReady => Status::InvalidRequest,
-            engine::Error::Failed(_) => Status::ProcessingFailed,
-        }
-    }
-}
-
-// none of these waits for anything, but for a moment for the audio thread
-impl Streams for Audio {
-    async fn configure(&self, endpoint: Endpoint, sdp: &str) -> Result<Flow, Status> {
-        let configured = self.0.configure(end_of(endpoint), sdp);
-        configured.map_err(refuse(endpoint))?;
-        self.0
-            .flow(end_of(endpoint))
-            .ok_or(Status::ProcessingFailed)
-    }
-
-    async fn clear(&self, endpoint: Endpoint) -> Result<(), Status> {
-        self.0.clear(end_of(endpoint));
-        Ok(())
-    }
-
-    async fn connect(&self, endpoint: Endpoint) -> Result<Option<String>, Status> {
-        let connected = self.0.connect(end_of(endpoint));
-        connected.map_err(refuse(endpoint))?;
-        let sdp = (endpoint == OUTPUT).then(|| self.0.sdp()).flatten();
-        if let Some(sdp) = &sdp {
-            // controllers are given it too, but not all of them show it
-            println!("{sdp}");
-        }
-        Ok(sdp)
-    }
-
-    async fn set_started(&self, endpoint: Endpoint, started: bool) -> Result<(), Status> {
-        let set = self.0.set_started(end_of(endpoint), started);
-        set.map_err(refuse(endpoint))
-    }
-
-    async fn disconnect(&self, endpoint: Endpoint) -> Result<(), Status> {
-        self.0.disconnect(end_of(endpoint));
-        Ok(())
-    }
-}
-
-fn build(
-    device: &Device,
-    engine: &Rc<Engine>,
-    config: &Config,
-    port: u16,
-) -> Result<(Endpoints, Registry, Clock), AddError> {
-    let manager = device.device_manager();
-    manager.device_name.set(config.name.clone());
-    manager.model_guid.set(MODEL);
-    // there may be several of this on one interface
-    let address = format!("/sys/class/net/{}/address", config.interface);
-    let address = fs::read_to_string(address).unwrap_or_default();
-    let address = address.trim().replace(':', "");
-    manager.serial_number.set(format!("{address}-{port}"));
-    let mode = l24(RATE as f32, config.channels, 1e-3);
-    let stream = |name: &str| Stream {
-        name: name.into(),
-        mode: mode.clone(),
-    };
-    let (address, prefix) = engine.address();
-    let description = Description {
-        name: config.name.clone(),
-        interface: config.interface.clone(),
-        settings: IP4NetworkSettings {
-            address_and_prefix: format!("{address}/{prefix}"),
-            ..Default::default()
-        },
-        inputs: vec![stream("Input")],
-        outputs: vec![stream("Output")],
-        transmission_capabilities: TransmissionCapabilities::UNICAST
-            | TransmissionCapabilities::MULTICAST
-            | TransmissionCapabilities::INSECURE,
-        presentation_time_offset: config.link_offset as f32 / RATE as f32,
-    };
-    let endpoints = Endpoints::add(device, &device.root(), FIRST_ONO, description)?;
-    endpoints.control(Audio(engine.clone()));
-    endpoints.set_flow(OUTPUT, engine.flow(End::Output));
-    let registry = Registry::add(device, &device.root(), REGISTRY)?;
-    endpoints.set_registry(&registry);
-    let clock = Clock::add(device, &device.root(), CLOCK, RATE as f32)?;
-    endpoints.set_clock(&clock);
-    // for controllers to attach to whichever counters they like
-    device.add_at(
-        &device.root(),
-        NOTIFIER,
-        CounterNotifier::new("Counter Notifier"),
-    )?;
-    Ok((endpoints, registry, clock))
-}
-
 fn every(milliseconds: u64) -> Interval {
     let mut ticks = interval(Duration::from_millis(milliseconds));
     ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
     ticks
 }
 
-/// Passes on what `ptp4l` says of the clock, for as long as it is there.
+/// Passes on what `ptp4l` says of the clock, and what time it is, if not the system's. When it no
+/// longer says, the time goes on from what it was.
 async fn follow(
     ptp: &mut ptp::Client,
     path: PathBuf,
+    time: Time,
     engine: &Engine,
     clock: &Clock,
     endpoints: &Endpoints,
 ) {
     let mut ticks = every(1000);
     let mut last = None;
+    let mut steady = ptp::Steady::default();
     loop {
         ticks.tick().await;
-        let now = ptp.ask(&path).await;
+        let mut now = ptp.ask(&path).await;
+        if let Some(now) = &mut now {
+            let is_synchronized = now.sync_status == TimeSourceSyncStatus::Synchronized;
+            let ahead = match &time {
+                Time::System => None,
+                Time::Offset => ptp.ask_time(&path).await,
+                Time::Clock(clock) if is_synchronized => engine::read_clock(clock),
+                Time::Clock(_) => None,
+            };
+            if let Some(ahead) = ahead {
+                engine.set_time(steady.add(now.grandmaster, ahead));
+                // only observing, ptp4l never says so itself
+                now.sync_status = TimeSourceSyncStatus::Synchronized;
+            } else if time == Time::Offset || is_synchronized && time != Time::System {
+                now.sync_status = TimeSourceSyncStatus::Unsynchronized;
+            }
+        }
         if now == last {
             continue;
         }
@@ -211,30 +114,7 @@ async fn watch(engine: &Engine, endpoints: &Endpoints, mut sources: Sources) {
         for heard in engine.poll() {
             sources.hear(heard);
         }
-        let input = engine.status(End::Input);
-        endpoints.set_counters(
-            INPUT,
-            &[
-                (input_counter::MEDIA_LOCKED, input.starts),
-                (input_counter::MEDIA_UNLOCKED, input.stops),
-                (input_counter::STREAM_INTERRUPTED, input.interruptions),
-                (input_counter::SEQ_NUM_MISMATCH, input.gaps),
-                (input_counter::UNSUPPORTED_FORMAT, input.unsupported),
-                (input_counter::LATE_TIMESTAMP, input.late),
-                (input_counter::EARLY_TIMESTAMP, input.early),
-                (input_counter::FRAMES_RX, input.packets),
-            ],
-        );
-        endpoints.set_error(INPUT, if input.is_interrupted { INTERRUPTED } else { 0 });
-        let output = engine.status(End::Output);
-        endpoints.set_counters(
-            OUTPUT,
-            &[
-                (output_counter::STREAM_START, output.starts),
-                (output_counter::STREAM_STOP, output.stops),
-                (output_counter::FRAMES_TX, output.packets),
-            ],
-        );
+        let input = device::count(engine, endpoints);
         if input.unrecorded != unrecorded {
             unrecorded = input.unrecorded;
             eprintln!("{unrecorded} samples could not be recorded in time");
@@ -262,6 +142,18 @@ struct Options {
     control_port: u16,
     ptp4l: PathBuf,
     ptp_domain: u8,
+    time: Time,
+}
+
+/// What PTP's time is taken from.
+#[derive(PartialEq)]
+enum Time {
+    /// The system's TAI clock.
+    System,
+    /// What `ptp4l` measures of the system's clock.
+    Offset,
+    /// A network card's clock.
+    Clock(CString),
 }
 
 fn options(mut args: impl Iterator<Item = String>) -> Result<Options, Box<dyn Error>> {
@@ -278,6 +170,7 @@ fn options(mut args: impl Iterator<Item = String>) -> Result<Options, Box<dyn Er
     let mut control_port = 65000;
     let mut ptp4l = PathBuf::from(ptp::SOCKET);
     let mut ptp_domain = 0;
+    let mut time = Time::System;
     while let Some(arg) = args.next() {
         let mut value = || args.next().ok_or(format!("{arg} what?"));
         match arg.as_str() {
@@ -301,6 +194,8 @@ fn options(mut args: impl Iterator<Item = String>) -> Result<Options, Box<dyn Er
             "--tone" => config.is_tone = true,
             "--ptp4l" => ptp4l = value()?.into(),
             "--ptp-domain" => ptp_domain = value()?.parse()?,
+            "--ptp-offset" => time = Time::Offset,
+            "--ptp-clock" => time = Time::Clock(CString::new(value()?)?),
             _ if arg.starts_with('-') || !config.interface.is_empty() => {
                 return Err(format!("what is {arg}?").into());
             }
@@ -315,6 +210,7 @@ fn options(mut args: impl Iterator<Item = String>) -> Result<Options, Box<dyn Er
         control_port,
         ptp4l,
         ptp_domain,
+        time,
     })
 }
 
@@ -327,15 +223,28 @@ async fn run(options: Options) -> Result<(), Box<dyn Error>> {
     if !engine.is_realtime() {
         eprintln!("without realtime priority: audio may break up when the machine is busy");
     }
-    if !engine::knows_tai() {
+    if options.time == Time::System && !engine::knows_tai() {
         eprintln!("the system's time is not PTP's: it does not know how far TAI is from UTC");
     }
     let device = Device::new();
-    let (endpoints, registry, clock) = build(&device, &engine, &config, port)?;
+    let manager = device.device_manager();
+    manager.model_guid.set(MODEL);
+    // there may be several of this on one interface
+    let address = format!("/sys/class/net/{}/address", config.interface);
+    let address = fs::read_to_string(address).unwrap_or_default();
+    let address = address.trim().replace(':', "");
+    manager.serial_number.set(format!("{address}-{port}"));
+    let (endpoints, registry, clock) = device::build(&device, &engine, &config)?;
     let advertisement =
         Advertisement::new(&device, listener.local_addr()?, Some(&config.interface));
     if config.recording.is_some() {
         println!("recording from sample {}", engine.recorded_from());
+    }
+    if let Time::Clock(path) = &options.time
+        && engine::read_clock(path).is_none()
+    {
+        let path = path.to_string_lossy();
+        return Err(format!("{path} cannot be read as a clock").into());
     }
     println!("listening on port {port}");
     // so that the end of the recording is written
@@ -345,7 +254,7 @@ async fn run(options: Options) -> Result<(), Box<dyn Error>> {
         served = serve_tcp(&device, &listener) => served?,
         () = advertise(&device, advertisement) => {}
         () = watch(&engine, &endpoints, Sources::new(registry)) => {}
-        () = follow(&mut ptp, options.ptp4l, &engine, &clock, &endpoints) => {}
+        () = follow(&mut ptp, options.ptp4l, options.time, &engine, &clock, &endpoints) => {}
         _ = interrupt.recv() => {}
         _ = terminate.recv() => {}
     }

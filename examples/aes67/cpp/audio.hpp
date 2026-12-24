@@ -1,10 +1,8 @@
 #pragma once
 
-#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <span>
-#include <thread>
 #include <vector>
 
 /// The audio in 32-bit samples, whatever their size on the wire.
@@ -20,8 +18,8 @@ void make_tone(uint64_t index, uint16_t channels, std::span<uint8_t> out) noexce
 class Playout
 {
   public:
-    /// Holds twice `link_offset`, at least: a sender's clock may be ahead of ours.
-    Playout(uint32_t link_offset, uint16_t channels);
+    /// Holds `least` frames or twice `link_offset`, at least: a sender's clock may be ahead of ours.
+    Playout(size_t least, uint32_t link_offset, uint16_t channels);
 
     /// Starts from `index`, having nothing to play.
     void restart(uint64_t index) noexcept { next_ = index; }
@@ -41,27 +39,4 @@ class Playout
     std::vector<uint64_t> indices_;  ///< of the frame in each place
     std::vector<Sample> samples_;
     uint64_t next_{0};
-};
-
-/// Writes frames to a file on a thread of its own, from one that must not wait.
-class Recorder
-{
-  public:
-    Recorder(int fd, uint16_t channels);
-    ~Recorder();
-    Recorder(Recorder const&) = delete;
-    auto operator=(Recorder const&) -> Recorder& = delete;
-
-    /// False if there is no room.
-    [[nodiscard]] auto write(std::span<Sample const> frame) noexcept -> bool;
-
-  private:
-    void run() noexcept;
-
-    int fd_;
-    std::vector<Sample> ring_;
-    std::atomic<size_t> written_{0};
-    std::atomic<size_t> read_{0};
-    std::atomic<bool> is_closing_{false};
-    std::thread thread_;
 };

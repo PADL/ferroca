@@ -3,9 +3,10 @@
 
 use ferroca::aes67::Ptp;
 use ferroca::types::TimeSourceSyncStatus;
+use std::collections::VecDeque;
 use std::io;
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::net::UnixDatagram;
 use tokio::time::timeout;
 
@@ -19,7 +20,14 @@ const RESPONSE: u8 = 2;
 
 const DEFAULT_DATA_SET: u16 = 0x2000;
 const PARENT_DATA_SET: u16 = 0x2002;
+const TIME_PROPERTIES_DATA_SET: u16 = 0x2003;
 const PORT_DATA_SET: u16 = 0x2004;
+// linuxptp's own
+const TIME_STATUS: u16 = 0xc000;
+const GRANDMASTER_SETTINGS: u16 = 0xc001;
+
+/// How old, in nanoseconds, what it last measured may be.
+const FRESH: i64 = 5_000_000_000;
 
 const MASTER: u8 = 6;
 const UNCALIBRATED: u8 = 8;
@@ -49,6 +57,17 @@ impl Client {
         let parent = self.get(path, PARENT_DATA_SET, 1).await?;
         let ports = self.get(path, PORT_DATA_SET, port_count).await?;
         read(self.domain, default.first()?, parent.first()?, &ports)
+    }
+
+    /// How far PTP's time is ahead of the system's UTC clock, in nanoseconds, as `ptp4l` has
+    /// measured by it, or `None` if it has not lately.
+    pub async fn ask_time(&mut self, path: &Path) -> Option<i64> {
+        let settings = self.get(path, GRANDMASTER_SETTINGS, 1).await?;
+        let properties = self.get(path, TIME_PROPERTIES_DATA_SET, 1).await?;
+        let status = self.get(path, TIME_STATUS, 1).await?;
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?;
+        let now = now.as_nanos().try_into().ok()?;
+        read_time(status.first()?, settings.first()?, properties.first()?, now)
     }
 
     /// The data of as many answers as there are to be.
@@ -115,6 +134,47 @@ fn read(domain: u8, default: &[u8], parent: &[u8], ports: &[Vec<u8>]) -> Option<
     })
 }
 
+fn read_time(status: &[u8], settings: &[u8], properties: &[u8], now: i64) -> Option<i64> {
+    const PTP_TIMESCALE: u8 = 8;
+    let system_ahead = i64::from_be_bytes(*status.first_chunk()?);
+    let measured_at = i64::from_be_bytes(*status.get(8..)?.first_chunk()?);
+    let has_grandmaster = status.get(38..42)? != [0; 4];
+    // it is none at all until there is a measurement, and one by a network card's clock is not
+    // of the system's
+    let is_fresh = (0..FRESH).contains(&now.checked_sub(measured_at)?);
+    if system_ahead == 0 || !has_grandmaster || !is_fresh {
+        return None;
+    }
+    // from a grandmaster that says its time is TAI, ptp4l takes the difference from UTC off
+    let tai_ahead = match properties.get(2)? & PTP_TIMESCALE {
+        0 => 0,
+        _ => i16::from_be_bytes(*settings.get(4..)?.first_chunk()?),
+    };
+    (i64::from(tai_ahead) * 1_000_000_000).checked_sub(system_ahead)
+}
+
+/// The middle one of the last few measurements, as any may be late by however long this machine
+/// was busy.
+#[derive(Default)]
+pub struct Steady {
+    grandmaster: [u8; 8],
+    last: VecDeque<i64>,
+}
+
+impl Steady {
+    pub fn add(&mut self, grandmaster: [u8; 8], ahead: i64) -> i64 {
+        if self.grandmaster != grandmaster {
+            self.last.clear();
+        }
+        self.grandmaster = grandmaster;
+        self.last.truncate(4);
+        self.last.push_front(ahead);
+        let mut sorted = Vec::from_iter(self.last.iter().copied());
+        sorted.sort_unstable();
+        sorted[sorted.len() / 2]
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -144,6 +204,41 @@ mod tests {
         check(OWN, &[faulty], Unsynchronized);
         assert_eq!(read(3, &default[..12], &[0; 32], &[]), None);
         assert_eq!(read(3, &default, &[0; 31], &[]), None);
+    }
+
+    #[test]
+    fn what_time_it_is() {
+        const NOW: i64 = 1_800_000_000_000_000_000;
+        let status = |system_ahead: i64, measured_at: i64, has_grandmaster| {
+            let times = [system_ahead.to_be_bytes(), measured_at.to_be_bytes()].concat();
+            // past what gPTP says of changes
+            [&times[..], &[0; 22], &[0, 0, 0, has_grandmaster], &OTHER].concat()
+        };
+        let settings = [0, 0, 0, 0, 0, 37, 0, 0];
+        let (tai, own) = ([0, 37, 0x0c, 0x20], [0, 37, 0, 0xa0]);
+        let good = status(-1500, NOW - 1000, 1);
+        assert_eq!(status(0, 0, 1).len(), 50);
+        assert_eq!(read_time(&good, &settings, &tai, NOW), Some(37_000_001_500));
+        assert_eq!(read_time(&good, &settings, &own, NOW), Some(1500));
+        let read = |status: &[u8]| read_time(status, &settings, &own, NOW);
+        assert_eq!(read(&status(0, NOW, 1)), None, "not measured");
+        assert_eq!(read(&status(-1500, NOW, 0)), None, "no grandmaster");
+        assert_eq!(read(&status(-1500, NOW - FRESH, 1)), None, "long ago");
+        let by_card = status(-1500, NOW + 37_000_000_000, 1);
+        assert_eq!(read(&by_card), None, "another clock's");
+        assert_eq!(read(&good[..41]), None);
+        assert_eq!(read_time(&good, &settings[..5], &tai, NOW), None);
+        assert_eq!(read_time(&good, &settings, &tai[..2], NOW), None);
+    }
+
+    #[test]
+    fn one_late_measurement_changes_little() {
+        let mut steady = Steady::default();
+        assert_eq!(steady.add(OWN, 10), 10);
+        for (ahead, expected) in [(12, 12), (-900, 10), (11, 11), (13, 11), (14, 12)] {
+            assert_eq!(steady.add(OWN, ahead), expected);
+        }
+        assert_eq!(steady.add(OTHER, 5000), 5000);
     }
 
     #[test]

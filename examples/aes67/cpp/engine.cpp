@@ -3,33 +3,22 @@
 #include "audio.hpp"
 #include "padl/aes67/aes67_receiver.hpp"
 #include "padl/aes67/aes67_sender.hpp"
-#include "padl/aes67/aes67_udp_transport.hpp"
 #include "padl/mediaclock/mediaclock_ptp_clock.hpp"
-#include "padl/sap/sap_announcer.hpp"
 #include "padl/sap/sap_receiver.hpp"
 #include "padl/sdp/sdp_error.hpp"
 #include "padl/sdp/sdp_session.hpp"
+#include "platform.hpp"
 
 #include <algorithm>
 #include <array>
 #include <atomic>
-#include <bit>
-#include <cerrno>
-#include <cstdlib>
 #include <cstring>
-#include <ctime>
 #include <deque>
-#include <fcntl.h>
-#include <ifaddrs.h>
 #include <memory>
 #include <mutex>
-#include <netinet/in.h>
 #include <optional>
-#include <net/if.h>
-#include <pthread.h>
 #include <string>
 #include <string_view>
-#include <thread>
 #include <utility>
 
 namespace {
@@ -39,8 +28,6 @@ using namespace padl::aes67;
 using statusbar::StatusValue;
 
 constexpr auto CLOCK = *mediaclock::PtpMediaClock::make(48000);
-constexpr long TICK_NS = 1'000'000;
-constexpr uint64_t SECOND_NS = 1'000'000'000;
 /// How long an input goes without packets before it is said to be interrupted: 100 ms.
 constexpr uint64_t SILENCE = 4800;
 constexpr uint16_t MAX_CHANNELS = 16;
@@ -48,19 +35,16 @@ constexpr uint16_t MAX_CHANNELS = 16;
 /// a tick at each end.
 constexpr uint32_t MARGIN = 96;
 
-/// PTP time is TAI, which the system's clock has once it is told how far it is from UTC, as
-/// ptp4l or phc2sys does.
-auto now_ns() noexcept -> uint64_t
-{
-    timespec time{};
-    clock_gettime(CLOCK_TAI, &time);
-    return static_cast<uint64_t>(time.tv_sec) * SECOND_NS + static_cast<uint64_t>(time.tv_nsec);
-}
+/// How far out the time may be before that is put right at once, and how much of that each tick
+/// makes up until then: 500 ppm, which is more than clocks differ by.
+constexpr int64_t STEP_NS = 1'000'000;
+constexpr int64_t SLEW_NS = 500;
+constexpr int64_t NOT_SET = INT64_MIN;
 
 /// Which sample it is now.
 auto now() noexcept -> uint64_t
 {
-    return CLOCK.index_at(now_ns());
+    return CLOCK.index_at(platform::ptp_ns());
 }
 
 void put_address(uint8_t (&out)[4], statusbar::ip::IPv4Address const& address) noexcept
@@ -161,11 +145,11 @@ struct engine
 {
   public:
     engine(
-        std::unique_ptr<UdpTransport> transport,
-        std::unique_ptr<sap::SapAnnouncer> announcer,
-        std::unique_ptr<sap::SapReceiver> discovery,
+        std::unique_ptr<Transport> transport,
+        std::unique_ptr<platform::Announcer> announcer,
+        std::unique_ptr<platform::Discovery> discovery,
         engine_config const& config,
-        int const recording)
+        std::unique_ptr<platform::Player> player)
         : transport_{std::move(transport)}
         , announcer_{std::move(announcer)}
         , discovery_{std::move(discovery)}
@@ -173,22 +157,17 @@ struct engine
         , is_tone_{config.is_tone}
         , name_{config.name}
         , link_offset_{config.link_offset}
-        , playout_{config.link_offset, config.channels}
+        , playout_{platform::LEAST_KEPT, config.link_offset, config.channels}
+        , player_{std::move(player)}
         , recorded_from_{now() - config.link_offset}
     {
-        if (recording >= 0) {
-            recorder_.emplace(recording, config.channels);
-        }
         playout_.restart(recorded_from_);
         discovery_->set_handler([this](sap::SapDirectory::Event const& event) { found(event); });
     }
 
     ~engine()
     {
-        is_closing_ = true;
-        if (audio_.joinable()) {
-            audio_.join();
-        }
+        audio_.reset();
         disconnect_input();
         disconnect_output();
     }
@@ -204,14 +183,11 @@ struct engine
         return statusbar::success();
     }
 
-    void start()
-    {
-        audio_ = std::thread{[this] { run(); }};
-        sched_param const priority{.sched_priority = 50};
-        is_realtime_ = pthread_setschedparam(audio_.native_handle(), SCHED_FIFO, &priority) == 0;
-    }
+    void start() { audio_.emplace([this] { tick(); }); }
 
-    [[nodiscard]] auto is_realtime() const noexcept -> bool { return is_realtime_; }
+    void set_time(int64_t const ahead) noexcept { wanted_ahead_ = ahead; }
+
+    [[nodiscard]] auto is_realtime() const noexcept -> bool { return audio_->is_realtime(); }
     [[nodiscard]] auto recorded_from() const noexcept -> uint64_t { return recorded_from_; }
 
     [[nodiscard]] auto local_address() const noexcept -> statusbar::ip::IPv4Address { return transport_->local_address(); }
@@ -379,7 +355,7 @@ struct engine
         for (size_t i = 0; i < session.media.size(); ++i) {
             auto const stream = sdp::leg_session(session, i);
             Source source{.session = id, .name = session.name, .sdp = sdp::to_string(stream)};
-            source.out.heard_at = now_ns();
+            source.out.heard_at = platform::ptp_ns();
             source.out.flow = flow_of(stream);
             put_address(source.out.origin, origin);
             source.out.index = static_cast<uint16_t>(i);
@@ -487,28 +463,13 @@ struct engine
         }
     }
 
-    void run() noexcept
-    {
-        timespec next{};
-        clock_gettime(CLOCK_MONOTONIC, &next);
-        while (!is_closing_) {
-            next.tv_nsec += TICK_NS;
-            if (next.tv_nsec >= static_cast<long>(SECOND_NS)) {
-                next.tv_nsec -= static_cast<long>(SECOND_NS);
-                ++next.tv_sec;
-            }
-            clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &next, nullptr);
-            tick();
-        }
-    }
-
     void tick() noexcept
     {
         std::unique_lock const lock{mutex_, std::try_to_lock};
         if (!lock) {
             return;
         }
-        uint64_t const index = now();
+        uint64_t const index = follow_time();
         transport_->begin_tick();
         if (receiver_) {
             receiver_->drain(index);
@@ -519,6 +480,33 @@ struct engine
             sender_->tick(index, 0);
         }
         transport_->end_tick();
+    }
+
+    /// Which sample it is now, by the time that is wanted, or on the way to it.
+    auto follow_time() noexcept -> uint64_t
+    {
+        int64_t const wanted = wanted_ahead_;
+        if (wanted == NOT_SET) {
+            return now();
+        }
+        uint64_t const local = platform::local_ns();
+        if (ahead_ == NOT_SET) {
+            ahead_ = static_cast<int64_t>(platform::ptp_ns() - local);
+        }
+        int64_t const out = wanted - ahead_;
+        bool const is_step = out > STEP_NS || out < -STEP_NS;
+        ahead_ += is_step ? out : std::clamp(out, -SLEW_NS, SLEW_NS);
+        uint64_t const index = CLOCK.index_at(local + static_cast<uint64_t>(ahead_));
+        if (is_step) {
+            playout_.restart(index - link_offset_);
+            if (heard_at_) {
+                heard_at_ = index;
+            }
+            if (is_sending_) {
+                sender_->pause();
+            }
+        }
+        return index;
     }
 
     /// The receiver does not say when its sender has gone, only when packets come.
@@ -553,7 +541,7 @@ struct engine
             if (!is_playing_) {
                 std::ranges::fill(frame, 0);
             }
-            if (recorder_ && !recorder_->write(frame)) {
+            if (player_ && !player_->write(frame)) {
                 ++received_.unrecorded;
             }
         }
@@ -562,26 +550,25 @@ struct engine
     static constexpr char const* ANNOUNCED = "output";
 
     // what does not change, or which only the caller's thread uses
-    std::unique_ptr<UdpTransport> transport_;
-    std::unique_ptr<sap::SapAnnouncer> announcer_;
-    std::unique_ptr<sap::SapReceiver> discovery_;
+    std::unique_ptr<Transport> transport_;
+    std::unique_ptr<platform::Announcer> announcer_;
+    std::unique_ptr<platform::Discovery> discovery_;
     std::deque<Source> found_;
     bool is_returned_{false};  ///< the caller has the first
     std::optional<Grandmaster> grandmaster_;
     StreamFormat format_;
     bool is_tone_;
     std::string name_;
-    bool is_realtime_{false};
     uint32_t link_offset_;
     std::optional<sdp::Session> input_;
     std::optional<sdp::Session> output_;
     std::unique_ptr<Sender> last_sender_;  ///< whose SDP the next one's is a new version of
 
-    std::mutex mutex_;
+    platform::Mutex mutex_;
     std::unique_ptr<Receiver> receiver_;
     std::unique_ptr<Sender> sender_;
     Playout playout_;
-    std::optional<Recorder> recorder_;
+    std::unique_ptr<platform::Player> player_;  ///< if there is one
     uint64_t recorded_from_;
     std::optional<uint64_t> heard_at_;  ///< when the last packet came, unless that is too long ago
     uint64_t lost_{0};                  ///< the receiver's count of samples, as last seen
@@ -591,8 +578,11 @@ struct engine
     bool is_sending_{false};
     bool is_heard_{false};  ///< since the last tick
 
-    std::atomic<bool> is_closing_{false};
-    std::thread audio_;
+    // how far PTP's time is ahead of the local clock's, as last set, and as the audio thread has it
+    std::atomic<int64_t> wanted_ahead_{NOT_SET};
+    int64_t ahead_{NOT_SET};
+
+    std::optional<platform::AudioThread> audio_;
 };
 
 engine_result engine_open(engine_config const* const config, engine** const out, char* const text) noexcept
@@ -604,26 +594,26 @@ engine_result engine_open(engine_config const* const config, engine** const out,
     if (!address) {
         return explain(text, ENGINE_UNSUPPORTED, "the destination is not an IPv4 address");
     }
-    auto transport = UdpTransport::open(config->interface);
+    auto transport = platform::open_transport(config->interface);
     if (!transport) {
         return explain(text, ENGINE_FAILED, transport.error().message());
     }
-    auto const index = ::if_nametoindex(config->interface);
-    auto announcer = sap::SapAnnouncer::open(index, (*transport)->local_address());
-    auto discovery = sap::SapReceiver::open(index);
+    auto announcer = platform::open_announcer(config->interface, (*transport)->local_address());
+    auto discovery = platform::open_discovery(config->interface);
     if (!announcer || !discovery) {
         auto const& error = announcer ? discovery.error() : announcer.error();
         return explain(text, ENGINE_FAILED, "SAP: " + error.message());
     }
-    int recording = -1;
+    std::unique_ptr<platform::Player> player;
     if (config->recording != nullptr) {
-        recording = ::open(config->recording, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0666);
-        if (recording < 0) {
-            return explain(text, ENGINE_FAILED, std::generic_category().message(errno));
+        auto opened = platform::Player::open(config->recording, config->channels);
+        if (!opened) {
+            return explain(text, ENGINE_FAILED, opened.error().message());
         }
+        player = std::move(*opened);
     }
     auto opened = std::make_unique<engine>(
-        std::move(*transport), std::move(*announcer), std::move(*discovery), *config, recording);
+        std::move(*transport), std::move(*announcer), std::move(*discovery), *config, std::move(player));
     if (auto const set = opened->set_destination({.address = *address, .port = config->port}); !set) {
         return explain(text, ENGINE_UNSUPPORTED, set.error().message());
     }
@@ -713,32 +703,7 @@ void engine_get_address(engine const* const engine, uint8_t address[4], uint8_t*
     for (size_t i = 0; i < 4; ++i) {
         address[i] = local.octet(i);
     }
-    *prefix = 32;
-    ifaddrs* all = nullptr;
-    if (getifaddrs(&all) != 0) {
-        return;
-    }
-    for (auto const* one = all; one != nullptr; one = one->ifa_next) {
-        if (one->ifa_addr == nullptr || one->ifa_netmask == nullptr || one->ifa_addr->sa_family != AF_INET) {
-            continue;
-        }
-        sockaddr_in is{};
-        sockaddr_in mask{};
-        std::memcpy(&is, one->ifa_addr, sizeof(is));
-        std::memcpy(&mask, one->ifa_netmask, sizeof(mask));
-        if (std::memcmp(&is.sin_addr, address, 4) == 0) {
-            *prefix = static_cast<uint8_t>(std::popcount(mask.sin_addr.s_addr));
-        }
-    }
-    freeifaddrs(all);
-}
-
-bool engine_knows_tai() noexcept
-{
-    timespec utc{};
-    clock_gettime(CLOCK_REALTIME, &utc);
-    // they are read one after the other, but tens of seconds apart
-    return now_ns() / SECOND_NS > static_cast<uint64_t>(utc.tv_sec) + 1;
+    *prefix = platform::prefix_length(local);
 }
 
 void engine_set_grandmaster(engine* const engine, uint8_t const* const identity, uint8_t const domain) noexcept
@@ -753,6 +718,11 @@ void engine_set_grandmaster(engine* const engine, uint8_t const* const identity,
         grandmaster->domain = domain;
     }
     engine->set_grandmaster(grandmaster);
+}
+
+void engine_set_time(engine* const engine, int64_t const ahead_of_utc) noexcept
+{
+    engine->set_time(ahead_of_utc);
 }
 
 void engine_poll(engine* const engine) noexcept

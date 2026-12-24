@@ -29,7 +29,7 @@ const CORE: &[&str] = &[
     "net/net_interface_info",
 ];
 
-const ENGINE: &[&str] = &["cpp/engine.cpp", "cpp/audio.cpp"];
+const ENGINE: &[&str] = &["cpp/engine.cpp", "cpp/audio.cpp", "cpp/linux/platform.cpp"];
 
 fn main() {
     println!("cargo::rerun-if-env-changed=STATUSBAR_DIR");
@@ -64,6 +64,8 @@ fn main() {
 
     // the engine first, as it needs the stack, whose headers are not to be warned about
     build
+        .include("cpp")
+        .include("cpp/linux")
         .flag("-isystem")
         .flag(&aes67)
         .flag("-isystem")

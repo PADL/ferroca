@@ -1,12 +1,14 @@
-//! The audio engine, as `cpp/engine.h` has it. This is the only unsafe code.
+//! The audio engine, as `cpp/engine.h` has it. This and `zephyr-aes67` share it, so it does without
+//! `std`. It is the only unsafe code.
 
+use alloc::{ffi::CString, format, string::String, vec, vec::Vec};
+use core::ffi::{CStr, c_char};
+use core::fmt;
+use core::mem::MaybeUninit;
+use core::net::Ipv4Addr;
+use core::ptr::{self, NonNull};
+use core::time::Duration;
 use ferroca::aes67::{Flow, l24};
-use std::ffi::{CStr, CString, c_char};
-use std::fmt;
-use std::mem::MaybeUninit;
-use std::net::Ipv4Addr;
-use std::ptr::{self, NonNull};
-use std::time::Duration;
 
 const TEXT: usize = 256;
 
@@ -84,7 +86,9 @@ unsafe extern "C" {
     fn engine_is_realtime(engine: *const RawEngine) -> bool;
     fn engine_recorded_from(engine: *const RawEngine) -> u64;
     fn engine_knows_tai() -> bool;
+    fn engine_read_clock(path: *const c_char, ahead_of_utc: *mut i64) -> bool;
     fn engine_set_grandmaster(engine: *mut RawEngine, identity: *const u8, domain: u8);
+    fn engine_set_time(engine: *mut RawEngine, ahead_of_utc: i64);
     fn engine_poll(engine: *mut RawEngine);
     fn engine_next_source(engine: *mut RawEngine, source: *mut RawSource) -> bool;
     fn engine_get_address(engine: *const RawEngine, address: *mut u8, prefix: *mut u8);
@@ -134,6 +138,13 @@ pub struct Stream {
 /// Whether the system knows how far TAI is from UTC, without which its time is not PTP's.
 pub fn knows_tai() -> bool {
     unsafe { engine_knows_tai() }
+}
+
+/// How far a PTP hardware clock is ahead of the system's UTC clock, in nanoseconds, or `None` if it
+/// cannot be read.
+pub fn read_clock(path: &CStr) -> Option<i64> {
+    let mut ahead = 0;
+    unsafe { engine_read_clock(path.as_ptr(), &mut ahead) }.then_some(ahead)
 }
 
 /// SAFETY: `s` is a string that ends with NUL.
@@ -186,7 +197,7 @@ impl fmt::Display for Error {
     }
 }
 
-impl std::error::Error for Error {}
+impl core::error::Error for Error {}
 
 /// Calls something that returns an `engine_result` and says why in the text it is given.
 fn check(call: impl FnOnce(*mut c_char) -> i32) -> Result<(), Error> {
@@ -279,6 +290,12 @@ impl Engine {
         let identity = identity.map_or(ptr::null(), |(identity, _)| identity.as_ptr());
         let domain = grandmaster.map_or(0, |(_, domain)| domain);
         unsafe { engine_set_grandmaster(self.0.as_ptr(), identity, domain) }
+    }
+
+    /// Has PTP's time be the system's UTC clock's and this many nanoseconds, rather than its TAI
+    /// clock's.
+    pub fn set_time(&self, ahead_of_utc: i64) {
+        unsafe { engine_set_time(self.0.as_ptr(), ahead_of_utc) }
     }
 
     /// Announces the connected output by SAP when that is due, and returns what has been heard
