@@ -313,6 +313,25 @@ impl ClassID {
         &self.0
     }
 
+    /// How deep in the class tree the class is, which its own elements are numbered at. The
+    /// three fields that say whose a vendor's class is are not a level each.
+    pub const fn level(&self) -> u16 {
+        let fields = match &self.0 {
+            Cow::Borrowed(fields) => fields,
+            Cow::Owned(fields) => fields.as_slice(),
+        };
+        let (mut level, mut index) = (0, 0);
+        while index < fields.len() {
+            if fields[index] == 0xffff {
+                index += 3;
+            } else {
+                level += 1;
+                index += 1;
+            }
+        }
+        level
+    }
+
     /// Whether this is `ancestor`, or a class derived from it.
     pub fn is_a(&self, ancestor: &ClassID) -> bool {
         self.0.starts_with(&ancestor.0)

@@ -120,11 +120,12 @@ macro_rules! flags {
 ///         write fade: Operation<f32, (), 1, 0> = 4;
 ///     }
 /// }
-/// assert_eq!(Dimmer::new("House Lights").role(), "House Lights");
+/// let dimmer = Dimmer::new("House Lights");
+/// assert_eq!(dimmer.level.id().to_string(), "4.1");
 /// ```
 ///
-/// Elements are numbered at the class's own level, the length of its ID. `read` and `write`
-/// say which locks keep other controllers from calling a method. An `Operation`'s numbers
+/// Elements are numbered at the class's own level: 4 here, whose it is not counting as one.
+/// `read` and `write` say which locks keep other controllers from calling a method. An `Operation`'s numbers
 /// are how many parameters it takes and returns.
 #[macro_export]
 macro_rules! oca_class {
@@ -158,7 +159,7 @@ macro_rules! oca_class {
         impl From<$parent> for $name {
             #[allow(unused_variables, dead_code)] // a class may add nothing to its parent's
             fn from(base: $parent) -> Self {
-                const LEVEL: u16 = [$($id),*].len() as u16;
+                const LEVEL: u16 = $name::CLASS.id.level();
                 let emitter = $crate::Object::root(&base).emitter();
                 let new = Self { $($item: <$ty>::new(emitter, LEVEL, $index),)* base };
                 $($(new.$item.set($initial);)?)*
@@ -183,7 +184,7 @@ macro_rules! oca_class {
             }
 
             fn slot(&self, level: u16, index: u16) -> Option<$crate::SlotRef<'_>> {
-                const LEVEL: u16 = [$($id),*].len() as u16;
+                const LEVEL: u16 = $name::CLASS.id.level();
                 if level != LEVEL {
                     return $crate::Object::slot(&self.base, level, index);
                 }
