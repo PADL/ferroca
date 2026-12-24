@@ -35,5 +35,9 @@ name = "tokio"
 required-features = ["tokio"]
 
 [[test]]
+name = "aes67"
+required-features = ["tokio"]
+
+[[test]]
 name = "milan"
 required-features = ["tokio"]

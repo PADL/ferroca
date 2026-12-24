@@ -27,6 +27,8 @@ const OURS: &str = "v=0\r\ns=Ours\r\nm=audio 5004 RTP/AVP 96\r\n";
 #[derive(Default)]
 struct Asked {
     calls: RefCell<Vec<String>>,
+    /// The last that it was given.
+    sdp: RefCell<String>,
     /// The method, by its first word here, that is to fail.
     failing: Cell<Option<(&'static str, Status)>>,
 }
@@ -49,10 +51,10 @@ impl Fake {
 }
 
 impl Streams for Fake {
-    async fn configure(&self, endpoint: Endpoint, sdp: &str, media: usize) -> Result<Flow, Status> {
-        self.ask(format!("configure {endpoint:?} {media}"))?;
-        assert!(sdp.starts_with("v=0"));
-        Ok(flow([239, 1, 2, 3 + media as u8]))
+    async fn configure(&self, endpoint: Endpoint, sdp: &str) -> Result<Flow, Status> {
+        *self.0.sdp.borrow_mut() = sdp.into();
+        self.ask(format!("configure {endpoint:?}"))?;
+        Ok(flow([239, 1, 2, 3]))
     }
 
     async fn clear(&self, endpoint: Endpoint) -> Result<(), Status> {
@@ -231,7 +233,7 @@ fn an_input_is_configured_connected_and_started() {
         let (device, _, asked) = device();
         let mut controller = Controller::connect(&device);
         configure(&mut controller, INPUT, SDP).await.unwrap();
-        assert_eq!(asked.take(), ["configure Input(0) 0"]);
+        assert_eq!(asked.take(), ["configure Input(0)"]);
         assert_eq!(state(&mut controller, INPUT).await, (Ready, 0));
         let (input, data) = endpoint(&mut controller, INPUT).await;
         assert_eq!(input.current_stream_mode.packet_time, 125e-6);
@@ -420,11 +422,11 @@ fn what_cannot_be_done_is_refused_and_changes_nothing() {
 
 #[test]
 fn a_stream_is_picked_out_of_several() {
-    let several = "v=0\r\no=- 1 1 IN IP4 192.0.2.1\r\ns=Two\r\nc=IN IP4 239.1.2.3/32\r\nt=0 0\r\n\
-        m=audio 5004 RTP/AVP 96\r\na=mid:p\r\na=label:left\r\n\
-        m=audio 5006/1 RTP/AVP 97\r\nc=IN IP4 239.1.2.4/32\r\na=mid:s\r\na=label:left\r\n";
-    // some have only line feeds
-    let unix = several.replace('\r', "");
+    let session = "v=0\r\no=- 1 1 IN IP4 192.0.2.1\r\ns=Two\r\nc=IN IP4 239.1.2.3/32\r\nt=0 0\r\n";
+    let first = "m=audio 5004 RTP/AVP 96\r\na=mid:p\r\na=label:left\r\n";
+    let second =
+        "m=audio 5006/1 RTP/AVP 97\r\nc=IN IP4 239.1.2.4/32\r\na=mid:s\r\na=label:left\r\n";
+    let several = format!("{session}a=group:DUP p s\r\n{first}{second}");
     run(async {
         let (device, _, asked) = device();
         let mut controller = Controller::connect(&device);
@@ -448,17 +450,21 @@ fn a_stream_is_picked_out_of_several() {
             (MediaIDType::TransportAddress4, "239.1.2.3", error),
             (MediaIDType::TransportAddress6, "[ff02::1]:5004", error),
         ] {
-            for sdp in [several, &unix] {
-                let parameters: Configure<'_> = (INPUT, sdp, kind, id);
+            // some have only line feeds
+            for end in ["\r\n", "\n"] {
+                let sdp = several.replace("\r\n", end);
+                let parameters: Configure<'_> = (INPUT, &sdp, kind, id);
                 let result: Result<(), _> =
                     controller.call(APPLICATION, (4, 5), 4, parameters).await;
                 assert_eq!(result, expected.map(|_| ()), "{kind:?} {id}");
-                let calls =
-                    expected.map(|index: usize| vec![format!("configure Input(0) {index}")]);
-                assert_eq!(asked.take(), calls.unwrap_or_default());
+                let chosen = expected.map(|index: usize| {
+                    format!("{session}{}", [first, second][index]).replace("\r\n", end)
+                });
+                assert_eq!(asked.sdp.take(), chosen.unwrap_or_default());
             }
         }
         let (_, data) = endpoint(&mut controller, INPUT).await;
+        assert_eq!(data.active_sdp, several.replace('\r', ""), "all of it");
         let chosen = (data.media_id_type, data.media_id.as_str());
         assert_eq!(chosen, (MediaIDType::TransportAddress4, "239.1.2.4:5006"));
     });
@@ -569,7 +575,7 @@ fn counters_are_reset() {
 struct Slow(Cell<bool>, Rc<Asked>);
 
 impl Streams for Slow {
-    async fn configure(&self, _: Endpoint, _: &str, _: usize) -> Result<Flow, Status> {
+    async fn configure(&self, _: Endpoint, _: &str) -> Result<Flow, Status> {
         Ok(flow([239, 1, 2, 3]))
     }
     async fn clear(&self, _: Endpoint) -> Result<(), Status> {

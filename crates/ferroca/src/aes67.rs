@@ -204,14 +204,14 @@ pub struct Flow {
 /// One is asked at a time. If one takes too long it is dropped where it waits, and so may be
 /// asked again for what it has done already, which is then to succeed.
 pub trait Streams {
-    /// Has an endpoint be for the stream that `sdp` describes in the media description
-    /// numbered `media`, from zero. If that is refused, whatever the endpoint is doing it goes
-    /// on with; if not, it is disconnected from it. Nothing is to be received or sent until
-    /// the controller asks for that.
+    /// Has an endpoint be for the stream that `sdp` describes. If that is refused, whatever
+    /// the endpoint is doing it goes on with; if not, it is disconnected from it. Nothing is
+    /// to be received or sent until the controller asks for that. There is only one stream in
+    /// `sdp`: any others that the controller's had are left out of it.
     ///
     /// Refuse what is not SDP with [`BadFormat`](Status::BadFormat) and a stream that the
     /// endpoint cannot carry with [`ParameterError`](Status::ParameterError).
-    async fn configure(&self, endpoint: Endpoint, sdp: &str, media: usize) -> Result<Flow, Status>;
+    async fn configure(&self, endpoint: Endpoint, sdp: &str) -> Result<Flow, Status>;
 
     /// Disconnects an endpoint and forgets what its stream was.
     async fn clear(&self, endpoint: Endpoint) -> Result<(), Status>;
@@ -469,8 +469,8 @@ impl<S: Streams> Control<S> {
             self.streams.clear(endpoint).await?;
             None
         } else {
-            let index = select_media(&sdp, kind, &media)?;
-            Some(self.streams.configure(endpoint, &sdp, index).await?)
+            let chosen = select_media(&sdp, kind, &media)?;
+            Some(self.streams.configure(endpoint, &chosen).await?)
         };
         let is_cleared = flow.is_none();
         show_flow(&application, id, flow, |data| {
@@ -634,11 +634,12 @@ fn show_flow(
     show_status(application, id, state, 0);
 }
 
-/// Which of the media descriptions in `sdp`, from zero, a controller means by `id`: the only
-/// one that has it. This reads no more of the SDP than it needs to for that.
-fn select_media(sdp: &str, kind: MediaIDType, id: &str) -> Result<usize, Status> {
+/// The SDP of one of the streams in `sdp`: the only one that has the `id` which a controller
+/// gives. This reads no more of it than it needs to for that.
+fn select_media(sdp: &str, kind: MediaIDType, id: &str) -> Result<String, Status> {
     #[derive(Default)]
     struct Media<'a> {
+        lines: Vec<&'a str>,
         port: Option<u16>,
         address: Option<Ipv4Addr>,
         label: Option<&'a str>,
@@ -650,13 +651,13 @@ fn select_media(sdp: &str, kind: MediaIDType, id: &str) -> Result<usize, Status>
         let address = line.strip_prefix("IN IP4 ")?.split('/').next()?;
         address.trim().parse::<Ipv4Addr>().ok()
     };
-    let mut lines = sdp.lines().map(str::trim_end);
-    if lines.next() != Some("v=0") {
+    if sdp.lines().next().map(str::trim_end) != Some("v=0") {
         return Err(Status::BadFormat);
     }
-    let mut session_address = None;
+    let mut session = Media::default();
     let mut all: Vec<Media<'_>> = Vec::new();
-    for line in lines {
+    for whole in sdp.split_inclusive('\n') {
+        let line = whole.trim_end();
         if let Some(line) = line.strip_prefix("m=") {
             // audio 5004 RTP/AVP 96, and a port may say how many, as 5004/1
             let port = line
@@ -665,20 +666,18 @@ fn select_media(sdp: &str, kind: MediaIDType, id: &str) -> Result<usize, Status>
                 .and_then(|port| port.split('/').next());
             all.push(Media {
                 port: port.and_then(|port| port.parse().ok()),
-                address: session_address,
+                address: session.address,
                 ..Default::default()
             });
-        } else if let Some(line) = line.strip_prefix("c=") {
-            match all.last_mut() {
-                Some(media) => media.address = address(line),
-                None => session_address = address(line),
-            }
-        } else if let Some(media) = all.last_mut() {
-            if let Some(label) = line.strip_prefix("a=label:") {
-                media.label = Some(label);
-            } else if let Some(mid) = line.strip_prefix("a=mid:") {
-                media.mid = Some(mid);
-            }
+        }
+        let media = all.last_mut().unwrap_or(&mut session);
+        media.lines.push(whole);
+        if let Some(line) = line.strip_prefix("c=") {
+            media.address = address(line);
+        } else if let Some(label) = line.strip_prefix("a=label:") {
+            media.label = Some(label);
+        } else if let Some(mid) = line.strip_prefix("a=mid:") {
+            media.mid = Some(mid);
         }
     }
     if all.is_empty() {
@@ -700,8 +699,10 @@ fn select_media(sdp: &str, kind: MediaIDType, id: &str) -> Result<usize, Status>
     let mut wanted = (0..)
         .zip(&all)
         .filter(|(index, media)| is_wanted(*index, media));
-    match (wanted.next(), wanted.next()) {
-        (Some((index, _)), None) => Ok(index),
-        _ => Err(Status::ParameterError),
-    }
+    let (Some((_, media)), None) = (wanted.next(), wanted.next()) else {
+        return Err(Status::ParameterError);
+    };
+    // a group is of streams that are no longer there
+    session.lines.retain(|line| !line.starts_with("a=group:"));
+    Ok(session.lines.concat() + &media.lines.concat())
 }
