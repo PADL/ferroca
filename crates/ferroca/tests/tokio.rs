@@ -157,6 +157,70 @@ fn a_property_subscription_is_to_that_property_alone() {
 }
 
 #[test]
+fn subscriptions_can_be_made_and_ended_by_the_list() {
+    run(async {
+        let config = Config {
+            max_subscriptions_per_controller: 3,
+            ..Default::default()
+        };
+        let (device, gain, mute) = configured_device(config);
+        let mut controller = Controller::connect(&device);
+        const NOBODY: ONo = 9999;
+        let normal = || (NotificationDeliveryMode::Normal, Vec::<u8>::new());
+        let events = |emitters: &[ONo]| -> Vec<Event> {
+            let event = |&emitter_ono| Event {
+                emitter_ono,
+                event_id: EventID::new(1, 1),
+            };
+            emitters.iter().map(event).collect()
+        };
+
+        // each is answered for by itself
+        let list = (events(&[GAIN, NOBODY, GAIN]), normal());
+        let statuses: Vec<Status> = controller.call(4, (3, 12), 3, list).await.unwrap();
+        assert_eq!(
+            statuses,
+            [Status::OK, Status::BadONo, Status::InvalidRequest]
+        );
+        gain.gain.set(1.0);
+        assert_eq!(controller.change::<f32>().await.1, 1.0);
+        let list = (events(&[GAIN, MUTE]), normal());
+        controller.call::<()>(4, (3, 13), 3, list).await.unwrap();
+        gain.gain.set(2.0);
+        assert!(controller.is_quiet().await);
+
+        // an emitter for each property
+        let (level, state) = (PropertyID::new(4, 1), PropertyID::new(4, 1));
+        let label = PropertyID::new(2, 3);
+        let list = (
+            vec![GAIN, MUTE, MUTE, GAIN],
+            vec![level, state, label, label],
+            normal(),
+        );
+        let statuses: Vec<Status> = controller.call(4, (3, 14), 4, list.clone()).await.unwrap();
+        // the last is one more than a controller may have
+        assert_eq!(
+            statuses,
+            [Status::OK, Status::OK, Status::OK, Status::OutOfMemory]
+        );
+        mute.state.set(MuteState::Unmuted);
+        assert_eq!(controller.change::<MuteState>().await.0, MUTE);
+        gain.label.set("Unheard".into());
+        controller.call::<()>(4, (3, 15), 4, list).await.unwrap();
+        mute.state.set(MuteState::Muted);
+        assert!(controller.is_quiet().await);
+
+        let uneven = (vec![GAIN, MUTE], vec![level], normal());
+        for method in [14, 15] {
+            let answer = controller
+                .call::<()>(4, (3, method), 4, uneven.clone())
+                .await;
+            assert_eq!(answer, Err(Status::InvalidRequest));
+        }
+    });
+}
+
+#[test]
 fn an_ev1_subscriber_gets_its_context_back() {
     run(async {
         let (device, gain, _) = device();
@@ -463,7 +527,11 @@ fn a_lock_keeps_others_out_until_its_holder_goes() {
             Err(Status::Locked)
         );
         assert!(b.call::<(f32, f32, f32)>(GAIN, (4, 1), 0, ()).await.is_ok());
+        let role: Result<String, _> = b.call(GAIN, (1, 5), 0, ()).await;
+        assert!(role.is_ok());
         a.call::<()>(GAIN, (1, 3), 0, ()).await.unwrap(); // nor read
+        assert_eq!(b.call::<()>(GAIN, (1, 5), 0, ()).await, Err(Status::Locked));
+        assert_eq!(a.call(GAIN, (1, 5), 0, ()).await, role);
         assert_eq!(b.call::<()>(GAIN, (4, 1), 0, ()).await, Err(Status::Locked));
         assert_eq!(b.call::<()>(GAIN, (1, 4), 0, ()).await, Err(Status::Locked));
         assert_eq!(
@@ -485,6 +553,9 @@ fn a_lock_keeps_others_out_until_its_holder_goes() {
             c.call::<()>(GAIN, (4, 2), 1, 2.0f32).await,
             Err(Status::Locked)
         );
+        assert!(c.call::<String>(GAIN, (1, 5), 0, ()).await.is_ok());
+        b.call::<()>(1, (1, 3), 0, ()).await.unwrap();
+        assert_eq!(c.call::<()>(GAIN, (1, 5), 0, ()).await, Err(Status::Locked));
     });
 }
 

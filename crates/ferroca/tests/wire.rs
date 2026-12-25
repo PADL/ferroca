@@ -110,6 +110,28 @@ fn a_bitstring_starts_at_the_top_of_its_first_byte() {
 }
 
 #[test]
+fn a_grid_is_its_dimensions_and_then_its_rows() {
+    let grid = Array2D::new(3, 2, vec![1u8, 2, 3, 4, 5, 6]).unwrap();
+    assert_eq!((grid.get(2, 0), grid.get(0, 1)), (Some(&3), Some(&4)));
+    assert_eq!((grid.get(3, 0), grid.get(0, 2)), (None, None));
+    round_trip(grid, &[0, 3, 0, 2, 1, 2, 3, 4, 5, 6]);
+    assert_eq!(Array2D::new(3, 2, vec![1u8]), None);
+    assert_eq!(
+        Array2D::<u8>::from_bytes(&[0xff, 0xff, 0xff, 0xff, 1]),
+        Err(WireError::Truncated)
+    );
+}
+
+#[test]
+fn a_long_list_has_a_32_bit_count() {
+    round_trip(List32(vec![7u16, 8]), &[0, 0, 0, 2, 0, 7, 0, 8]);
+    assert_eq!(
+        List32::<u16>::from_bytes(&[0xff, 0xff, 0xff, 0xff, 0]),
+        Err(WireError::Truncated)
+    );
+}
+
+#[test]
 fn an_enumeration_refuses_values_it_does_not_have() {
     assert_eq!(MuteState::from_bytes(&[3]), Err(WireError::Invalid));
     assert_eq!(
@@ -117,7 +139,7 @@ fn an_enumeration_refuses_values_it_does_not_have() {
         Err(WireError::Invalid)
     );
     round_trip(TimeDeliveryMechanism::Vendor(200), &[200]);
-    round_trip(TimeDeliveryMechanism::GPS, &[13]);
+    round_trip(TimeDeliveryMechanism::GPS, &[12]);
 }
 
 #[test]

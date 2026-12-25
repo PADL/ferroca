@@ -5,9 +5,7 @@ mod emit;
 mod model;
 mod types;
 
-use model::{
-    Class, Direction, ElementId, Item, Kind, Model, Operation, Parameter, Property, Result,
-};
+use model::{Class, Direction, ElementId, Kind, Model, Operation, Parameter, Property, Result};
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -19,12 +17,12 @@ struct Overrides {
     class_names: BTreeMap<String, String>,
     class_versions: BTreeMap<String, u16>,
     typedefs: BTreeMap<String, String>,
-    enum_values: BTreeMap<String, BTreeMap<String, i64>>,
-    more_enum_values: BTreeMap<String, BTreeMap<String, i64>>,
     drop_properties: BTreeMap<String, Vec<String>>,
     more_properties: BTreeMap<String, BTreeMap<String, MoreProperty>>,
     /// Of all that a method takes and returns.
     method_types: BTreeMap<String, BTreeMap<String, String>>,
+    /// What a method returns, though the model says that it takes it.
+    method_results: BTreeMap<String, BTreeMap<String, String>>,
     property_types: BTreeMap<String, BTreeMap<String, String>>,
     initial: BTreeMap<String, BTreeMap<String, String>>,
 }
@@ -85,11 +83,16 @@ impl Overrides {
             }
             class.properties.sort_by_key(|p| p.id);
             for (name, ty) in self.method_types.get(&class.name).into_iter().flatten() {
-                let method = class.methods.iter_mut().find(|m| m.name == *name);
-                let method = method.ok_or_else(|| format!("{} has no {name}", class.name))?;
-                for parameter in &mut method.parameters {
+                for parameter in &mut method(class, name)?.parameters {
                     parameter.ty.clone_from(ty);
                 }
+            }
+            for (name, result) in self.method_results.get(&class.name).into_iter().flatten() {
+                let parameters = &mut method(class, name)?.parameters;
+                let found = parameters.iter_mut().find(|p| p.name == *result);
+                found
+                    .ok_or_else(|| format!("{name} has no {result}"))?
+                    .direction = Direction::Out;
             }
             for (name, value) in self.initial.get(&class.name).into_iter().flatten() {
                 property(class, name)?.initial = Some(value.clone());
@@ -106,22 +109,6 @@ impl Overrides {
                 datatype.kind = Kind::Typedef(base);
             }
         }
-        for (name, values) in self.enum_values {
-            if let Some(Kind::Enum { items, .. }) =
-                model.datatypes.get_mut(&name).map(|d| &mut d.kind)
-            {
-                for item in items {
-                    item.value = values.get(&item.name).copied().unwrap_or(item.value);
-                }
-            }
-        }
-        for (name, values) in self.more_enum_values {
-            if let Some(Kind::Enum { items, .. }) =
-                model.datatypes.get_mut(&name).map(|d| &mut d.kind)
-            {
-                items.extend(values.into_iter().map(|(name, value)| Item { name, value }));
-            }
-        }
         Ok(())
     }
 }
@@ -129,6 +116,11 @@ impl Overrides {
 fn property<'a>(class: &'a mut Class, name: &str) -> Result<&'a mut Property> {
     let property = class.properties.iter_mut().find(|p| p.name == name);
     property.ok_or_else(|| format!("{} has no {name}", class.name).into())
+}
+
+fn method<'a>(class: &'a mut Class, name: &str) -> Result<&'a mut Operation> {
+    let method = class.methods.iter_mut().find(|m| m.name == name);
+    method.ok_or_else(|| format!("{} has no {name}", class.name).into())
 }
 
 fn read(path: &Path) -> Result<Model> {

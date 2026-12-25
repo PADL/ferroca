@@ -105,13 +105,17 @@ impl<T: Encode> Encode for Vec<T> {
 impl<T: Decode> Decode for Vec<T> {
     fn decode(reader: &mut Reader<'_>) -> Result<Self> {
         let count = usize::from(u16::decode(reader)?);
-        // a count is not to be believed until the items have been seen
-        let mut items = Vec::with_capacity(count.min(reader.remaining()).min(64));
-        for _ in 0..count {
-            items.push(T::decode(reader)?);
-        }
-        Ok(items)
+        decode_items(reader, count)
     }
+}
+
+fn decode_items<T: Decode>(reader: &mut Reader<'_>, count: usize) -> Result<Vec<T>> {
+    // a count is not to be believed until the items have been seen
+    let mut items = Vec::with_capacity(count.min(reader.remaining()).min(64));
+    for _ in 0..count {
+        items.push(T::decode(reader)?);
+    }
+    Ok(items)
 }
 
 /// A fixed number of items, with no count.
@@ -207,6 +211,82 @@ impl Decode for LongBlob {
                 .take(usize::try_from(count).map_err(|_| WireError::Truncated)?)?
                 .into(),
         ))
+    }
+}
+
+/// Items with a 32-bit count, where a list, `Vec<T>`, has a 16-bit one.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct List32<T>(pub Vec<T>);
+
+impl<T: Encode> Encode for List32<T> {
+    fn encode(&self, out: &mut Vec<u8>) -> Result<()> {
+        u32::try_from(self.0.len())
+            .map_err(|_| WireError::TooLong)?
+            .encode(out)?;
+        self.0.iter().try_for_each(|item| item.encode(out))
+    }
+}
+
+impl<T: Decode> Decode for List32<T> {
+    fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        let count = usize::try_from(u32::decode(reader)?).map_err(|_| WireError::Truncated)?;
+        decode_items(reader, count).map(Self)
+    }
+}
+
+/// A grid, encoded as its numbers of columns and rows and then its items, a row at a time.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Array2D<T> {
+    columns: u16,
+    rows: u16,
+    items: Vec<T>,
+}
+
+impl<T> Array2D<T> {
+    /// Makes one of the items, a row at a time, or nothing if they do not fill it exactly.
+    pub fn new(columns: u16, rows: u16, items: Vec<T>) -> Option<Self> {
+        (items.len() == usize::from(columns) * usize::from(rows)).then_some(Self {
+            columns,
+            rows,
+            items,
+        })
+    }
+
+    pub fn columns(&self) -> u16 {
+        self.columns
+    }
+
+    pub fn rows(&self) -> u16 {
+        self.rows
+    }
+
+    /// A row at a time.
+    pub fn items(&self) -> &[T] {
+        &self.items
+    }
+
+    pub fn get(&self, column: u16, row: u16) -> Option<&T> {
+        let index = usize::from(row) * usize::from(self.columns) + usize::from(column);
+        self.items.get(index).filter(|_| column < self.columns)
+    }
+}
+
+impl<T: Encode> Encode for Array2D<T> {
+    fn encode(&self, out: &mut Vec<u8>) -> Result<()> {
+        (self.columns, self.rows).encode(out)?;
+        self.items.iter().try_for_each(|item| item.encode(out))
+    }
+}
+
+impl<T: Decode> Decode for Array2D<T> {
+    fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        let (columns, rows) = Decode::decode(reader)?;
+        let count = usize::from(columns) * usize::from(rows);
+        Ok(Self {
+            columns,
+            rows,
+            items: decode_items(reader, count)?,
+        })
     }
 }
 

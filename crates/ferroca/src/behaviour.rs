@@ -527,7 +527,7 @@ fn search(
 /// Whether a method only adds or removes a subscription of the controller's own.
 pub(crate) fn is_subscribing(object: &dyn Object, method: (u16, u16)) -> bool {
     // all but Disable- and ReEnableNotifications, and GetMaximumSubscriberContextLength
-    object.cast::<SubscriptionManager>().is_some() && matches!(method, (3, 1 | 2 | 5 | 6 | 8..=11))
+    object.cast::<SubscriptionManager>().is_some() && matches!(method, (3, 1 | 2 | 5 | 6 | 8..=15))
 }
 
 fn subscribe(
@@ -560,6 +560,31 @@ fn subscribe(
         ) = parameters.read(4)?;
         Ok((emitter, property, mode))
     };
+    let read_ev2_list = || {
+        let (events, mode, _): (Vec<Event>, NotificationDeliveryMode, NetworkAddress) =
+            parameters.read(3)?;
+        let one = |e: Event| (e.emitter_ono, new(e.event_id, None, Subscriber::Ev2));
+        Ok((events.into_iter().map(one).collect::<Vec<_>>(), mode))
+    };
+    // an emitter and a property for each
+    let read_property_ev2_list = || {
+        let (emitters, properties, mode, _): (
+            Vec<ONo>,
+            Vec<PropertyID>,
+            NotificationDeliveryMode,
+            NetworkAddress,
+        ) = parameters.read(4)?;
+        if emitters.len() != properties.len() {
+            return Err(Status::InvalidRequest);
+        }
+        let one = |property| new(changed, Some(property), Subscriber::Ev2);
+        let all = emitters.into_iter().zip(properties.into_iter().map(one));
+        Ok((all.collect::<Vec<_>>(), mode))
+    };
+    let add = |emitter, subscription, mode| {
+        let held = held_by(device, controller);
+        add(device, controller, emitter, subscription, mode, held)
+    };
     Some(match method {
         // AddSubscription
         (3, 1) => parameters.read(5).and_then(
@@ -571,8 +596,6 @@ fn subscribe(
                 NetworkAddress,
             )| {
                 add(
-                    device,
-                    controller,
                     event.emitter_ono,
                     new(event.event_id, None, ev1(method, context)),
                     mode,
@@ -615,8 +638,6 @@ fn subscribe(
                 Delivery,
             )| {
                 add(
-                    device,
-                    controller,
                     emitter,
                     new(changed, Some(property), ev1(method, context)),
                     mode,
@@ -642,8 +663,6 @@ fn subscribe(
         // AddSubscription2
         (3, 8) => read_ev2().and_then(|(event, mode)| {
             add(
-                device,
-                controller,
                 event.emitter_ono,
                 new(event.event_id, None, Subscriber::Ev2),
                 mode,
@@ -659,13 +678,7 @@ fn subscribe(
         }),
         // AddPropertyChangeSubscription2
         (3, 10) => read_property_ev2().and_then(|(emitter, property, mode)| {
-            add(
-                device,
-                controller,
-                emitter,
-                new(changed, Some(property), Subscriber::Ev2),
-                mode,
-            )
+            add(emitter, new(changed, Some(property), Subscriber::Ev2), mode)
         }),
         // RemovePropertyChangeSubscription2
         (3, 11) => read_property_ev2().and_then(|(emitter, property, _)| {
@@ -675,8 +688,49 @@ fn subscribe(
                 &new(changed, Some(property), Subscriber::Ev2),
             )
         }),
+        // AddSubscription2List
+        (3, 12) => read_ev2_list().and_then(|(all, mode)| add_all(device, controller, all, mode)),
+        // RemoveSubscription2List
+        (3, 13) => read_ev2_list().and_then(|(all, _)| remove_all(device, &all)),
+        // AddPropertyChangeSubscription2List
+        (3, 14) => {
+            read_property_ev2_list().and_then(|(all, mode)| add_all(device, controller, all, mode))
+        }
+        // RemovePropertyChangeSubscription2List
+        (3, 15) => read_property_ev2_list().and_then(|(all, _)| remove_all(device, &all)),
         _ => return None,
     })
+}
+
+/// How many subscriptions a controller has.
+fn held_by(device: &Inner, controller: &Controller) -> usize {
+    let all = device.subscriptions.borrow();
+    let is_theirs = |s: &&Subscription| s.session == controller.session;
+    all.values().flatten().filter(is_theirs).count()
+}
+
+/// Adds each as if by itself, and answers with a status for each.
+fn add_all(
+    device: &Inner,
+    controller: &Controller,
+    all: Vec<(ONo, Subscription)>,
+    mode: NotificationDeliveryMode,
+) -> Answer {
+    let mut held = held_by(device, controller);
+    let mut statuses = Vec::with_capacity(all.len());
+    for (emitter, subscription) in all {
+        let added = add(device, controller, emitter, subscription, mode, held);
+        held += usize::from(added.is_ok());
+        statuses.push(added.err().unwrap_or(Status::OK));
+    }
+    Reply::new(1, &statuses)
+}
+
+fn remove_all(device: &Inner, all: &[(ONo, Subscription)]) -> Answer {
+    for (emitter, subscription) in all {
+        remove(device, *emitter, subscription)?;
+    }
+    DONE
 }
 
 fn add(
@@ -685,6 +739,7 @@ fn add(
     emitter: ONo,
     subscription: Subscription,
     mode: NotificationDeliveryMode,
+    held: usize,
 ) -> Answer {
     // there is no other way to deliver them than on the controller's own connection
     if mode != NotificationDeliveryMode::Normal {
@@ -701,11 +756,6 @@ fn add(
         return Err(Status::InvalidRequest);
     }
     let mut all = device.subscriptions.borrow_mut();
-    let held = all
-        .values()
-        .flatten()
-        .filter(|s| s.session == subscription.session)
-        .count();
     if held >= device.config.max_subscriptions_per_controller {
         return Err(Status::OutOfMemory);
     }

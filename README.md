@@ -20,7 +20,7 @@ serve_tcp(&device, &TcpListener::bind("0.0.0.0:65000").await?).await?;
 - **Async handlers.** Setting a property can wait for the hardware. If that fails, the
   controller is told why and nothing changes. A slow object holds up only itself.
 - **`no_std`, with `alloc`.** Everything runs on one thread and nothing is spawned.
-- **Standard classes and datatypes** are generated from the AES70-2 2023 model.
+- **Standard classes and datatypes** are generated from the AES70-2 2024 model.
 - **Transports:** TCP, UDP and Unix sockets on tokio. Others need only `embedded-io-async`'s
   `Read` and `Write`; the [Zephyr example](examples/zephyr) shows how.
 - **Found by mDNS**, as `_oca._tcp`, with the `mdns` feature or Zephyr's own responder.

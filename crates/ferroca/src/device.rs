@@ -569,14 +569,17 @@ impl Inner {
         let (root, session) = (object.root(), controller.session);
         let method = (command.method.def_level, command.method.method_index);
         let check = |access| self.check_access(controller, &*object, Some(command.method), access);
-        // what every object answers, whoever has locked it: a controller has to be able to
-        // find out what it is and that it is locked
+        // what every object answers, and all but its role whoever has locked it: a controller
+        // has to be able to find out what it is and that it is locked
         if method.0 == 1 {
             check(match method.1 {
                 // SetLockNoReadWrite, Unlock and SetLockNoWrite
                 3 | 4 | 6 => Access::Write,
                 _ => Access::Read,
             })?;
+            if method.1 == 5 {
+                self.check_locks(session, root, Access::Read)?;
+            }
             command.parameters.read::<()>(0)?;
             return self.answer_root(session, &*object, method.1);
         }
@@ -587,10 +590,7 @@ impl Inner {
         if !is_subscribing {
             check(found.action.access())?;
         }
-        // locking the device manager locks the whole device
-        for locked in [self.device_manager.root(), root] {
-            locked.check_lock(session, found.action.access())?;
-        }
+        self.check_locks(session, root, found.action.access())?;
         self.recount_before(&*object, method);
         if !found.slot.is_implemented()
             && let Some(answer) =
@@ -604,6 +604,13 @@ impl Inner {
             None => command.parameters,
         };
         found.slot.perform(found.action, parameters).await
+    }
+
+    /// Refuses what another controller's lock is there to prevent. Locking the device
+    /// manager locks the whole device.
+    fn check_locks(&self, session: SessionId, root: &Root, access: Access) -> Result<(), Status> {
+        self.device_manager.root().check_lock(session, access)?;
+        root.check_lock(session, access)
     }
 
     fn answer_root(

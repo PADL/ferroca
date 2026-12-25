@@ -26,6 +26,20 @@ jobs:
         env:
           RUSTDOCFLAGS: -D warnings
 
+  # another implementation's controller, which is GPL: run it, but copy nothing from it
+  aes70js:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/checkout@v5
+        with:
+          repository: DeutscheSoft/AES70.js
+          ref: efcb834358f4dd0025c7ee9f503f3465d882f681
+          path: aes70js
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: cargo build -p ferroca --features tokio --example actuators
+      - run: crates/ferroca/tests/aes70js.sh aes70js target/debug/examples/actuators
+
   # the oldest compiler that Cargo.toml says will do, and no std
   embedded:
     runs-on: ubuntu-latest

@@ -4,7 +4,7 @@
 //! `BTreeMap` and `OcaMultiMap` is `Vec<(K, V)>`.
 #![allow(non_camel_case_types)] // some of the model's names are clearest with their underscores
 
-pub use crate::wire::{Bitstring, ClassID, LongBlob, Variant};
+pub use crate::wire::{Array2D, Bitstring, ClassID, List32, LongBlob, Variant};
 use crate::wire::{Encode, Result};
 #[doc(hidden)]
 pub use alloc::vec::Vec;
@@ -12,6 +12,81 @@ use alloc::{collections::BTreeMap, string::String};
 use core::fmt;
 
 include!("generated/types.rs");
+
+// The 2024 model leaves these to the adaptations: they are the 2023 model's.
+
+pub type IP4Address = String;
+
+pub type IP4AddressAndPrefix = String;
+
+enumeration! {
+    pub enum IP4AutoconfigMode: u8 {
+        #[default]
+        None = 0,
+        DHCP = 1,
+        DHCP_LINKLOCAL = 2,
+        LINKLOCAL = 3,
+    }
+}
+
+record! {
+    #[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord)]
+    pub struct IP4Gateway {
+        pub destination_prefix: IP4AddressAndPrefix,
+        pub gateway_address: IP4Address,
+        pub metric: u16,
+    }
+}
+
+record! {
+    #[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord)]
+    pub struct IP4NetworkSettings {
+        pub address_and_prefix: IP4AddressAndPrefix,
+        pub autoconfig_mode: IP4AutoconfigMode,
+        pub dhcp_server_address: IP4Address,
+        pub default_gateway_address: IP4Address,
+        pub additional_gateways: Vec<IP4Gateway>,
+        pub dns_server_addresses: Vec<IP4Address>,
+        pub additional_parameters: ParameterRecord,
+    }
+}
+
+pub type IP6Address = String;
+
+pub type IP6AddressAndPrefix = String;
+
+enumeration! {
+    pub enum IP6AutoconfigMode: u8 {
+        #[default]
+        NONE = 0,
+        SLAAC = 1,
+        DHCP_STATELESS = 2,
+        DHCP_STATEFUL = 3,
+    }
+}
+
+record! {
+    #[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord)]
+    pub struct IP6Gateway {
+        pub destination_prefix: IP6AddressAndPrefix,
+        pub gateway_address: IP6Address,
+        pub metric: u16,
+    }
+}
+
+record! {
+    #[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord)]
+    pub struct IP6NetworkSettings {
+        pub address_and_prefix: IP6AddressAndPrefix,
+        pub autoconfig_mode: IP6AutoconfigMode,
+        pub link_local_address: IP6Address,
+        pub dhcp_server_address: IP6Address,
+        pub default_gateway_address: IP6Address,
+        pub additional_gateways: Vec<IP6Gateway>,
+        pub dns_server_addresses: Vec<IP6Address>,
+        pub additional_parameters: ParameterRecord,
+    }
+}
 
 /// In hexadecimal, without the reserved byte, as DNS-SD has it.
 impl fmt::Display for ModelGUID {

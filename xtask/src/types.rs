@@ -89,9 +89,10 @@ impl Type {
             ("OcaBlob", []) => "Vec<u8>".into(),
             ("OcaLongBlob" | "OcaBitstring" | "OcaClassID", []) => self.name[3..].into(),
             ("OcaBlobFixedLen", [n]) => format!("[u8; {n}]"),
-            ("OcaArray1D", [n, item]) => format!("[{item}; {n}]"),
+            ("OcaArray1D", [item, n]) => format!("[{item}; {n}]"),
             ("OcaList", [item]) => format!("Vec<{item}>"),
-            ("OcaList2D", [item]) => format!("Vec<Vec<{item}>>"),
+            ("OcaArray2D" | "OcaList2D", [item]) => format!("Array2D<{item}>"),
+            ("OcaList32", [item]) => format!("List32<{item}>"),
             ("OcaMap", [key, value]) => format!("BTreeMap<{key}, {value}>"),
             ("OcaMultiMap", [key, value]) => format!("Vec<({key}, {value})>"),
             ("OcaVariant", [first, second]) => format!("Variant<{first}, {second}>"),
@@ -125,7 +126,9 @@ impl Type {
         }
         match resolved.name.as_str() {
             "OcaString" | "OcaBlob" | "OcaLongBlob" | "OcaBitstring" | "OcaClassID" | "OcaList"
-            | "OcaList2D" | "OcaMap" | "OcaMultiMap" => traits.copy = false,
+            | "OcaList32" | "OcaArray2D" | "OcaList2D" | "OcaMap" | "OcaMultiMap" => {
+                traits.copy = false;
+            }
             "OcaFloat32" | "OcaFloat64" => traits.total = false,
             name => {
                 if let Some(Kind::Struct(fields)) = model.datatypes.get(name).map(|d| &d.kind) {
@@ -139,8 +142,11 @@ impl Type {
                 }
             }
         }
-        // these two hold bytes, and have no order
-        if matches!(resolved.name.as_str(), "OcaLongBlob" | "OcaBitstring") {
+        // the library's own types for these have no order
+        if matches!(
+            resolved.name.as_str(),
+            "OcaLongBlob" | "OcaBitstring" | "OcaList32" | "OcaArray2D" | "OcaList2D"
+        ) {
             traits.total = false;
         }
         Ok(traits)

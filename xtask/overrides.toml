@@ -1,4 +1,4 @@
-# What AES70-2-2023-231218.xmi leaves out or gets wrong. Each entry says why.
+# What AES70-2-2024-AnnexA.xmi leaves out or gets wrong. Each entry says why.
 
 [class_names]
 # the model leaves this class's name blank; it is named where others refer to it
@@ -9,27 +9,18 @@
 OcaNetworkApplication = 3
 OcaCounterNotifier = 3
 OcaCounterSetAgent = 3
+OcaMediaTransportApplication = 3
+OcaNetworkInterface = 3
 
 [typedefs]
 # the model gives only the container of these, and not what it holds
 OcaONoPath = "OcaList<OcaONo>"
 OcaRolePath = "OcaList<OcaString>"
 OcaOrganizationID = "OcaBlobFixedLen<3>"
+OcaGroupExceptionEventData = "OcaList<OcaGroupException>"
 # a variant whose types the model does not list; these are the only two it can mean, but
 # their order is a guess, so do not rely on it for the task scheduler
 OcaWhen = "OcaVariant<OcaWhenPhysicalAbsolute,OcaWhenPhysicalRelative>"
-
-[enum_values.OcaTimeDeliveryMechanism]
-# the model gives 12 to both TerrestrialRadio and GPS; other implementations number on from it
-GPS = 13
-Galileo = 14
-GLONASS = 15
-Beidou = 16
-INRSS = 17
-
-[more_enum_values.OcaStatus]
-# new in AES70-2024
-Busy = 17
 
 [drop_properties]
 # left from before the property was renamed, with the same ID but not marked deprecated
@@ -43,6 +34,10 @@ OcaMediaTransportApplication = { EndpointCounterSets = "OcaMap<OcaMediaStreamEnd
 [method_types]
 # the model has OcaUint8, but the property is an OcaUint16
 OcaNetworkInterface = { GetPrecedence = "OcaUint16", SetPrecedence = "OcaUint16" }
+
+[method_results]
+# the model has it as a parameter, unlike that of AddSubscription2List
+OcaSubscriptionManager = { AddPropertyChangeSubscription2List = "ResultStatuses" }
 
 [more_properties.OcaTimeSource]
 # the deprecated names of 3.2 and 3.3, which SwiftOCA has with numbers of their own
