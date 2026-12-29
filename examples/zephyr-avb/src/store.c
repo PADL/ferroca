@@ -11,7 +11,19 @@
 #include <zephyr/kvss/zms.h>
 #include <zephyr/storage/flash_map.h>
 
-#define PARTITION storage_partition
+#define STORE storage_partition
+
+/* Erasing some flash stops everything for as long as that takes, which sound would not survive. So if
+ * there is not much room left, this is done now, before there is any. */
+static void make_room(struct zms_fs *fs)
+{
+	const ssize_t left = zms_active_sector_free_space(fs);
+	const int error = left < 0 ? (int)left : left < fs->sector_size / 2 ? zms_sector_use_next(fs) : 0;
+
+	if (error != 0) {
+		printk("there may be little room for what is to be kept: %d\n", error);
+	}
+}
 
 /* Null if it cannot be used. Everything here is on the one thread. */
 static struct zms_fs *store(void)
@@ -22,18 +34,20 @@ static struct zms_fs *store(void)
 	if (error == -EAGAIN) {
 		struct flash_pages_info page;
 
-		fs.flash_device = PARTITION_DEVICE(PARTITION);
-		fs.offset = PARTITION_OFFSET(PARTITION);
+		fs.flash_device = PARTITION_DEVICE(STORE);
+		fs.offset = PARTITION_OFFSET(STORE);
 		error = device_is_ready(fs.flash_device)
 				? flash_get_page_info_by_offs(fs.flash_device, fs.offset, &page)
 				: -ENODEV;
 		if (error == 0) {
 			fs.sector_size = page.size;
-			fs.sector_count = PARTITION_SIZE(PARTITION) / page.size;
+			fs.sector_count = PARTITION_SIZE(STORE) / page.size;
 			error = zms_mount(&fs);
 		}
 		if (error != 0) {
 			printk("nothing will be kept for the next start: %d\n", error);
+		} else {
+			make_room(&fs);
 		}
 	}
 	return error == 0 ? &fs : NULL;

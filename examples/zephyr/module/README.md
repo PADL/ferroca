@@ -75,10 +75,12 @@ The AES67 and Milan examples both have these, from `../port/src/controls.rs`:
 | 8197 | Clock Adjustment (ppm) | how much faster the codec's clock has been made |
 | 8198 | Interruptions | times that too little sound came, or too much |
 | 8208 | Board | |
-| 8209 | Identify | blinks the LED |
-| 8210 | Button | tells controllers when it is pressed |
+| 8209 | Identify | lights the LED for 5 s |
+| 8210 | Button | does the same, and tells controllers that it was pressed |
 
-What a board does not have is left out, so a Nucleo has only the last three.
+What a board does not have is left out, so a Nucleo has only the last three, and one with neither an LED
+nor a button has only Identify of those. In the Milan example that is also the entity's `IDENTIFY` control:
+whether OCA, an AVDECC controller or the button has it lit, all of them see that it is, and then is not.
 
 ## Launch times
 

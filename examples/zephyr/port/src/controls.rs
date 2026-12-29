@@ -1,10 +1,12 @@
-//! What controllers can do with the board itself, whatever the device does: its headphones, an LED
-//! that says which device it is, and a button that says the same to controllers.
+//! What controllers can do with the board itself, whatever the device does: its headphones, and
+//! have it say which device it is, by an LED. A button does that too, and tells controllers.
 //!
-//! What the board does not have is left out. See `controls.c`.
+//! What the board does not have is left out, but for the identifying, as other protocols may have
+//! that too. See `controls.c`.
 
 use crate::{Error, Reactor, println};
 use alloc::rc::Rc;
+use core::cell::Cell;
 use core::time::Duration;
 use ferroca::classes::{
     AudioLevelSensor, Block, Float32Sensor, Gain, IdentificationActuator, IdentificationSensor,
@@ -17,6 +19,8 @@ use ferroca::{AddError, Clock, Device, Status};
 const FIRST_ONO: ONo = 8192;
 /// Where the meters end.
 const SILENCE: f32 = -120.0;
+/// How long it identifies itself for, whoever asked it to.
+const IDENTIFYING: Duration = Duration::from_secs(5);
 
 #[repr(C)]
 #[derive(Default)]
@@ -66,8 +70,12 @@ impl Board {
 
 pub struct Controls {
     headphones: Option<Headphones>,
-    led: Option<Rc<IdentificationActuator>>,
+    has_led: bool,
+    identify: Rc<IdentificationActuator>,
+    /// When to stop identifying, once that is known.
+    until: Rc<Cell<Option<Duration>>>,
     button: Option<Rc<IdentificationSensor>>,
+    was_pressed: Cell<bool>,
 }
 
 fn has(what: &str, opened: i32) -> bool {
@@ -163,47 +171,83 @@ impl Controls {
             .transpose()?;
 
         let first = FIRST_ONO + 16;
-        let mut controls = Self {
-            headphones,
-            led: None,
-            button: None,
+        let block = device.add_numbered(&device.root(), first, Block::new("Board"))?;
+        let identify = IdentificationActuator::new("Identify");
+        let identify = device.add_numbered(&block, first + 1, identify)?;
+        let button = || {
+            let button = IdentificationSensor::new("Button");
+            button.reading_state.set(SensorReadingState::Valid);
+            device.add_numbered(&block, first + 2, button)
         };
-        if board.has_led || board.has_button {
-            let block = device.add_numbered(&device.root(), first, Block::new("Board"))?;
-            if board.has_led {
-                let led = IdentificationActuator::new("Identify");
-                controls.led = Some(device.add_numbered(&block, first + 1, led)?);
-            }
-            if board.has_button {
-                let button = IdentificationSensor::new("Button");
-                button.reading_state.set(SensorReadingState::Valid);
-                controls.button = Some(device.add_numbered(&block, first + 2, button)?);
-            }
-        }
+        let controls = Self {
+            headphones,
+            has_led: board.has_led,
+            identify,
+            until: Rc::default(),
+            button: board.has_button.then(button).transpose()?,
+            was_pressed: Cell::new(false),
+        };
+        controls.on_identify(|| Ok(()));
         Ok(controls)
     }
 
-    /// Keeps the meters going, the LED blinking while it is to, and the button heard. Run this as
+    /// Has OCA's controllers only have it identify itself, or stop, if `may` says so.
+    pub fn on_identify(&self, may: impl Fn() -> Result<(), Status> + 'static) {
+        let until = self.until.clone();
+        self.identify.active.on_set(move |active| {
+            let allowed = may().map(|()| {
+                until.set(None);
+                active
+            });
+            core::future::ready(allowed)
+        });
+    }
+
+    /// Whether it is identifying itself, for which its LED is lit.
+    pub fn is_identifying(&self) -> bool {
+        self.identify.active.get()
+    }
+
+    /// Has it identify itself, for another 5 s if it already does, or stop.
+    pub fn identify(&self, active: bool) {
+        self.until.set(None);
+        self.identify.active.set(active);
+    }
+
+    /// Whether the button has been pressed since this was last asked.
+    pub fn take_press(&self) -> bool {
+        self.was_pressed.take()
+    }
+
+    /// Keeps the meters going, the LED lit while it is to be, and the button heard. Run this as
     /// long as the device is served.
     pub async fn run(&self, reactor: &Reactor) -> Result<(), Error> {
         let mut was_pressed = false;
-        // of ten, which is half a second
-        let mut tick = 0;
+        let mut is_even = false;
         loop {
-            tick = (tick + 1) % 10;
+            is_even = !is_even;
             reactor.sleep(Duration::from_millis(50)).await;
             if let Some(button) = &self.button {
                 let is_pressed = controls_is_pressed();
                 if is_pressed && !was_pressed {
+                    self.identify(true);
+                    self.was_pressed.set(true);
                     button.identify.emit(&EmptyEventData::default());
                 }
                 was_pressed = is_pressed;
             }
-            if let Some(led) = &self.led {
-                controls_set_led(led.active.get() && tick < 5);
+            if self.is_identifying() {
+                let until = self.until.get().unwrap_or(reactor.now() + IDENTIFYING);
+                self.until.set(Some(until));
+                if reactor.now() >= until {
+                    self.identify(false);
+                }
+            }
+            if self.has_led {
+                controls_set_led(self.is_identifying());
             }
             if let Some(headphones) = &self.headphones
-                && tick % 2 == 0
+                && is_even
             {
                 headphones.update();
             }

@@ -46,6 +46,17 @@ fn refused(refused: Refused) -> Status {
     }
 }
 
+/// Has the device identify itself if an AVDECC controller asks, and has them all see whether it does.
+fn identify(avb: &Avb, controls: &Controls) {
+    if let Some(is_active) = avb.take_identify() {
+        controls.identify(is_active);
+    }
+    avb.set_identifying(controls.is_identifying());
+    if controls.take_press() {
+        avb.report_press();
+    }
+}
+
 /// A stream of sound.
 fn sound(rate: f32) -> MediaStreamMode {
     aaf(rate, 2)
@@ -274,6 +285,7 @@ fn run(reactor: &'static Reactor) -> Result<(), zephyr_port::Error> {
         Endpoint::Output(index) => avb.output_counts(index).into(),
     });
     let controls = Controls::add(&device, &board).expect("and so are these");
+    controls.on_identify(move || avb.check_lock().map_err(refused));
     let streams = || Streams {
         avb,
         entity: entity.clone(),
@@ -297,6 +309,7 @@ fn run(reactor: &'static Reactor) -> Result<(), zephyr_port::Error> {
     let time = Cell::new(None);
     let changed = || {
         streams.report();
+        identify(avb, &controls);
         let now = describe(avb.time());
         if now != time.replace(now) {
             clock.set(now);

@@ -86,15 +86,27 @@ uint8_t avb_set_rate(uint32_t rate, int64_t now);
  * network, and is not declared again until the bridge has forgotten what it was, as IEEE 802.1Q has it:
  * that takes 20 to 30 s, and nobody can listen meanwhile. */
 uint8_t avb_set_stream_rate(bool is_output, uint16_t index, uint32_t rate, int64_t now);
+/* The status that the others here would return if an AVDECC controller has the entity locked, or zero. */
+uint8_t avb_get_lock(void);
+
+/* Whether an AVDECC controller has asked since the last time for the entity to identify itself, or to
+ * stop, which `is_active` then says. To ask for what is already so is not to ask. How it does, and that
+ * it stops after a while, is for others. */
+bool avb_take_identify(bool *is_active);
+/* Tells AVDECC controllers that it is, or no longer is, unless they know. This is never refused, as it is
+ * already so. */
+void avb_set_identifying(bool is_active, int64_t now);
+/* Tells every AVDECC controller there is that somebody at the device wants it found. */
+void avb_report_press(int64_t now);
 
 uint32_t avb_get_rate(void);
 uint32_t avb_get_stream_rate(bool is_output, uint16_t index);
 /* How many channels it has, or none if it is of a clock's times. Only AVDECC controllers can have an
  * input take other than STREAM_CHANNELS. */
 uint16_t avb_get_stream_channels(bool is_output, uint16_t index);
-/* Which of the stream's channels one of the STREAM_CHANNELS that are played is, or STREAM_NO_CHANNEL.
+/* Which of the stream's channels each of the STREAM_CHANNELS that are played is, or STREAM_NO_CHANNEL.
  * AVDECC controllers choose, and to begin with they are the first two in order. */
-uint16_t avb_get_source(uint16_t channel);
+void avb_get_sources(uint16_t sources[STREAM_CHANNELS]);
 /* Which `enum stream_clock` the clock is to go by, which AVDECC controllers choose with SET_CLOCK_SOURCE. To begin with it is
  * the clock input's stream. A stream's is gPTP's while that input has none. */
 uint16_t avb_get_clock_source(void);

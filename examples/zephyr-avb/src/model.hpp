@@ -11,6 +11,11 @@
 #include <string_view>
 #include <vector>
 
+/// The control that has the entity identify itself, and how long it then does, in microseconds, which
+/// is as long as `../../zephyr/port/src/controls.rs` has it.
+constexpr uint16_t MODEL_IDENTIFY = 0;
+constexpr uint32_t MODEL_IDENTIFYING_US = 5'000'000;
+
 /// What ADP says of it too.
 auto describe_entity(statusbar::ieee::Eui48 const& mac, std::string_view name) -> statusbar::atdecc::aem::DescriptorEntity;
 
