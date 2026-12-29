@@ -615,7 +615,12 @@ impl Inner {
 
     /// Refuses what another controller's lock is there to prevent. Locking the device
     /// manager locks the whole device.
-    fn check_locks(&self, session: SessionId, root: &Root, access: Access) -> Result<(), Status> {
+    pub(crate) fn check_locks(
+        &self,
+        session: SessionId,
+        root: &Root,
+        access: Access,
+    ) -> Result<(), Status> {
         self.device_manager.root().check_lock(session, access)?;
         root.check_lock(session, access)
     }

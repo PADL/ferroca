@@ -5,7 +5,7 @@
 
 use super::serve_accepted;
 #[cfg(feature = "nmos")]
-use crate::nmos::{Client, Connect, Node};
+use crate::nmos::{Connect, Node};
 use crate::{Clock, Datagrams, Device};
 use core::time::Duration;
 use embedded_io_adapters::tokio_1::FromTokio;
@@ -122,8 +122,7 @@ pub async fn serve_nmos(node: &Node, listener: &TcpListener) -> io::Result<()> {
         async |(stream, address): (TcpStream, SocketAddr)| {
             let _ = stream.set_nodelay(true);
             let stream = FromTokio::new(stream);
-            node.serve(stream, Client(address), &TokioClock::default())
-                .await;
+            node.serve(stream, address, &TokioClock::default()).await;
         },
     )
     .await

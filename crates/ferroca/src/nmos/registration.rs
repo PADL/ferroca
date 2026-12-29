@@ -1,12 +1,12 @@
 //! Keeping a node registered, so that controllers find it: IS-04's Registration API.
 
 use super::Shared;
-use super::describe::ROOT;
-use super::http::{self, Answer, within};
+use super::describe::{NODE_API, ROOT};
+use super::http::{self, Answer};
 use super::resource::{Key, Kind};
 use super::time::Timestamp;
 use crate::Clock;
-use crate::sync::Signal;
+use crate::sync::{Signal, within};
 use alloc::{collections::BTreeMap, format, rc::Rc, string::String, vec::Vec};
 use core::cell::RefCell;
 use core::convert::Infallible;
@@ -15,7 +15,6 @@ use core::time::Duration;
 use edge_http::Method;
 use embedded_io_async::{Read, Write};
 use futures_util::future::{Either, select};
-use serde_json::{Value, json};
 
 /// How often to say that the node is there. Registries forget one that has not for 12 seconds.
 const HEARTBEAT: Duration = Duration::from_secs(5);
@@ -108,6 +107,12 @@ impl Registration {
         self.versions.keys().any(|key| key.0 == Kind::Node)
     }
 
+    /// Whether the registry has been offered this version of a resource.
+    fn knows(&self, key: &Key, version: Timestamp) -> bool {
+        let mut offered = [&self.versions, &self.refused].into_iter();
+        offered.any(|all| all.get(key) == Some(&version))
+    }
+
     fn forget(&mut self) {
         self.versions.clear();
         self.refused.clear();
@@ -116,6 +121,11 @@ impl Registration {
 
 /// The registry did not answer, or said that it is at fault.
 struct Lost;
+
+/// The path of what is in the Registration API.
+fn own_path(rest: &str) -> String {
+    format!("/{ROOT}/registration/{NODE_API}/{rest}")
+}
 
 /// The path of what is at a URL.
 fn path(location: &str) -> Option<&str> {
@@ -134,7 +144,7 @@ struct Conversation<'a, C, T> {
 }
 
 impl<C: Connect, T: Clock> Conversation<'_, C, T> {
-    async fn ask(&self, method: Method, path: &str, body: Option<&Value>) -> Result<Answer, Lost> {
+    async fn ask(&self, method: Method, path: &str, body: &str) -> Result<Answer, Lost> {
         let answer = within(TIMEOUT, self.clock, async {
             let Registry { host, port, .. } = self.registry;
             let stream = self.connector.connect(host, *port).await.ok()?;
@@ -143,15 +153,16 @@ impl<C: Connect, T: Clock> Conversation<'_, C, T> {
             answer.await.ok()
         });
         let answer = answer.await.flatten().ok_or(Lost)?;
-        if answer.code >= 500 {
+        // it may take the same request later, or another registry may
+        if answer.code >= 500 || matches!(answer.code, 408 | 429) {
             return Err(Lost);
         }
         Ok(answer)
     }
 
     async fn delete(&self, (kind, id): &Key) -> Result<(), Lost> {
-        let path = format!("/{ROOT}/registration/v1.3/resource/{}/{id}", kind.plural());
-        let answer = self.ask(Method::Delete, &path, None).await?;
+        let path = own_path(&format!("resource/{}/{id}", kind.plural()));
+        let answer = self.ask(Method::Delete, &path, "").await?;
         self.delete_elsewhere(&answer).await
     }
 
@@ -161,7 +172,7 @@ impl<C: Connect, T: Clock> Conversation<'_, C, T> {
         if answer.code == 409
             && let Some(path) = answer.location.as_deref().and_then(path)
         {
-            self.ask(Method::Delete, path, None).await?;
+            self.ask(Method::Delete, path, "").await?;
         }
         Ok(())
     }
@@ -171,23 +182,27 @@ impl<C: Connect, T: Clock> Conversation<'_, C, T> {
         let Some(data) = self.shared.store.borrow().get(key) else {
             return Ok(());
         };
-        let body = json!({ "type": key.0.name(), "data": data });
-        let path = format!("/{ROOT}/registration/v1.3/resource");
-        let mut answer = self.ask(Method::Post, &path, Some(&body)).await?;
+        let body = format!(r#"{{"type":"{}","data":{data}}}"#, key.0.name());
+        let path = own_path("resource");
+        let mut answer = self.ask(Method::Post, &path, &body).await?;
         let is_first = key.0 == Kind::Node && !registration.borrow().is_registered();
         if is_first && answer.code == 200 {
-            // it is from before the device last started, and so may be what it has
+            // the registry has the node from before the device last started, so it may also have
+            // resources that the node had then
             self.delete(key).await?;
-            answer = self.ask(Method::Post, &path, Some(&body)).await?;
+            answer = self.ask(Method::Post, &path, &body).await?;
         } else if answer.code == 409 {
             self.delete_elsewhere(&answer).await?;
-            answer = self.ask(Method::Post, &path, Some(&body)).await?;
+            answer = self.ask(Method::Post, &path, &body).await?;
         }
         let mut registration = registration.borrow_mut();
-        match answer.code {
-            200 | 201 => registration.versions.insert(key.clone(), version),
-            _ => registration.refused.insert(key.clone(), version),
-        };
+        if matches!(answer.code, 200 | 201) {
+            // others may have been refused only for want of this
+            registration.refused.retain(|other, _| other.0 <= key.0);
+            registration.versions.insert(key.clone(), version);
+        } else {
+            registration.refused.insert(key.clone(), version);
+        }
         Ok(())
     }
 
@@ -196,14 +211,8 @@ impl<C: Connect, T: Clock> Conversation<'_, C, T> {
         loop {
             let all = self.shared.store.borrow().versions();
             for (key, version) in all {
-                {
-                    let registration = self.shared.registration.borrow();
-                    let is_known = |in_which: &BTreeMap<Key, Timestamp>| {
-                        in_which.get(&key).is_some_and(|known| *known == version)
-                    };
-                    if is_known(&registration.versions) || is_known(&registration.refused) {
-                        continue;
-                    }
+                if self.shared.registration.borrow().knows(&key, version) {
+                    continue;
                 }
                 if self.post(&key, version).await.is_err() {
                     return Lost;
@@ -219,8 +228,8 @@ impl<C: Connect, T: Clock> Conversation<'_, C, T> {
     /// Whether the registry still has the node.
     async fn beat(&self) -> Result<bool, Lost> {
         let node = &self.shared.ids.node;
-        let path = format!("/{ROOT}/registration/v1.3/health/nodes/{node}");
-        let answer = self.ask(Method::Post, &path, None).await?;
+        let path = own_path(&format!("health/nodes/{node}"));
+        let answer = self.ask(Method::Post, &path, "").await?;
         self.delete_elsewhere(&answer).await?;
         Ok(answer.code < 300)
     }
@@ -241,7 +250,7 @@ impl<C: Connect, T: Clock> Conversation<'_, C, T> {
     /// before, this one may have been told of it by that, and so is asked first.
     async fn hold(&self) -> Lost {
         loop {
-            // apart, so that however long it takes to say everything, the node is not forgotten
+            // these run side by side, so that a slow synchronisation does not stop the heartbeats
             match select(pin!(self.synchronise()), pin!(self.keep_beating())).await {
                 Either::Left((lost, _)) | Either::Right((Err(lost), _)) => return lost,
                 Either::Right((Ok(()), _)) => self.shared.registration.borrow_mut().forget(),

@@ -1,6 +1,6 @@
 //! TAI, which NMOS dates everything by.
 
-use alloc::string::{String, ToString};
+use alloc::string::ToString;
 use core::fmt;
 use core::time::Duration;
 use serde_json::Value;
@@ -43,12 +43,6 @@ impl Timestamp {
 impl fmt::Display for Timestamp {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}:{}", self.0.as_secs(), self.0.subsec_nanos())
-    }
-}
-
-impl From<Timestamp> for String {
-    fn from(time: Timestamp) -> Self {
-        time.to_string()
     }
 }
 

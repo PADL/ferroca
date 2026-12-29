@@ -3,13 +3,14 @@
 
 use crate::access::Controller;
 use crate::device::Inner;
+use crate::object::Access;
 use crate::sync::Signal;
 use crate::types::{MethodID, ONo, Status};
 use crate::wire::{Command, Encode, Parameters};
-use crate::{Clock, Device};
+use crate::{Clock, Device, Object};
 use alloc::{collections::BTreeSet, rc::Rc, vec::Vec};
 use core::any::Any;
-use core::cell::{Cell, RefCell};
+use core::cell::RefCell;
 
 /// A controller within the device. Locks, the access hook, the order of commands and the time
 /// that one may take are the same for it as for any other. It takes no notifications.
@@ -19,15 +20,21 @@ pub(crate) struct LocalController {
 }
 
 impl LocalController {
-    pub(crate) fn open(device: &Device, identity: impl Any) -> Self {
+    pub(crate) fn open(device: &Device, identity: Rc<dyn Any>) -> Self {
         let (session, _) = device.0.open_session(0);
         Self {
             device: device.0.clone(),
-            controller: Controller {
-                session,
-                identity: Rc::new(identity),
-            },
+            controller: Controller { session, identity },
         }
+    }
+
+    /// Whether the device would let this call a method, now, that changes something.
+    pub(crate) fn check_write(&self, object: &dyn Object, method: MethodID) -> Result<(), Status> {
+        let Controller { session, .. } = self.controller;
+        let access = Access::Write;
+        self.device
+            .check_access(&self.controller, object, Some(method), access)?;
+        self.device.check_locks(session, object.root(), access)
     }
 
     /// Calls a method that takes `count` parameters and returns nothing.
@@ -66,7 +73,6 @@ impl Drop for LocalController {
 #[derive(Debug, Default)]
 struct Watch {
     objects: RefCell<BTreeSet<ONo>>,
-    has_changed: Cell<bool>,
     changed: Signal,
 }
 
@@ -80,14 +86,13 @@ impl Watches {
     pub(crate) fn mark(&self, ono: ONo) {
         for watch in self.0.borrow().iter() {
             if watch.objects.borrow().contains(&ono) {
-                watch.has_changed.set(true);
                 watch.changed.set();
             }
         }
     }
 }
 
-/// Whether any of some objects has changed since that was last asked.
+/// Notices when any of some objects changes.
 #[derive(Debug)]
 pub(crate) struct Changes {
     device: Rc<Inner>,
@@ -95,10 +100,9 @@ pub(crate) struct Changes {
 }
 
 impl Changes {
-    /// Watches nothing yet, but says at first that there has been a change.
+    /// Watches nothing yet.
     pub(crate) fn new(device: &Device) -> Self {
         let watch = Rc::new(Watch::default());
-        watch.has_changed.set(true);
         device.0.watches.0.borrow_mut().push(watch.clone());
         Self {
             device: device.0.clone(),
@@ -110,21 +114,14 @@ impl Changes {
         *self.watch.objects.borrow_mut() = objects;
     }
 
-    pub(crate) fn take(&self) -> bool {
-        self.watch.has_changed.take()
-    }
-
-    /// Has the next to ask be told that there was a change.
+    /// Has whoever waits look, as if something had changed.
     pub(crate) fn mark(&self) {
-        self.watch.has_changed.set(true);
         self.watch.changed.set();
     }
 
-    /// Waits for a change, which is then still there to be taken.
+    /// Waits for a change, or returns at once if there has been one since this last returned.
     pub(crate) async fn wait(&self) {
-        while !self.watch.has_changed.get() {
-            self.watch.changed.wait().await;
-        }
+        self.watch.changed.wait().await;
     }
 }
 
@@ -138,7 +135,6 @@ impl Drop for Changes {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Object;
     use core::future::pending;
     use core::time::Duration;
     use futures_util::FutureExt;
@@ -164,8 +160,8 @@ mod tests {
             let locked = controller.call(root, lock, 0, &(), &Stopped);
             locked.now_or_never().unwrap()
         };
-        let one = LocalController::open(&device, ());
-        let two = LocalController::open(&device, ());
+        let one = LocalController::open(&device, Rc::new(()));
+        let two = LocalController::open(&device, Rc::new(()));
         assert_eq!(lock(&one), Ok(()));
         assert_eq!(lock(&two), Err(Status::Locked));
         drop(one);
@@ -176,11 +172,11 @@ mod tests {
     fn only_what_is_watched_is_seen_to_change() {
         let device = Device::new();
         let changes = Changes::new(&device);
-        assert!(changes.take() && !changes.take());
+        let has_changed = || changes.wait().now_or_never().is_some();
         changes.watch([7].into());
         device.0.watches.mark(8);
-        assert!(!changes.take());
+        assert!(!has_changed());
         device.0.watches.mark(7);
-        assert!(changes.take());
+        assert!(has_changed() && !has_changed());
     }
 }

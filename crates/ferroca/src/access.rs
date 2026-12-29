@@ -29,8 +29,8 @@ pub struct Request<'a> {
 
 impl<'a> Request<'a> {
     /// Who the controller is, if that was given as a `T` when the device began to serve it.
-    /// `serve_tcp` and `serve_udp` give its `SocketAddr`, `serve_unix` its `UCred`, and
-    /// [`Device::serve_datagrams`](crate::Device::serve_datagrams) its address.
+    /// `serve_tcp`, `serve_udp` and `serve_nmos` give its `SocketAddr`, `serve_unix` its `UCred`,
+    /// and [`Device::serve_datagrams`](crate::Device::serve_datagrams) its address.
     pub fn controller<T: Any>(&self) -> Option<&'a T> {
         self.identity.downcast_ref()
     }

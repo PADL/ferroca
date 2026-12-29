@@ -47,6 +47,7 @@ pub mod net;
 #[cfg(feature = "nmos")]
 pub mod nmos;
 mod object;
+mod sdp;
 mod session;
 mod slots;
 mod sync;

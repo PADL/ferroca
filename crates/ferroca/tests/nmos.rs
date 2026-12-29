@@ -6,14 +6,14 @@ use common::{Controller, run};
 use embedded_io_adapters::tokio_1::FromTokio;
 use ferroca::aes67::*;
 use ferroca::net::tokio::TokioClock;
-use ferroca::nmos::{Client, Config, Connect, Node, Registries, Registry, Timestamp};
+use ferroca::nmos::{Config, Connect, Node, Registries, Registry, Timestamp};
 use ferroca::types::*;
 use ferroca::{Device, Status};
 use serde_json::{Value, json};
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::io;
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::rc::Rc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream, duplex};
@@ -101,6 +101,7 @@ fn flow(destination: [u8; 4]) -> Flow {
 /// A device with an NMOS node, which has a receiver and a sender.
 struct Unit {
     device: Device,
+    endpoints: Endpoints,
     node: Node,
     asked: Rc<Asked>,
 }
@@ -137,17 +138,23 @@ impl Unit {
         spawn_local(async move { running.run(&TokioClock::default()).await });
         Self {
             device,
+            endpoints,
             node,
             asked,
         }
     }
 
     fn client(&self) -> Http {
+        self.connect("192.0.2.7:1234")
+    }
+
+    /// A client that is at another address.
+    fn connect(&self, address: &str) -> Http {
+        let address: SocketAddr = address.parse().unwrap();
         let (stream, theirs) = duplex(1 << 16);
         let node = self.node.clone();
         spawn_local(async move {
-            let client = Client("192.0.2.7:1234".parse().unwrap());
-            node.serve(FromTokio::new(theirs), client, &TokioClock::default())
+            node.serve(FromTokio::new(theirs), address, &TokioClock::default())
                 .await;
         });
         Http { stream }
@@ -315,6 +322,8 @@ fn a_client_that_is_not_understood_is_let_go() {
         let mut client = unit.client();
         let (code, _) = client.call("PATCH", "/x-nmos", &"x".repeat(300_000)).await;
         assert_eq!(code, 413);
+        // nothing of that is left to be taken for another request
+        assert_eq!(client.get("/").await, json!(["x-nmos/"]));
 
         // or one that says nothing
         let mut client = unit.client();
@@ -524,7 +533,8 @@ fn an_activation_is_scheduled() {
         assert!(unit.take_calls().is_empty());
         // one that is past is not waited for
         let mut client = unit.client();
-        let request = later("activate_scheduled_absolute", "5:0");
+        let mut request = later("activate_scheduled_absolute", "5:0");
+        request["master_enable"] = false.into();
         assert_eq!(client.stage(&path, request).await.0, 202);
         sleep(Duration::from_millis(1)).await;
         assert!(!unit.take_calls().is_empty());
@@ -563,18 +573,114 @@ fn a_receiver_that_cannot_be_changed_goes_on_as_it_was() {
         assert_eq!(client.stage(&path, with_sdp(SDP)).await.0, 200);
         let active = client.get(&format!("{path}/active")).await;
         let staged = client.get(&format!("{path}/staged")).await;
-        for failing in ["configure", "connect", "set_started", "disconnect"] {
+        let other = with_sdp(&SDP.replace("239.1.2.3", "239.4.4.4"));
+        let mut other_later = other.clone();
+        other_later["master_enable"] = false.into();
+        unit.take_calls();
+        for (failing, request) in [
+            ("configure", &other),
+            ("configure", &other_later),
+            ("connect", &other),
+            ("set_started", &other),
+            ("disconnect", &now(false)),
+        ] {
             unit.asked.failing.set(Some(failing));
-            let other = SDP.replace("239.1.2.3", "239.4.4.4");
-            let mut request = with_sdp(&other);
-            request["master_enable"] = (failing != "disconnect").into();
-            let (code, error) = client.stage(&path, request).await;
+            let (code, error) = client.stage(&path, request.clone()).await;
             assert_eq!(code, 500, "{error}");
             assert_eq!(error["debug"], "DeviceError");
             assert_eq!(unit.asked.failing.get(), None);
             assert_eq!(client.get(&format!("{path}/active")).await, active);
             assert_eq!(client.get(&format!("{path}/staged")).await, staged);
+            let calls = unit.take_calls();
+            if ["configure", "disconnect"].contains(&failing) {
+                assert_eq!(
+                    calls,
+                    [format!("{failing} Input(0)")],
+                    "it is not interrupted"
+                );
+            }
         }
+    });
+}
+
+#[test]
+fn what_an_endpoint_does_already_is_not_disturbed() {
+    run(async {
+        let unit = Unit::new();
+        let mut client = unit.client();
+        let path = client.path("receivers").await;
+        assert_eq!(client.stage(&path, with_sdp(SDP)).await.0, 200);
+        assert_eq!(unit.take_calls().len(), 3);
+        let version = client.only("receivers").await["version"].clone();
+        let sender = "2ed6657d-e927-568b-95e1-2665a8aea6a2";
+        let mut request = now(true);
+        request["sender_id"] = sender.into();
+        for request in [with_sdp(SDP), request] {
+            assert_eq!(client.stage(&path, request).await.0, 200);
+        }
+        assert!(unit.take_calls().is_empty());
+        let receiver = client.only("receivers").await;
+        assert_eq!(receiver["subscription"]["sender_id"], sender);
+        assert_ne!(receiver["version"], version);
+
+        // it still has its stream when it is enabled again
+        client.stage(&path, now(false)).await;
+        client.stage(&path, now(true)).await;
+        let calls = [
+            "disconnect Input(0)",
+            "connect Input(0)",
+            "set_started Input(0) true",
+        ];
+        assert_eq!(unit.take_calls(), calls);
+    });
+}
+
+#[test]
+fn what_is_only_connected_can_be_started() {
+    run(async {
+        let unit = Unit::new();
+        let mut client = unit.client();
+        let mut controller = Controller::connect(&unit.device);
+        let configure = (1u32, SDP, MediaIDType::None, "");
+        let _: () = controller
+            .call(APPLICATION, (4, 5), 4, configure)
+            .await
+            .unwrap();
+        let both = [
+            ("senders", Endpoint::Output(0)),
+            ("receivers", Endpoint::Input(0)),
+        ];
+        for (kind, endpoint) in both {
+            let connect = (endpoint.id(), MediaStreamEndpointCommand::Connect);
+            let _: () = controller
+                .call(APPLICATION, (3, 27), 2, connect)
+                .await
+                .unwrap();
+            let path = client.path(kind).await;
+            unit.take_calls();
+            // it stays connected if it cannot be started
+            unit.asked.failing.set(Some("set_started"));
+            assert_eq!(client.stage(&path, now(true)).await.0, 500);
+            assert_eq!(unit.take_calls().len(), 1);
+            assert_eq!(client.stage(&path, now(true)).await.0, 200);
+            assert_eq!(unit.take_calls().len(), 1, "{kind}");
+            let status = unit.endpoints.status(endpoint).unwrap();
+            assert_eq!(status.state, MediaStreamEndpointState::Running);
+        }
+
+        // or if it cannot have another stream
+        let stop = (1u32, MediaStreamEndpointCommand::Stop);
+        let _: () = controller
+            .call(APPLICATION, (3, 27), 2, stop)
+            .await
+            .unwrap();
+        let path = client.path("receivers").await;
+        unit.asked.failing.set(Some("set_started"));
+        let other = with_sdp(&SDP.replace("239.1.2.3", "239.4.4.4"));
+        assert_eq!(client.stage(&path, other).await.0, 500);
+        let status = unit.endpoints.status(Endpoint::Input(0)).unwrap();
+        assert_eq!(status.state, MediaStreamEndpointState::Connected);
+        assert_eq!(*unit.asked.sdp.borrow(), SDP);
     });
 }
 
@@ -629,15 +735,31 @@ fn a_client_is_a_controller_like_any_other() {
         drop(controller);
         sleep(Duration::from_millis(1)).await;
 
-        let seen = Rc::new(Cell::new(None));
-        let who = seen.clone();
         unit.device.on_access(move |request| {
-            who.set(request.controller::<Client>().copied());
-            Err(Status::PermissionDenied)
+            let address = request.controller::<SocketAddr>();
+            match address.is_some_and(|address| address.ip() == Ipv4Addr::new(192, 0, 2, 7)) {
+                true => Ok(()),
+                false => Err(Status::PermissionDenied),
+            }
         });
-        assert_eq!(client.stage(&path, with_sdp(SDP)).await.0, 403);
-        let address = "192.0.2.7:1234".parse().unwrap();
-        assert_eq!(seen.get(), Some(Client(address)));
+        let mut later = with_sdp(SDP);
+        later["activation"] =
+            json!({ "mode": "activate_scheduled_relative", "requested_time": "9:0" });
+        assert_eq!(client.stage(&path, later.clone()).await.0, 202);
+        let staged = client.get(&format!("{path}/staged")).await;
+        // nor can one that is refused have others activate what it wants, or not what they want
+        let mut stranger = unit.connect("192.0.2.8:1234");
+        let cancel = json!({ "activation": { "mode": null } });
+        let other = SDP.replace("239.1.2.3", "239.4.4.4");
+        let mut quiet = with_sdp(&other);
+        quiet.as_object_mut().unwrap().remove("activation");
+        for request in [with_sdp(&other), quiet, later, cancel] {
+            assert_eq!(stranger.stage(&path, request).await.0, 403);
+        }
+        assert_eq!(client.get(&format!("{path}/staged")).await, staged);
+        sleep(Duration::from_secs(10)).await;
+        assert_eq!(unit.take_calls().len(), 3);
+        assert_eq!(*unit.asked.sdp.borrow(), SDP);
     });
 }
 
@@ -689,6 +811,8 @@ struct Service {
     /// What it has, by path.
     has: BTreeMap<String, Value>,
     is_broken: bool,
+    /// The type of resource that it refuses, and with what status.
+    refusing: Option<(&'static str, u16)>,
 }
 
 impl Network {
@@ -697,13 +821,13 @@ impl Network {
         assert!(known.is_none());
     }
 
-    fn with<T>(&self, name: &str, act: impl FnOnce(&mut Service) -> T) -> T {
+    fn edit<T>(&self, name: &str, act: impl FnOnce(&mut Service) -> T) -> T {
         act(self.0.borrow_mut().get_mut(name).unwrap())
     }
 
     /// What was asked since this was last called, without the part that is always the same.
     fn take(&self, name: &str) -> Vec<String> {
-        let requests = self.with(name, |service| std::mem::take(&mut service.requests));
+        let requests = self.edit(name, |service| std::mem::take(&mut service.requests));
         requests.into_iter().map(|(what, _)| what).collect()
     }
 }
@@ -721,6 +845,16 @@ impl Service {
         self.requests.push((what, body.clone()));
         if self.is_broken {
             return 500;
+        }
+        if let Some((_, code)) = self.refusing.filter(|refused| refused.0 == kind) {
+            return code;
+        }
+        if matches!(kind, "source" | "sender" | "receiver")
+            && !self
+                .has
+                .contains_key(body["data"]["device_id"].as_str().unwrap())
+        {
+            return 400;
         }
         match method {
             "DELETE" => {
@@ -756,7 +890,7 @@ impl Connect for Network {
             let (head, body) = read_message(&mut theirs).await.unwrap();
             let mut words = head.split(' ');
             let (method, path) = (words.next().unwrap(), words.next().unwrap());
-            let code = network.with(&host, |service| service.answer(method, path, &body));
+            let code = network.edit(&host, |service| service.answer(method, path, &body));
             let answer = format!("HTTP/1.1 {code} X\r\nContent-Length: 0\r\n\r\n");
             theirs.write_all(answer.as_bytes()).await.unwrap();
         });
@@ -805,19 +939,19 @@ fn a_node_is_registered_and_says_that_it_is_there() {
         let path = client.path("receivers").await;
         client.stage(&path, with_sdp(SDP)).await;
         sleep(MOMENT).await;
-        let requests = network.with("a", |service| std::mem::take(&mut service.requests));
+        let requests = network.edit("a", |service| std::mem::take(&mut service.requests));
         assert_eq!(requests.len(), 1);
         assert_eq!(requests[0].1["data"], client.only("receivers").await);
 
         // it has been forgotten
-        network.with("a", |service| service.has.clear());
+        network.edit("a", |service| service.has.clear());
         sleep(Duration::from_secs(5)).await;
         let requests = network.take("a");
         assert_eq!(requests[0], BEAT);
         assert_eq!(requests[1..], EVERYTHING);
 
         unit.node.unregister(&network, &TokioClock::default()).await;
-        assert!(network.with("a", |service| service.has.is_empty()));
+        assert!(network.edit("a", |service| service.has.is_empty()));
         assert_eq!(network.take("a")[5], "DELETE resource/nodes/");
     });
 }
@@ -828,7 +962,7 @@ fn what_a_registry_had_before_is_replaced() {
         let (unit, network) = (Unit::new(), Network::default());
         network.add("a");
         let id = unit.node.id().to_string();
-        network.with("a", |service| service.has.insert(id, json!({})));
+        network.edit("a", |service| service.has.insert(id, json!({})));
         keep_registered(&unit, &Registries::new([Registry::new("a", 80)]), &network);
         sleep(MOMENT).await;
         let requests = network.take("a");
@@ -858,25 +992,80 @@ fn another_registry_is_used_when_one_fails() {
         assert!(network.take("a").is_empty() && network.take("b").is_empty());
 
         // which has been told by the first what that has
-        let has = network.with("a", |service| {
+        let has = network.edit("a", |service| {
             service.is_broken = true;
             service.has.clone()
         });
-        network.with("b", |service| service.has = has);
+        network.edit("b", |service| service.has = has);
         sleep(Duration::from_secs(5)).await;
         assert_eq!(network.take("b")[0], BEAT);
         assert!(!network.take("b").contains(&"POST node".into()));
         assert!(unit.node.is_registered());
 
         // when none answers they are all tried again, less and less often
-        network.with("b", |service| service.is_broken = true);
+        network.edit("b", |service| service.is_broken = true);
         sleep(Duration::from_secs(6)).await;
         assert!(!unit.node.is_registered());
         network.take("a");
         sleep(Duration::from_secs(120)).await;
         assert!((4..12).contains(&network.take("a").len()));
-        network.with("a", |service| service.is_broken = false);
+        network.edit("a", |service| service.is_broken = false);
         sleep(Duration::from_secs(31)).await;
         assert!(unit.node.is_registered());
+    });
+}
+
+#[test]
+fn what_a_registry_refused_is_offered_again() {
+    run(async {
+        let (unit, network) = (Unit::new(), Network::default());
+        network.add("a");
+        // it is too busy, but not for long
+        network.edit("a", |service| service.refusing = Some(("device", 429)));
+        keep_registered(&unit, &Registries::new([Registry::new("a", 80)]), &network);
+        sleep(MOMENT).await;
+        assert_eq!(network.take("a")[..2], EVERYTHING[..2]);
+        assert!(!network.edit("a", |service| service.has.len() > 1));
+        network.edit("a", |service| service.refusing = None);
+        sleep(Duration::from_secs(2)).await;
+        assert_eq!(network.edit("a", |service| service.has.len()), 6);
+
+        // it does not like the device, and so none of what that has
+        network.edit("a", |service| {
+            service.has.clear();
+            service.refusing = Some(("device", 400));
+        });
+        sleep(Duration::from_secs(6)).await;
+        assert_eq!(network.edit("a", |service| service.has.len()), 2); // the node and the flow
+        network.edit("a", |service| service.refusing = None);
+        network.take("a");
+        sleep(Duration::from_secs(20)).await;
+        assert_eq!(network.take("a"), [BEAT; 4]);
+        unit.device.device_manager().device_name.set("New".into());
+        sleep(MOMENT).await;
+        assert_eq!(network.edit("a", |service| service.has.len()), 6);
+    });
+}
+
+#[test]
+fn a_stream_that_the_device_chose_is_shown() {
+    run(async {
+        let unit = Unit::new();
+        let mut client = unit.client();
+        let mut controller = Controller::connect(&unit.device);
+        unit.endpoints
+            .set_flow(Endpoint::Input(0), Some(flow([239, 7, 7, 7])));
+        let start = (1u32, MediaStreamEndpointCommand::ConnectAndStart);
+        let _: () = controller
+            .call(APPLICATION, (3, 27), 2, start)
+            .await
+            .unwrap();
+        let path = client.path("receivers").await;
+        let active = client.get(&format!("{path}/active")).await;
+        assert_eq!(active["master_enable"], true);
+        assert_eq!(active["transport_params"][0]["multicast_ip"], "239.7.7.7");
+        unit.take_calls();
+        assert_eq!(client.stage(&path, now(true)).await.0, 200);
+        assert!(unit.take_calls().is_empty());
     });
 }

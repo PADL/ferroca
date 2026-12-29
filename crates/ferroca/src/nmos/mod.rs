@@ -30,8 +30,8 @@
 //! ```
 //!
 //! NMOS is served over HTTP and asks nobody who they are. Whoever can reach the port can connect
-//! and disconnect the streams, unless [`Device::on_access`] refuses: its
-//! [`Request::controller`](crate::Request::controller) is then a [`Client`].
+//! and disconnect the streams, unless [`Device::on_access`] refuses. That is asked of an NMOS
+//! client just as it is of an AES70 controller.
 //!
 //! Left out are more than one network path for a stream, and changing where an output sends.
 
@@ -42,10 +42,8 @@ mod id;
 mod registration;
 mod resource;
 mod rtp;
-mod sdp;
 mod time;
 
-pub use http::Client;
 pub use registration::{Connect, Registries, Registry};
 pub use time::Timestamp;
 
@@ -61,13 +59,13 @@ use crate::{Clock, Device, Object};
 use alloc::string::ToString;
 use alloc::{boxed::Box, rc::Rc, string::String, vec::Vec};
 use connection::Connection;
+use core::any::Any;
 use core::cell::RefCell;
 use core::convert::Infallible;
 use core::fmt;
 use core::net::SocketAddr;
-use core::pin::pin;
 use embedded_io_async::{Read, Write};
-use futures_util::future::{Either, join_all, pending, select};
+use futures_util::future::{join, join_all};
 use id::Ids;
 use registration::Registration;
 use resource::{Kind, Store};
@@ -154,32 +152,27 @@ impl Node {
         &self.0.ids.node
     }
 
-    /// Serves an HTTP client until it goes, or has asked for nothing for a while.
+    /// Serves an HTTP client until it goes, or has asked for nothing for a while. `identity` is
+    /// who it is, for [`Request::controller`](crate::Request::controller).
     ///
     /// What a client has asked for is done even if it goes before it is answered, so long as this
     /// is not dropped.
-    pub async fn serve<S: Read + Write>(&self, stream: S, client: Client, clock: &impl Clock) {
-        http::serve(&self.0, stream, client, clock).await;
+    pub async fn serve<S: Read + Write>(&self, stream: S, identity: impl Any, clock: &impl Clock) {
+        http::serve(&self.0, stream, Rc::new(identity), clock).await;
     }
 
     /// Follows what becomes of the device, and carries out what clients have scheduled. This has
     /// to run for as long as the node is served.
     pub async fn run(&self, clock: &impl Clock) -> Infallible {
-        let follow = pin!(async {
+        let follow = async {
             loop {
                 self.0.changes.wait().await;
                 self.0.refresh();
             }
-        });
+        };
         let schedules = self.0.connections.iter();
         let schedules = schedules.map(|connection| self.0.keep_schedule(connection, clock));
-        let keep_schedules = async {
-            join_all(schedules).await;
-            pending().await // there are none
-        };
-        match select(follow, pin!(keep_schedules)).await {
-            Either::Left((never, _)) | Either::Right((never, _)) => never,
-        }
+        join(follow, join_all(schedules)).await.0
     }
 
     /// Keeps the node registered with the best of `registries` that answers, for as long as this
@@ -198,8 +191,15 @@ impl Node {
         self.0.unregister(connector, clock).await;
     }
 
+    /// Whether a registry has the node.
+    pub fn is_registered(&self) -> bool {
+        self.0.registration.borrow().is_registered()
+    }
+}
+
+#[cfg(feature = "mdns")]
+impl Node {
     /// The TXT record of the node's service, for when there is no registry.
-    #[cfg(feature = "mdns")]
     pub(crate) fn service_records(&self) -> Vec<(&'static str, String)> {
         let mut records = Vec::from([
             ("api_proto", "http".into()),
@@ -212,18 +212,11 @@ impl Node {
         records
     }
 
-    #[cfg(feature = "mdns")]
     pub(crate) fn device(&self) -> &Device {
         &self.0.device
     }
 
-    #[cfg(feature = "mdns")]
     pub(crate) fn address(&self) -> SocketAddr {
         self.0.config.address
-    }
-
-    /// Whether a registry has the node.
-    pub fn is_registered(&self) -> bool {
-        self.0.registration.borrow().is_registered()
     }
 }

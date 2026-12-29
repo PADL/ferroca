@@ -1,8 +1,8 @@
 //! IS-04's resources, and which versions of them there are.
 
 use super::time::Timestamp;
-use alloc::{collections::BTreeMap, string::String, vec::Vec};
-use serde_json::{Map, Value};
+use alloc::{collections::BTreeMap, format, string::String, vec::Vec};
+use serde_json::Value;
 
 /// In the order that a registry has to be told of them: each refers only to those before it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -67,8 +67,16 @@ pub(super) type Key = (Kind, String);
 #[derive(Debug)]
 struct Resource {
     version: Timestamp,
-    /// All of it but its version.
-    body: Map<String, Value>,
+    /// All of it but its version, as JSON. An object of `Value`s would take far more memory.
+    body: String,
+}
+
+impl Resource {
+    fn json(&self) -> String {
+        // which is an object, and never an empty one
+        let rest = self.body.strip_prefix('{').unwrap_or_default();
+        format!(r#"{{"version":"{}",{rest}"#, self.version)
+    }
 }
 
 /// A node's resources. What there are never changes, but what is in them does.
@@ -83,13 +91,8 @@ pub(super) struct Store {
 impl Store {
     /// Keeps a resource, which has another version only if it is different or is said to be.
     /// Returns whether it has.
-    pub(super) fn put(
-        &mut self,
-        key: Key,
-        body: Map<String, Value>,
-        is_new: bool,
-        now: Timestamp,
-    ) -> bool {
+    pub(super) fn put(&mut self, key: Key, body: &Value, is_new: bool, now: Timestamp) -> bool {
+        let body = format!("{body}");
         let known = self.resources.get(&key);
         if !is_new && known.is_some_and(|known| known.body == body) {
             return false;
@@ -103,21 +106,16 @@ impl Store {
         true
     }
 
-    fn json(resource: &Resource) -> Value {
-        let mut body = resource.body.clone();
-        body.insert("version".into(), Value::String(resource.version.into()));
-        Value::Object(body)
+    /// As JSON.
+    pub(super) fn get(&self, key: &Key) -> Option<String> {
+        self.resources.get(key).map(Resource::json)
     }
 
-    pub(super) fn get(&self, key: &Key) -> Option<Value> {
-        self.resources.get(key).map(Self::json)
-    }
-
-    pub(super) fn all(&self, kind: Kind) -> Vec<Value> {
-        let all = self.resources.iter();
-        all.filter(|(key, _)| key.0 == kind)
-            .map(|(_, resource)| Self::json(resource))
-            .collect()
+    /// All of a kind, as a JSON array.
+    pub(super) fn all(&self, kind: Kind) -> String {
+        let all = self.resources.iter().filter(|(key, _)| key.0 == kind);
+        let all = Vec::from_iter(all.map(|(_, resource)| resource.json()));
+        format!("[{}]", all.join(","))
     }
 
     /// Each resource's version, in the order that a registry has to be told of them.
@@ -142,19 +140,22 @@ mod tests {
     fn a_version_changes_with_what_is_in_a_resource() {
         let mut store = Store::default();
         let key = (Kind::Device, String::from("x"));
-        let body = |label: &str| Map::from_iter([("label".into(), Value::from(label))]);
+        let body = |label: &str| serde_json::json!({ "label": label });
         let now = Timestamp(Duration::from_secs(10));
         let version = |store: &Store| store.versions()[0].1;
 
-        assert!(store.put(key.clone(), body("a"), false, now));
+        assert!(store.put(key.clone(), &body("a"), false, now));
         assert_eq!(version(&store), now);
-        assert!(!store.put(key.clone(), body("a"), false, now.next()));
+        assert!(!store.put(key.clone(), &body("a"), false, now.next()));
         assert_eq!(version(&store), now);
         // by a clock that has gone back
-        assert!(store.put(key.clone(), body("b"), false, Timestamp::default()));
+        assert!(store.put(key.clone(), &body("b"), false, Timestamp::default()));
         assert_eq!(version(&store), now.next());
-        assert!(store.put(key.clone(), body("b"), true, now));
+        assert!(store.put(key.clone(), &body("b"), true, now));
         assert_eq!(version(&store), now.next().next());
-        assert_eq!(store.get(&key).unwrap()["version"], "10:2");
+        let json = r#"{"version":"10:2","label":"b"}"#;
+        assert_eq!(store.get(&key).unwrap(), json);
+        assert_eq!(store.all(Kind::Device), format!("[{json}]"));
+        assert_eq!(store.all(Kind::Sender), "[]");
     }
 }

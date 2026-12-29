@@ -38,7 +38,9 @@ impl Connect for Asked {
 fn registry(name: &str, port: u16, records: &[(&str, &str)]) -> ServiceInfo {
     let host = format!("{name}.local.");
     let service = "_nmos-register._tcp.local.";
-    ServiceInfo::new(service, name, &host, "127.0.0.1", port, records).unwrap()
+    // the node cannot know which of these it can reach
+    let addresses = "127.0.0.1,127.0.0.2";
+    ServiceInfo::new(service, name, &host, addresses, port, records).unwrap()
 }
 
 #[tokio::test]
@@ -105,7 +107,9 @@ async fn a_node_is_found_until_a_registry_is() {
         () = tokio::time::sleep(Duration::from_secs(20)) => panic!("it takes too long"),
     }
     let asked = asked.0.take();
-    assert!(asked.contains(&("127.0.0.1".into(), 4)), "{asked:?}");
+    for address in ["127.0.0.1", "127.0.0.2"] {
+        assert!(asked.contains(&(address.into(), 4)), "{asked:?}");
+    }
     assert!(asked.iter().all(|(_, port)| *port == 4), "{asked:?}");
     let _ = other.shutdown();
 }

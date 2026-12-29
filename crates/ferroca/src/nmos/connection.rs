@@ -1,6 +1,5 @@
 //! IS-05: what clients have staged for each sender and receiver, and when that takes effect.
 
-use super::http::Client;
 use super::id::is_uuid;
 use super::resource::Kind;
 use super::time::Timestamp;
@@ -12,6 +11,7 @@ use crate::sync::{Queue, Signal};
 use crate::types::Status;
 use alloc::borrow::Cow;
 use alloc::{collections::BTreeMap, format, rc::Rc, string::String, vec::Vec};
+use core::any::Any;
 use core::cell::{Cell, RefCell};
 use core::pin::pin;
 use core::time::Duration;
@@ -20,10 +20,10 @@ use serde_json::{Map, Value, json};
 
 /// How far ahead an activation can be scheduled.
 const MAX_AHEAD: Duration = Duration::from_secs(24 * 60 * 60);
-/// How often to look at the time while one is, as the clock that says it may be set.
+/// While an activation is scheduled, the time is checked this often, because the clock may be set.
 const LOOK: Duration = Duration::from_secs(1);
 
-pub(super) type Parameters = BTreeMap<String, Value>;
+pub(super) type Parameters = BTreeMap<&'static str, Value>;
 
 /// Why a request was refused: an HTTP status, and what to say of it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -115,14 +115,18 @@ enum Mode {
 }
 
 impl Mode {
-    const ALL: [(Self, &str); 3] = [
-        (Self::Immediate, "activate_immediate"),
-        (Self::Absolute, "activate_scheduled_absolute"),
-        (Self::Relative, "activate_scheduled_relative"),
-    ];
+    const ALL: [Self; 3] = [Self::Immediate, Self::Absolute, Self::Relative];
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Immediate => "activate_immediate",
+            Self::Absolute => "activate_scheduled_absolute",
+            Self::Relative => "activate_scheduled_relative",
+        }
+    }
 }
 
-/// All of it is null unless there is one.
+/// When settings take effect, or did. Every field is null when that is not planned.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct Activation {
     mode: Option<Mode>,
@@ -133,9 +137,8 @@ struct Activation {
 
 impl Activation {
     fn json(&self) -> Value {
-        let name = |mode| Mode::ALL.iter().find(|one| one.0 == mode).map(|one| one.1);
         json!({
-            "mode": self.mode.and_then(name),
+            "mode": self.mode.map(Mode::name),
             "requested_time": Timestamp::json(self.requested),
             "activation_time": Timestamp::json(self.time),
         })
@@ -170,6 +173,15 @@ fn text(value: Value, name: &str) -> Result<Option<String>, Failure> {
     }
 }
 
+/// Takes a field from an object and reads it, if it is there.
+fn take<T>(
+    from: &mut Map<String, Value>,
+    name: &str,
+    read: impl FnOnce(Value) -> Result<T, Failure>,
+) -> Result<Option<T>, Failure> {
+    from.remove(name).map(read).transpose()
+}
+
 /// Refuses what is not known, as IS-05's schemas do.
 fn refuse_rest(rest: Map<String, Value>) -> Result<(), Failure> {
     match rest.keys().next() {
@@ -181,40 +193,40 @@ fn refuse_rest(rest: Map<String, Value>) -> Result<(), Failure> {
 impl Stage {
     fn read(body: Value, kind: Kind) -> Result<Self, Failure> {
         let mut body = object(body, "The request")?;
-        let peer = body.remove(peer_name(kind));
-        let mut take = |name: &str| body.remove(name);
-        let is_enabled = take("master_enable").map(|value| {
-            let error = "`master_enable` has to be true or false";
-            value.as_bool().ok_or_else(|| Failure::invalid(error))
-        });
-        let parameters = take("transport_params").map(|value| match value {
-            Value::Array(legs) => {
-                let legs = legs.into_iter();
-                legs.map(|leg| object(leg, "Each of `transport_params`"))
-                    .collect()
-            }
-            _ => Err(Failure::invalid("`transport_params` has to be an array")),
-        });
-        let activation = take("activation").map(Self::read_activation);
-        let file = match kind {
-            Kind::Receiver => take("transport_file").map(Self::read_file),
-            _ => None,
+        let request = Self {
+            is_enabled: take(&mut body, "master_enable", |value| {
+                let error = "`master_enable` has to be true or false";
+                value.as_bool().ok_or_else(|| Failure::invalid(error))
+            })?,
+            peer: take(&mut body, peer_name(kind), |value| {
+                Self::read_peer(value, peer_name(kind))
+            })?,
+            parameters: take(&mut body, "transport_params", Self::read_parameters)?,
+            file: match kind {
+                Kind::Receiver => take(&mut body, "transport_file", Self::read_file)?,
+                _ => None,
+            },
+            activation: take(&mut body, "activation", Self::read_activation)?,
         };
         refuse_rest(body)?;
-        let peer = peer.map(|value| match text(value, peer_name(kind))? {
-            Some(id) if !is_uuid(&id) => {
-                let name = peer_name(kind);
-                Err(Failure::invalid(format!("`{name}` has to be a UUID")))
-            }
-            id => Ok(id),
-        });
-        Ok(Self {
-            is_enabled: is_enabled.transpose()?,
-            peer: peer.transpose()?,
-            parameters: parameters.transpose()?,
-            file: file.transpose()?,
-            activation: activation.transpose()?,
-        })
+        Ok(request)
+    }
+
+    fn read_peer(value: Value, name: &str) -> Result<Option<String>, Failure> {
+        let id = text(value, name)?;
+        if id.as_deref().is_some_and(|id| !is_uuid(id)) {
+            return Err(Failure::invalid(format!("`{name}` has to be a UUID")));
+        }
+        Ok(id)
+    }
+
+    fn read_parameters(value: Value) -> Result<Vec<Map<String, Value>>, Failure> {
+        let Value::Array(legs) = value else {
+            return Err(Failure::invalid("`transport_params` has to be an array"));
+        };
+        let legs = legs.into_iter();
+        legs.map(|leg| object(leg, "Each of `transport_params`"))
+            .collect()
     }
 
     fn read_file(value: Value) -> Result<TransportFile, Failure> {
@@ -236,17 +248,11 @@ impl Stage {
         let mut activation = object(value, "`activation`")?;
         let mode = activation.remove("mode");
         let mode = mode.ok_or_else(|| Failure::invalid("`activation` has to have a `mode`"))?;
-        let mode = match text(mode, "mode")? {
-            None => None,
-            Some(name) => {
-                let known = Mode::ALL.iter().find(|one| one.1 == name);
-                Some(
-                    known
-                        .ok_or_else(|| Failure::invalid(format!("`mode` cannot be `{name}`")))?
-                        .0,
-                )
-            }
+        let known = |name: String| {
+            let known = Mode::ALL.into_iter().find(|one| one.name() == name);
+            known.ok_or_else(|| Failure::invalid(format!("`mode` cannot be `{name}`")))
         };
+        let mode = text(mode, "mode")?.map(known).transpose()?;
         let time = activation.remove("requested_time").unwrap_or_default();
         refuse_rest(activation)?;
         let requested = text(time, "requested_time")?.map(|time| {
@@ -272,7 +278,7 @@ impl Activated {
     /// Whether an endpoint still does what it was asked. What was left to it may be anything. One
     /// that is disabled need not keep its settings.
     fn is_so(&self, now: &Settings) -> bool {
-        let is_kept = |(name, asked): (&String, &Value)| {
+        let is_kept = |(name, asked): (&&'static str, &Value)| {
             let now = now.parameters.get(name);
             asked == "auto"
                 || now == Some(asked)
@@ -287,7 +293,7 @@ impl Activated {
 #[derive(Debug)]
 struct Pending {
     activation: Activation,
-    client: Client,
+    client: Rc<dyn Any>,
 }
 
 #[derive(Debug, Default)]
@@ -383,9 +389,8 @@ impl Shared {
         state.last = Some(now);
     }
 
-    /// What an endpoint does, with what only the client who asked for that knows.
-    fn active_settings(&self, connection: &Connection) -> Settings {
-        let mut now = self.active(connection.endpoint);
+    /// What an endpoint does `now`, with what only the client who asked for that knows.
+    fn complete(connection: &Connection, mut now: Settings) -> Settings {
         let state = connection.state.borrow();
         let activated = state.activated.as_ref().filter(|one| one.is_so(&now));
         if let Some(Activated { asked, .. }) = activated {
@@ -393,14 +398,14 @@ impl Shared {
             now.file = asked.file.clone();
             // it need not keep them while it is disabled
             for (name, value) in asked.parameters.iter().filter(|one| one.1 != "auto") {
-                now.parameters.insert(name.clone(), value.clone());
+                now.parameters.insert(name, value.clone());
             }
         }
         now
     }
 
     pub(super) fn active_json(&self, connection: &Connection) -> Value {
-        let settings = self.active_settings(connection);
+        let settings = Self::complete(connection, self.active(connection.endpoint));
         settings.json(connection.kind, &connection.state.borrow().activation)
     }
 
@@ -414,16 +419,17 @@ impl Shared {
         state.staged.json(connection.kind, activation)
     }
 
-    /// What IS-04 says of a connection.
-    pub(super) fn subscription(&self, connection: &Connection) -> Value {
-        let settings = self.active_settings(connection);
+    /// What IS-04 says of a connection, as it was last observed.
+    pub(super) fn subscription(connection: &Connection) -> Value {
+        let last = connection.state.borrow().last.clone();
+        let settings = Self::complete(connection, last.unwrap_or_default());
         json!({ peer_name(connection.kind): settings.peer, "active": settings.is_enabled })
     }
 
     pub(super) fn constraints_json(&self, connection: &Connection) -> Value {
         let all = self.constraints(connection.endpoint).into_iter();
         let all = all.map(|(name, allowed)| match allowed {
-            Some(allowed) => (name, json!({ "enum": allowed })),
+            Some(allowed) => (name, json!({ "enum": [allowed] })),
             None => (name, json!({})),
         });
         json!([all.collect::<Parameters>()])
@@ -431,11 +437,13 @@ impl Shared {
 
     /// Changes what is staged for an endpoint, and activates it if that is asked for. Returns the
     /// HTTP status, and what is staged then. A request that fails changes nothing.
+    ///
+    /// The caller has to refresh what IS-04 says afterwards, even if this fails.
     pub(super) async fn stage(
         &self,
         connection: &Connection,
         body: Value,
-        client: &Client,
+        client: &Rc<dyn Any>,
         clock: &impl Clock,
     ) -> Result<(u16, Value), Failure> {
         let kind = connection.kind;
@@ -443,50 +451,44 @@ impl Shared {
         let ticket = connection.queue.join();
         ticket.turn().await;
 
+        // another client may activate what this one stages
+        let controller = LocalController::open(&self.device, client.clone());
+        self.check_access(connection.endpoint, &controller)?;
         let staged = self.merge(connection, &request)?;
-        // to say that there is to be no activation is not the same as to say nothing of one
-        let is_cancelling = request
-            .activation
-            .as_ref()
-            .is_some_and(|one| one.mode.is_none());
+        // a null `mode` cancels an activation, but leaving `activation` out does not
+        let is_cancelling = matches!(&request.activation, Some(one) if one.mode.is_none());
         let mut activation = request.activation.unwrap_or_default();
         activation.time = self.activation_time(&activation)?;
+        if matches!(activation.mode, None | Some(Mode::Immediate)) {
+            activation.requested = None;
+        }
         {
             let mut state = connection.state.borrow_mut();
-            if state.pending.is_some() {
-                if !is_cancelling {
-                    return Err(Failure::new(
-                        423,
-                        "An activation is scheduled: a null `mode` would cancel it",
-                    ));
-                }
-                state.pending = None;
+            if state.pending.is_some() && !is_cancelling {
+                return Err(Failure::new(
+                    423,
+                    "An activation is scheduled: a null `mode` would cancel it",
+                ));
+            }
+            if state.pending.take().is_some() {
                 connection.scheduled.set();
             }
         }
-        let previous = connection.state.borrow().staged.clone();
-        connection.state.borrow_mut().staged = staged.clone();
-        match activation.mode {
-            None => Ok((200, staged.json(kind, &Activation::default()))),
-            Some(Mode::Immediate) => {
-                activation.requested = None;
-                let json = staged.json(kind, &activation);
-                let done = self.activate(connection, activation, client, clock).await;
-                if let Err(failure) = done {
-                    connection.state.borrow_mut().staged = previous;
-                    return Err(failure);
-                }
-                Ok((200, json))
-            }
-            Some(_) => {
-                let json = staged.json(kind, &activation);
-                let client = *client;
-                let pending = Pending { activation, client };
-                connection.state.borrow_mut().pending = Some(pending);
-                connection.scheduled.set();
-                Ok((202, json))
-            }
+        let json = staged.json(kind, &activation);
+        if activation.mode == Some(Mode::Immediate) {
+            self.activate(connection, staged, activation, &controller, clock)
+                .await?;
+            return Ok((200, json));
         }
+        let mut state = connection.state.borrow_mut();
+        state.staged = staged;
+        if activation.mode.is_none() {
+            return Ok((200, json));
+        }
+        let client = client.clone();
+        state.pending = Some(Pending { activation, client });
+        connection.scheduled.set();
+        Ok((202, json))
     }
 
     /// What is staged, with what a request changes.
@@ -500,7 +502,7 @@ impl Shared {
         }
         if let Some(file) = &request.file {
             if let Some(sdp) = &file.data {
-                staged.parameters.extend(self.parameters_in(sdp)?);
+                staged.parameters.extend(self.file_parameters(sdp)?);
             }
             staged.file = file.clone();
         }
@@ -513,12 +515,12 @@ impl Shared {
             };
             let constraints = self.constraints(connection.endpoint);
             for (name, value) in leg {
-                let known = constraints.iter().find(|one| one.0 == *name);
-                let (_, allowed) = known.ok_or_else(|| {
+                let known = constraints.iter().find(|one| one.0 == name);
+                let (name, allowed) = known.ok_or_else(|| {
                     Failure::invalid(format!("`{name}` is not a parameter that this has"))
                 })?;
-                rtp::check(name, value, allowed, connection.kind)?;
-                staged.parameters.insert(name.clone(), value.clone());
+                rtp::check(name, value, allowed.as_ref(), connection.kind)?;
+                staged.parameters.insert(name, value.clone());
             }
         }
         if connection.kind == Kind::Receiver {
@@ -529,65 +531,57 @@ impl Shared {
 
     /// When an activation is to happen, if there is to be one.
     fn activation_time(&self, activation: &Activation) -> Result<Option<Timestamp>, Failure> {
-        let now = (self.now)();
         let Some(mode) = activation.mode else {
             return Ok(None);
         };
-        if mode == Mode::Immediate {
-            return Ok(Some(now));
-        }
-        let requested = activation.requested.ok_or_else(|| {
-            Failure::invalid("A scheduled activation has to have a `requested_time`")
-        })?;
-        let ahead = match mode {
-            Mode::Absolute => requested.0.saturating_sub(now.0),
-            _ => requested.0,
+        let requested = || {
+            let error = "A scheduled activation has to have a `requested_time`";
+            let requested = activation.requested;
+            requested.ok_or_else(|| Failure::invalid(error))
         };
-        if ahead > MAX_AHEAD {
+        let now = (self.now)();
+        let time = match mode {
+            Mode::Immediate => now,
+            Mode::Absolute => requested()?,
+            Mode::Relative => Timestamp(now.0.saturating_add(requested()?.0)),
+        };
+        if time.0.saturating_sub(now.0) > MAX_AHEAD {
             return Err(Failure::invalid(
                 "`requested_time` is more than a day ahead",
             ));
         }
-        Ok(Some(match mode {
-            Mode::Absolute => requested,
-            _ => Timestamp(now.0 + ahead),
-        }))
+        Ok(Some(time))
     }
 
-    /// Has an endpoint do what is staged. Whoever calls this has the connection's turn.
+    /// Has an endpoint do what is `staged`. Whoever calls this has the connection's turn.
     async fn activate(
         &self,
         connection: &Connection,
+        staged: Settings,
         activation: Activation,
-        client: &Client,
+        controller: &LocalController,
         clock: &impl Clock,
     ) -> Result<(), Failure> {
-        let staged = connection.state.borrow().staged.clone();
         connection.is_activating.set(true);
-        let activating = Activating {
+        let _activating = Activating {
             shared: self,
             connection,
         };
-        // it holds no locks afterwards, as it is gone
-        let controller = LocalController::open(&self.device, *client);
         let endpoint = connection.endpoint;
-        let done = self.activate_endpoint(endpoint, &staged, &controller, clock);
-        let done = done.await;
-        if done.is_ok() {
-            let now = self.active(endpoint);
-            let mut state = connection.state.borrow_mut();
-            state.activated = Some(Activated {
-                asked: staged,
-                read_back: now.parameters.clone(),
-            });
-            state.activation = activation;
-            state.last = Some(now);
-            // even if it already did all of that
-            connection.is_renewed.set(true);
-        }
-        drop(activating);
-        self.refresh();
-        done
+        self.activate_endpoint(endpoint, &staged, controller, clock)
+            .await?;
+        let now = self.active(endpoint);
+        let mut state = connection.state.borrow_mut();
+        state.staged = staged.clone();
+        state.activated = Some(Activated {
+            asked: staged,
+            read_back: now.parameters.clone(),
+        });
+        state.activation = activation;
+        state.last = Some(now);
+        // even if it already did all of that
+        connection.is_renewed.set(true);
+        Ok(())
     }
 
     /// Activates what is scheduled, when it is.
@@ -614,8 +608,13 @@ impl Shared {
                 state.pending.take_if(is_due)
             };
             if let Some(Pending { activation, client }) = pending {
+                let staged = connection.state.borrow().staged.clone();
+                let controller = LocalController::open(&self.device, client);
                 // nobody is left to be told that it failed, but what is active says so
-                let _ = self.activate(connection, activation, &client, clock).await;
+                let _ = self
+                    .activate(connection, staged, activation, &controller, clock)
+                    .await;
+                self.refresh();
             }
         }
     }

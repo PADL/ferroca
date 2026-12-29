@@ -1,42 +1,69 @@
-//! The HTTP that both APIs are served by, and that a registry is spoken to by.
+//! The HTTP server for both APIs, and the client that talks to a registry.
 
 use super::connection::{Connection, Failure};
-use super::describe::ROOT;
+use super::describe::{NODE_API, ROOT};
 use super::resource::Kind;
 use super::{Shared, rtp};
 use crate::Clock;
+use crate::sync::within;
 use alloc::string::{String, ToString};
-use alloc::{format, vec, vec::Vec};
-use core::net::SocketAddr;
-use core::pin::pin;
+use alloc::{format, rc::Rc, vec, vec::Vec};
+use core::any::Any;
 use core::time::Duration;
 use edge_http::io::{Body, Error, server};
 use edge_http::{ConnectionType, Method, RequestHeaders, ResponseHeaders};
-use embedded_io_async::{Read, Write};
-use futures_util::future::{Either, select};
+use embedded_io_async::{ErrorType, Read, Write};
 use serde_json::{Value, json};
 
 /// For all of a request's headers, or a response's.
 const HEADERS_LEN: usize = 4096;
 const MAX_HEADERS: usize = 48;
-/// The longest that a request's body may be. That of a bulk request has an SDP for each receiver.
-const MAX_BODY_LEN: usize = 256 * 1024;
+/// The longest that a request's body may be, and how much more for each sender and receiver, as a
+/// bulk request may have an SDP for each. A small device has to have the memory for it.
+const MAX_BODY_LEN: (usize, usize) = (16 * 1024, 4 * 1024);
+/// How much to gather before it is sent.
+const GATHERED_LEN: usize = 4096;
 /// How long a client may take to ask for something, or to take the answer.
 const CLIENT_TIMEOUT: Duration = Duration::from_secs(15);
 
-/// Who an NMOS request came from, for [`Request::controller`](crate::Request::controller).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Client(pub SocketAddr);
+/// Gathers what is written until it is flushed. Otherwise each header would be sent on its own.
+struct Gather<S> {
+    stream: S,
+    waiting: Vec<u8>,
+}
 
-/// What `future` returns, unless it takes too long.
-pub(super) async fn within<T>(
-    limit: Duration,
-    clock: &impl Clock,
-    future: impl Future<Output = T>,
-) -> Option<T> {
-    match select(pin!(future), pin!(clock.sleep(limit))).await {
-        Either::Left((result, _)) => Some(result),
-        Either::Right(_) => None,
+impl<S> Gather<S> {
+    fn new(stream: S) -> Self {
+        let waiting = Vec::new();
+        Self { stream, waiting }
+    }
+}
+
+impl<S: ErrorType> ErrorType for Gather<S> {
+    type Error = S::Error;
+}
+
+impl<S: Read> Read for Gather<S> {
+    async fn read(&mut self, buffer: &mut [u8]) -> Result<usize, S::Error> {
+        self.stream.read(buffer).await
+    }
+}
+
+impl<S: Write> Write for Gather<S> {
+    async fn write(&mut self, data: &[u8]) -> Result<usize, S::Error> {
+        if self.waiting.len() + data.len() > GATHERED_LEN {
+            self.stream.write_all(&self.waiting).await?;
+            self.waiting.clear();
+            return self.stream.write(data).await;
+        }
+        self.waiting.extend_from_slice(data);
+        Ok(data.len())
+    }
+
+    async fn flush(&mut self) -> Result<(), S::Error> {
+        self.stream.write_all(&self.waiting).await?;
+        self.waiting.clear();
+        self.stream.flush().await
     }
 }
 
@@ -50,10 +77,15 @@ struct Response {
 
 impl Response {
     fn json(code: u16, body: &Value) -> Self {
+        Self::text(code, body.to_string())
+    }
+
+    /// `body` is JSON already.
+    fn text(code: u16, body: String) -> Self {
         Self {
             code,
             content_type: "application/json",
-            body: body.to_string().into_bytes(),
+            body: body.into_bytes(),
             allow: None,
         }
     }
@@ -85,7 +117,6 @@ enum Route<'a> {
     /// The next part of each path that starts with this one.
     List(Vec<String>),
     /// IS-04's resources.
-    Node,
     All(Kind),
     One(Kind, &'a str),
     /// What IS-05 has taken the place of.
@@ -130,17 +161,17 @@ impl Shared {
         Some(match &parts[..] {
             [""] => list(&[ROOT]),
             [ROOT] => list(&["connection", "node"]),
-            [ROOT, "node"] => list(&["v1.3"]),
-            [ROOT, "node", "v1.3"] => {
+            [ROOT, "node"] => list(&[NODE_API]),
+            [ROOT, "node", NODE_API] => {
                 let names = resources.map(Kind::plural);
                 list(&Vec::from_iter(core::iter::once("self").chain(names)))
             }
-            [ROOT, "node", "v1.3", "self"] => Route::Node,
-            [ROOT, "node", "v1.3", "receivers", id, "target"] => {
+            [ROOT, "node", NODE_API, "self"] => Route::One(Kind::Node, &self.ids.node),
+            [ROOT, "node", NODE_API, "receivers", id, "target"] => {
                 self.connection(Kind::Receiver, id)?;
                 Route::Target
             }
-            [ROOT, "node", "v1.3", kind, rest @ ..] => {
+            [ROOT, "node", NODE_API, kind, rest @ ..] => {
                 let mut resources = resources;
                 let kind = resources.find(|known| known.plural() == *kind)?;
                 match rest {
@@ -189,7 +220,7 @@ impl Shared {
         &self,
         (method, path): (Method, &str),
         body: &[u8],
-        client: &Client,
+        client: &Rc<dyn Any>,
         clock: &impl Clock,
     ) -> Result<Response, Failure> {
         let not_found = || Failure::new(404, "There is nothing here");
@@ -207,7 +238,9 @@ impl Shared {
                 ..Response::json(200, &json!({}))
             }),
             (Method::Patch, Route::Staged(connection)) => {
-                let (code, staged) = self.stage(connection, read()?, client, clock).await?;
+                let done = self.stage(connection, read()?, client, clock).await;
+                self.refresh();
+                let (code, staged) = done?;
                 Ok(Response::json(code, &staged))
             }
             (Method::Post, Route::Bulk(kind)) => {
@@ -219,13 +252,11 @@ impl Shared {
             )),
             (Method::Get | Method::Head, route) => match route {
                 Route::List(names) => ok(&json!(names)),
-                Route::Node => ok(&(self.store.borrow())
-                    .get(&(Kind::Node, self.ids.node.clone()))
-                    .ok_or_else(not_found)?),
-                Route::All(kind) => ok(&Value::Array(self.store.borrow().all(*kind))),
-                Route::One(kind, id) => ok(&(self.store.borrow())
-                    .get(&(*kind, String::from(*id)))
-                    .ok_or_else(not_found)?),
+                Route::All(kind) => Ok(Response::text(200, self.store.borrow().all(*kind))),
+                Route::One(kind, id) => {
+                    let known = self.store.borrow().get(&(*kind, String::from(*id)));
+                    Ok(Response::text(200, known.ok_or_else(not_found)?))
+                }
                 Route::Constraints(connection) => ok(&self.constraints_json(connection)),
                 Route::Staged(connection) => ok(&self.staged_json(connection).await),
                 Route::Active(connection) => ok(&self.active_json(connection)),
@@ -236,7 +267,7 @@ impl Shared {
                     Ok(Response {
                         content_type: rtp::SDP_TYPE,
                         body: sdp.into_bytes(),
-                        ..Response::json(200, &Value::Null)
+                        ..Response::text(200, String::new())
                     })
                 }
                 Route::Bulk(_) | Route::Target => Ok(not_allowed(route)),
@@ -251,7 +282,7 @@ impl Shared {
         &self,
         kind: Kind,
         body: Value,
-        client: &Client,
+        client: &Rc<dyn Any>,
         clock: &impl Clock,
     ) -> Result<Value, Failure> {
         let Value::Array(items) = body else {
@@ -286,6 +317,7 @@ impl Shared {
             result["id"] = id.into();
             results.push(result);
         }
+        self.refresh();
         Ok(Value::Array(results))
     }
 }
@@ -297,18 +329,22 @@ fn not_allowed(route: &Route<'_>) -> Response {
     }
 }
 
-/// Reads all of a body, unless it is longer than `limit`.
+/// Reads all of a body. If it is longer than `limit` it is not kept, but what follows it can
+/// still be read.
 async fn read_body<R: Read>(
     body: &mut Body<'_, R>,
     limit: usize,
 ) -> Result<Option<Vec<u8>>, Error<R::Error>> {
-    let mut all = Vec::new();
+    let mut all = Some(Vec::new());
     let mut part = vec![0; 1024];
     loop {
-        match body.read(&mut part).await? {
-            0 => return Ok(Some(all)),
-            len if all.len() + len > limit => return Ok(None),
-            len => all.extend_from_slice(&part[..len]),
+        let len = body.read(&mut part).await?;
+        if len == 0 {
+            return Ok(all);
+        }
+        all = all.filter(|known| known.len() + len <= limit);
+        if let Some(known) = &mut all {
+            known.extend_from_slice(&part[..len]);
         }
     }
 }
@@ -316,10 +352,12 @@ async fn read_body<R: Read>(
 /// Serves one client's requests, one after another.
 pub(super) async fn serve<S: Read + Write>(
     shared: &Shared,
-    mut stream: S,
-    client: Client,
+    stream: S,
+    client: Rc<dyn Any>,
     clock: &impl Clock,
 ) {
+    let max_len = MAX_BODY_LEN.0 + MAX_BODY_LEN.1 * shared.connections.len();
+    let mut stream = Gather::new(stream);
     let mut buffer = vec![0; HEADERS_LEN];
     loop {
         let connection = server::Connection::<_, MAX_HEADERS>::new(&mut buffer, &mut stream);
@@ -330,30 +368,28 @@ pub(super) async fn serve<S: Read + Write>(
             Some(Err(_)) => {
                 let refusal = b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\
                     Content-Length: 0\r\n\r\n";
-                within(CLIENT_TIMEOUT, clock, stream.write_all(refusal)).await;
+                let refuse = async {
+                    stream.write_all(refusal).await?;
+                    stream.flush().await
+                };
+                within(CLIENT_TIMEOUT, clock, refuse).await;
                 return;
             }
         };
         let (headers, body) = connection.split();
         let (method, path) = (headers.method, String::from(headers.path));
-        let body = read_body(body, MAX_BODY_LEN);
-        let is_too_long;
+        let body = read_body(body, max_len);
         let response = match within(CLIENT_TIMEOUT, clock, body).await {
             None | Some(Err(_)) => return,
-            Some(Ok(None)) => {
-                is_too_long = true;
-                Failure::new(413, "The request is too long").into()
-            }
+            Some(Ok(None)) => Failure::new(413, "The request is too long").into(),
             Some(Ok(Some(body))) => {
-                is_too_long = false;
                 let answer = shared.answer((method, &path), &body, &client, clock);
                 answer.await.unwrap_or_else(Response::from)
             }
         };
-        let sent = within(CLIENT_TIMEOUT, clock, async {
-            send(&mut connection, method, &response, is_too_long).await
-        });
-        if !matches!(sent.await, Some(Ok(()))) || connection.needs_close() {
+        let sent = send(&mut connection, method, &response);
+        let sent = within(CLIENT_TIMEOUT, clock, sent).await;
+        if !matches!(sent, Some(Ok(()))) || connection.needs_close() {
             return;
         }
     }
@@ -363,7 +399,6 @@ async fn send<S: Read + Write, const N: usize>(
     connection: &mut server::Connection<'_, S, N>,
     method: Method,
     response: &Response,
-    is_last: bool,
 ) -> Result<(), Error<S::Error>> {
     let len = response.body.len().to_string();
     let allow = response.allow.unwrap_or("GET, HEAD, OPTIONS, PATCH, POST");
@@ -385,9 +420,6 @@ async fn send<S: Read + Write, const N: usize>(
             ("Access-Control-Max-Age", "3600"),
         ]);
     }
-    if is_last {
-        headers.push(("Connection", "close"));
-    }
     connection
         .initiate_response(response.code, Some(reason(response.code)), &headers)
         .await?;
@@ -404,14 +436,14 @@ pub(super) struct Answer {
     pub(super) location: Option<String>,
 }
 
-/// Makes the only request of a connection.
+/// Makes the only request of a connection. `body` is JSON, or empty.
 pub(super) async fn request<S: Read + Write>(
-    mut stream: S,
+    stream: S,
     host: &str,
     (method, path): (Method, &str),
-    body: Option<&Value>,
+    body: &str,
 ) -> Result<Answer, Error<S::Error>> {
-    let body = body.map(Value::to_string).unwrap_or_default();
+    let mut stream = Gather::new(stream);
     let len = body.len().to_string();
     let mut request = RequestHeaders::<8>::new();
     request.method = method;
@@ -432,7 +464,7 @@ pub(super) async fn request<S: Read + Write>(
     // so that the server is not cut off before it has said everything
     if let Ok((_, body_type)) = response.resolve::<S::Error>(ConnectionType::Close) {
         let mut body = Body::new(body_type, rest, len, &mut stream);
-        let _ = read_body(&mut body, MAX_BODY_LEN).await;
+        let _ = read_body(&mut body, 0).await;
     }
     Ok(Answer {
         code: response.code,

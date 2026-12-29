@@ -2,7 +2,7 @@
 
 use crate::access::Controller;
 use crate::device::{Device, Inner, Outbox};
-use crate::sync::{Signal, Ticket};
+use crate::sync::{Signal, Ticket, within};
 use crate::types::Status;
 use crate::wire::{
     Command, HEADER_LEN, Incoming, Outgoing, WireError, encode_keep_alive, encode_pdu,
@@ -377,12 +377,10 @@ impl Inner {
         if let Some(ticket) = &ticket {
             ticket.turn().await;
         }
-        let execute = pin!(self.execute(controller, command));
-        match select(execute, pin!(clock.sleep(self.config.command_timeout))).await {
-            Either::Left((result, _)) => result,
-            // `Timeout` is only for methods that take one
-            Either::Right(_) => Err(Status::DeviceError),
-        }
+        let execute = self.execute(controller, command);
+        let result = within(self.config.command_timeout, clock, execute).await;
+        // `Timeout` is only for methods that take one
+        result.unwrap_or(Err(Status::DeviceError))
     }
 }
 

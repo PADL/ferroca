@@ -20,7 +20,7 @@ pub use mdns_sd::Error;
 ///
 /// It is answered for on a thread of its own, beside whatever else answers mDNS on this machine.
 pub struct Advertisement {
-    daemon: ServiceDaemon,
+    daemon: Daemon,
     address: SocketAddr,
     interface: IfKind,
     /// What is advertised: its name, and its TXT record.
@@ -60,7 +60,7 @@ impl Advertisement {
             is_served && name.as_ref().is_none_or(|name| *name == interface.name)
         }));
         let advertisement = Self {
-            daemon: start(&interface)?,
+            daemon: Daemon::start(&interface)?,
             address,
             interface,
             service: (service_name(device), service_records(device)),
@@ -76,13 +76,13 @@ impl Advertisement {
             return Ok(());
         }
         let info = self.info()?;
-        self.daemon.unregister(info.get_fullname())?;
+        self.daemon.0.unregister(info.get_fullname())?;
         self.service = service;
         self.register()
     }
 
     fn register(&self) -> Result<(), Error> {
-        self.daemon.register(self.info()?)
+        self.daemon.0.register(self.info()?)
     }
 
     fn info(&self) -> Result<ServiceInfo, Error> {
@@ -96,24 +96,25 @@ impl Advertisement {
     }
 }
 
-impl Drop for Advertisement {
-    /// Says that the service has gone, which takes a moment.
-    fn drop(&mut self) {
-        stop(&self.daemon);
+/// A daemon that stops when it is dropped.
+struct Daemon(ServiceDaemon);
+
+impl Daemon {
+    /// Starts to speak mDNS, neither heard nor answered on any other interface.
+    fn start(interface: &IfKind) -> Result<Self, Error> {
+        let daemon = Self(ServiceDaemon::new()?);
+        daemon.0.disable_interface(IfKind::All)?;
+        daemon.0.enable_interface(interface.clone())?;
+        Ok(daemon)
     }
 }
 
-/// Starts to speak mDNS, neither heard nor answered on any other interface.
-fn start(interface: &IfKind) -> Result<ServiceDaemon, Error> {
-    let daemon = ServiceDaemon::new()?;
-    daemon.disable_interface(IfKind::All)?;
-    daemon.enable_interface(interface.clone())?;
-    Ok(daemon)
-}
-
-fn stop(daemon: &ServiceDaemon) {
-    if let Ok(stopped) = daemon.shutdown() {
-        let _ = stopped.recv_timeout(Duration::from_secs(1));
+impl Drop for Daemon {
+    /// Says that its services have gone, which takes a moment.
+    fn drop(&mut self) {
+        if let Ok(stopped) = self.0.shutdown() {
+            let _ = stopped.recv_timeout(Duration::from_secs(1));
+        }
     }
 }
 

@@ -6,11 +6,12 @@ use super::resource::Kind;
 use super::rtp;
 use crate::Object;
 use crate::classes::{MediaClock3, TimeSource};
+use crate::cm4::Endpoint;
 use crate::types::*;
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::{String, ToString};
 use alloc::{format, vec::Vec};
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 
 /// Where NMOS's APIs are on an HTTP server.
 pub(super) const ROOT: &str = "x-nmos";
@@ -41,7 +42,7 @@ fn bit_depth(encoding: &str) -> Option<u8> {
 }
 
 /// The first that is not empty, or nothing.
-fn first_of(texts: [&str; 2]) -> String {
+fn first_known(texts: [&str; 2]) -> String {
     let known = texts.into_iter().find(|text| !text.is_empty());
     known.unwrap_or_default().into()
 }
@@ -52,34 +53,22 @@ impl Shared {
         format!("http://{}", self.config.address)
     }
 
-    /// What every resource has.
-    fn core(&self, id: &str, label: &str, description: &str) -> Map<String, Value> {
-        Map::from_iter([
-            ("id".into(), id.into()),
-            ("label".into(), label.into()),
-            ("description".into(), description.into()),
-            ("tags".into(), json!({})),
-        ])
-    }
-
-    fn put(&self, kind: Kind, is_new: bool, mut core: Map<String, Value>, rest: Value) {
-        let Some(Value::String(id)) = core.get("id").cloned() else {
-            return;
-        };
-        if let Value::Object(rest) = rest {
-            core.extend(rest);
-        }
+    /// Keeps a resource, with what every one of them has.
+    fn put(&self, kind: Kind, id: &str, names: [&str; 2], is_new: bool, mut body: Value) {
+        let [label, description] = names;
+        body["id"] = id.into();
+        body["label"] = label.into();
+        body["description"] = description.into();
+        body["tags"] = json!({});
         let now = (self.now)();
-        if (self.store.borrow_mut()).put((kind, id), core, is_new, now) {
+        let key = (kind, id.into());
+        if self.store.borrow_mut().put(key, &body, is_new, now) {
             self.stored.set();
         }
     }
 
     /// Has the resources, and what is known of each connection, be as the device is now.
     pub(super) fn refresh(&self) {
-        if !self.changes.take() {
-            return;
-        }
         for connection in &self.connections {
             self.observe(connection);
         }
@@ -140,7 +129,7 @@ impl Shared {
         let model = manager.model_description.borrow();
         let description = format!("{} {}", model.manufacturer, model.name);
         let description = description.trim();
-        let label = first_of([&manager.device_name.borrow(), description]);
+        let label = first_known([&manager.device_name.borrow(), description]);
         let mut node = json!({
             "href": self.url() + "/",
             "api": {
@@ -163,8 +152,8 @@ impl Shared {
         if let Some(name) = &self.config.hostname {
             node["hostname"] = name.as_str().into();
         }
-        let core = self.core(&self.ids.node, &label, description);
-        self.put(Kind::Node, false, core, node);
+        let names = [&label[..], description];
+        self.put(Kind::Node, &self.ids.node, names, false, node);
 
         // the latest version first, for clients that take whichever is
         let controls = ["v1.2", "v1.1"].map(|version| {
@@ -184,17 +173,15 @@ impl Shared {
             "receivers": ids(Kind::Receiver),
             "controls": controls,
         });
-        let core = self.core(&self.ids.device, &label, description);
-        self.put(Kind::Device, false, core, device);
+        self.put(Kind::Device, &self.ids.device, names, false, device);
     }
 
     fn interface_name(&self) -> String {
         let interface = &self.endpoints.interface;
         let name = interface.system_io_interface_name.borrow();
-        first_of([&name, interface.root().role()])
+        first_known([&name, interface.root().role()])
     }
 
-    /// A receiver, or a sender with its source and its flow.
     fn describe_connection(&self, connection: &Connection, clocks: &Clocks) {
         let application = &self.endpoints.application;
         let endpoints = application.endpoints.borrow();
@@ -202,47 +189,66 @@ impl Shared {
         let Some(endpoint) = endpoints.iter().find(|one| one.id_internal == id) else {
             return;
         };
-        let is_sender = connection.kind == Kind::Sender;
         let fallback = format!("{} {id}", connection.kind.name());
-        let label = first_of([&endpoint.user_label, &fallback]);
-        let application_name = first_of([&application.label.borrow(), application.root().role()]);
-        let way = if is_sender { "output" } else { "input" };
-        let description = format!("{application_name} {way} {id}");
-        let mode = &endpoint.current_stream_mode;
-        let is_new = connection.is_renewed.take();
-        let interfaces = [self.interface_name()];
-        let subscription = self.subscription(connection);
-
-        if !is_sender {
-            let capabilities = application.media_stream_mode_capabilities.borrow();
-            let own = capabilities
-                .iter()
-                .filter(|one| endpoint.stream_mode_capability_ids.contains(&one.id));
-            let mut encodings = Vec::from_iter(own.flat_map(|one| one.encoding_type_list.iter()));
-            encodings.dedup();
-            let core = self.core(&connection.id, &label, &description);
-            let receiver = json!({
-                "device_id": self.ids.device,
-                "transport": rtp::TRANSPORT,
-                "interface_bindings": interfaces,
-                "subscription": subscription,
-                "format": AUDIO,
-                "caps": { "media_types": encodings },
-            });
-            return self.put(Kind::Receiver, is_new, core, receiver);
+        let label = first_known([&endpoint.user_label, &fallback]);
+        let name = first_known([&application.label.borrow(), application.root().role()]);
+        match connection.endpoint {
+            Endpoint::Input(_) => {
+                let description = format!("{name} input {id}");
+                self.describe_receiver(connection, endpoint, [&label, &description]);
+            }
+            Endpoint::Output(_) => {
+                let description = format!("{name} output {id}");
+                self.describe_sender(connection, endpoint, [&label, &description], clocks);
+            }
         }
+    }
 
-        let ids = [Kind::Source, Kind::Flow].map(|kind| {
-            self.ids
-                .endpoint(kind, self.endpoints.application.root().ono(), id)
+    fn describe_receiver(
+        &self,
+        connection: &Connection,
+        endpoint: &MediaStreamEndpoint,
+        names: [&str; 2],
+    ) {
+        let application = &self.endpoints.application;
+        let capabilities = application.media_stream_mode_capabilities.borrow();
+        let own = capabilities
+            .iter()
+            .filter(|one| endpoint.stream_mode_capability_ids.contains(&one.id));
+        let mut encodings = Vec::from_iter(own.flat_map(|one| one.encoding_type_list.iter()));
+        encodings.dedup();
+        let receiver = json!({
+            "device_id": self.ids.device,
+            "transport": rtp::TRANSPORT,
+            "interface_bindings": [self.interface_name()],
+            "subscription": Self::subscription(connection),
+            "format": AUDIO,
+            "caps": { "media_types": encodings },
         });
-        let [source_id, flow_id] = &ids;
+        let is_new = connection.is_renewed.take();
+        self.put(Kind::Receiver, &connection.id, names, is_new, receiver);
+    }
+
+    /// A sender, with its source and its flow.
+    fn describe_sender(
+        &self,
+        connection: &Connection,
+        endpoint: &MediaStreamEndpoint,
+        names: [&str; 2],
+        clocks: &Clocks,
+    ) {
+        let application = &self.endpoints.application;
+        let mode = &endpoint.current_stream_mode;
+        let [source_id, flow_id] = [Kind::Source, Kind::Flow].map(|kind| {
+            let id = endpoint.id_internal;
+            self.ids.endpoint(kind, application.root().ono(), id)
+        });
         let ports = application.ports.borrow();
         let channels = Vec::from_iter((1..=mode.channel_count.max(1)).map(|channel| {
             let mapped = endpoint.channel_map.iter().find(|entry| entry.0 == channel);
             let port = mapped.and_then(|entry| ports.iter().find(|port| port.id == entry.1));
             let role = port.map_or("", |port| &port.role);
-            json!({ "label": first_of([role, &format!("Channel {channel}")]) })
+            json!({ "label": first_known([role, &format!("Channel {channel}")]) })
         }));
         let source = json!({
             "caps": {},
@@ -252,8 +258,7 @@ impl Shared {
             "format": AUDIO,
             "channels": channels,
         });
-        let core = self.core(source_id, &label, &description);
-        self.put(Kind::Source, false, core, source);
+        self.put(Kind::Source, &source_id, names, false, source);
 
         let mut flow = json!({
             "source_id": source_id,
@@ -266,8 +271,7 @@ impl Shared {
         if let Some(bits) = bit_depth(&mode.encoding_type) {
             flow["bit_depth"] = bits.into();
         }
-        let core = self.core(flow_id, &label, &description);
-        self.put(Kind::Flow, false, core, flow);
+        self.put(Kind::Flow, &flow_id, names, false, flow);
 
         let manifest = format!(
             "{}/{ROOT}/connection/v1.1/single/senders/{}/transportfile",
@@ -284,11 +288,11 @@ impl Shared {
             "transport": format!("{}{way}", rtp::TRANSPORT),
             "device_id": self.ids.device,
             "manifest_href": manifest,
-            "interface_bindings": interfaces,
-            "subscription": subscription,
+            "interface_bindings": [self.interface_name()],
+            "subscription": Self::subscription(connection),
         });
-        let core = self.core(&connection.id, &label, &description);
-        self.put(Kind::Sender, is_new, core, sender);
+        let is_new = connection.is_renewed.take();
+        self.put(Kind::Sender, &connection.id, names, is_new, sender);
     }
 }
 
