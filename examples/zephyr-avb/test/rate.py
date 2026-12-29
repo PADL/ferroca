@@ -5,16 +5,18 @@ OCA and AVDECC change:
     unshare -rn test/rate.py /tmp/ferroca-avb-linux
 
 A device's clock has a rate, and so has each stream of sound, which is only sent and played while the two are the
-same. The third's CRF stream is always of a 48 kHz clock, which the others make 96 kHz of.
+same. The input goes with the clock, but can have another rate while none of its channels is mapped to what is
+played. The third's CRF stream is always of a 48 kHz clock, which the others make 96 kHz of.
 """
 
 import os, sys, tempfile, time
 
 import streams
 import audio, gptp, network, two_devices  # which `streams` knows where to find
-from avdecc import BY_GPTP, FORMATS, STREAM_INPUT, STREAM_OUTPUT, Controller
+from avdecc import BY_GPTP, FORMATS, IN_ORDER, STREAM_INPUT, STREAM_IS_RUNNING, STREAM_OUTPUT, Controller
 from streams import CLOCK, FAST_BY, SOUND
-from two_devices import GAPS, INTERRUPTED, LOCKED, OK, OUT_OF_RANGE, READY, RECEIVED, RUNNING, UNLOCKED, UNSUPPORTED, check, soon
+from two_devices import (GAPS, INTERRUPTED, INVALID_REQUEST, LOCKED, OK, OUT_OF_RANGE, READY, RECEIVED, RUNNING, UNLOCKED,
+                         UNSUPPORTED, check, soon)
 
 MSRP_TALKER_ADVERTISE = 1
 
@@ -47,7 +49,7 @@ def plays_silence(device):
     return len(runs) == 1 and runs[0][0] == "silence"
 
 
-def try_clock(one, two):
+def try_clock(one, two, avdecc):
     """Changes the first's clock while both are sending each other sound."""
     check("it has the first of its rates", (one.rate(), one.rates()) == (48000, [48000, 96000]), (one.rate(), one.rates()))
     check("as its streams have", one.modes() == (48000, 48000), one.modes())
@@ -58,18 +60,18 @@ def try_clock(one, two):
     status = one.set_rate(44100)
     check("the clock cannot have 44.1 kHz", status == OUT_OF_RANGE, status)
 
-    check("it can have 96 kHz, though sound is connected", (one.set_rate(96000), one.rate()) == (OK, 96000), one.rate())
-    check("which leaves the streams as they are", one.modes() == (48000, 48000), one.modes())
-    check("then what comes is not played", soon(lambda: one.has_state(READY, SOUND)) and plays_silence(one), one.state(1))
-    before = one.input(SOUND)
-    check("nor is anything sent", soon(lambda: one.state(1001)[0] == READY), one.state(1001))
+    answer = one.set_rate(96000), avdecc.set_rate(96000)
+    check("nor any other while its input is connected", answer == (INVALID_REQUEST, (STREAM_IS_RUNNING, 48000)), answer)
+    check("which plays on", one.has_state(RUNNING, SOUND) and one.input(SOUND)[UNLOCKED] == 0, one.input(SOUND))
+    one.unbind(SOUND)
+    check("then it can have 96 kHz, though somebody listens", (one.set_rate(96000), one.rate()) == (OK, 96000), one.rate())
+    check("which the input has too, and the output does not", one.modes() == (96000, 48000), one.modes())
+    check("and nothing is sent", soon(lambda: one.state(1001)[0] == READY), one.state(1001))
     check("which the other hears stop", soon(lambda: two.has_state(READY, SOUND)) and plays_silence(two), two.state(1))
-    now = one.input(SOUND)
-    check("the first still has what comes", now[RECEIVED] > before[RECEIVED], now)
-    check("which is not wrong, or a fault", (now[UNLOCKED], now[INTERRUPTED], now[UNSUPPORTED]) == (1, 0, 0), now)
-    check("back at 48 kHz", one.set_rate(48000) == OK)
+    check("back at 48 kHz", avdecc.set_rate(48000) == (0, 48000) and soon(lambda: one.modes() == (48000, 48000)), one.modes())
+    one.bind(SOUND, two)
     for device in one, two:
-        check(f"device {device.number} plays again", soon(lambda: device.has_state(RUNNING, SOUND)), device.state(1))
+        check(f"device {device.number} plays again", soon(lambda: device.has_state(RUNNING, SOUND), 8), device.state(1))
     time.sleep(0.5)
 
 
@@ -83,19 +85,21 @@ def try_streams(one, two, controllers):
     check("the outputs can be at 96 kHz once nobody listens", changed and one.modes()[1] == two.modes()[1] == 96000, two.modes())
     one.bind(SOUND, two)
     # until then the bridge remembers how much of the network it had: see `avb_set_stream_rate`
-    two.set_rate(96000)
+    check("the second's input goes with its clock", two.set_rate(96000) == OK and two.modes() == (96000, 96000), two.modes())
     check("an input at 48 kHz hears that, in time", soon(lambda: one.input(SOUND)[UNSUPPORTED] > 1000, 60), one.input(SOUND))
     check("and counts it as unsupported", not one.has_state(RUNNING, SOUND), one.state(1))
     one.unbind(SOUND)
-    answer = controllers[0].set_format(STREAM_INPUT, SOUND, fast)
-    check("each input can be at 96 kHz too", (answer, two.set_mode(1, 96000)) == ((0, fast), OK), answer)
+    answer = controllers[0].unmap(*IN_ORDER), controllers[0].set_format(STREAM_INPUT, SOUND, fast)
+    check("the first's can be at 96 kHz by itself if none of it is played", answer == (0, (0, fast)), answer)
     before = one.input(SOUND)
     for device, other in (one, two), (two, one):
         device.bind(SOUND, other)
     check("then it is what was expected", soon(lambda: one.input(SOUND)[RECEIVED] > before[RECEIVED] + 5000, 60)
           and one.input(SOUND)[UNSUPPORTED] == before[UNSUPPORTED], (before, one.input(SOUND)))
     check("but not what the clock is at", one.has_state(READY, SOUND) and plays_silence(one), one.state(1))
+    check("nor is the output sent", one.state(1001)[0] == READY, one.state(1001))
     check("so AVDECC sets that", controllers[0].set_rate(96000) == (0, 96000) and one.rate() == 96000, one.rate())
+    check("and has it be played", controllers[0].map(*IN_ORDER) == 0 and soon(lambda: one.modes() == (96000, 96000)), one.modes())
 
 
 def main(folder):
@@ -124,7 +128,7 @@ def main(folder):
         for device in pair:
             check(f"a clock comes to device {device.number}", soon(lambda: device.has_state(RUNNING, CLOCK), 8), device.state(2))
         controllers = [Controller(device) for device in pair]
-        try_clock(one, two)
+        try_clock(one, two, controllers[0])
         try_streams(one, two, controllers)
         for device in pair:
             check(f"sound comes to device {device.number}", soon(lambda: device.has_state(RUNNING, SOUND), 60), device.state(1))

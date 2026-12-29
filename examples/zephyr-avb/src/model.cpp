@@ -9,9 +9,11 @@
 #include "statusbar/buffer/span_utils.hpp"
 #include "statusbar/nanoavb/nanoavb_aem_blob_writer.hpp"
 
+#include <algorithm>
 #include <array>
 #include <bit>
 #include <cstdio>
+#include <span>
 #include <utility>
 
 #include <zephyr/sys/util.h>
@@ -27,8 +29,13 @@ using ieee::Eui64;
 /// Which model this is, so that controllers can keep what they have read of one for the next. It
 /// begins with PADL's code, so a device of your own needs another, as does any change to what is
 /// here.
-constexpr uint64_t MODEL = 0x0ae9'1bfe'0000'0301;
-constexpr uint16_t CHANNELS = 2;
+constexpr uint64_t MODEL = 0x0ae9'1bfe'0000'0303;
+constexpr uint16_t CHANNELS = STREAM_CHANNELS;
+/// Those of a stream that an input has to be able to take, by Milan v1.3 Section 6.5.
+constexpr std::array<uint16_t, 5> INPUT_CHANNELS{1, 2, 4, 6, STREAM_MOST_CHANNELS};
+constexpr std::array<uint16_t, 1> OUTPUT_CHANNELS{CHANNELS};
+/// How long an input can keep samples for, in nanoseconds, at either rate.
+constexpr uint32_t INPUT_BUFFER = uint64_t{STREAM_LEAST_KEPT} * 1'000'000'000 / STREAM_MOST_RATE;
 constexpr uint8_t BIT_DEPTH = 32;
 constexpr std::array<uint32_t, 2> RATES{STREAM_FIRST_RATE, STREAM_MOST_RATE};
 /// CRF as Milan has it: a time for every 96th sample of a 48 kHz clock's, one to a frame.
@@ -60,18 +67,21 @@ class Model
         stream.descriptor_type = type;
         stream.localized_description = NO_TEXT;
         stream.stream_flags = STREAM_FLAG_CLASS_A;
-        stream.buffer_length = AVB_PRESENTATION_OFFSET;
+        bool const is_input = type == DESCRIPTOR_STREAM_INPUT;
+        stream.buffer_length = is_input ? std::max(INPUT_BUFFER, AVB_PRESENTATION_OFFSET) : AVB_PRESENTATION_OFFSET;
         stream.descriptor_index = STREAM_AUDIO;
         stream.object_name.assign(sound);
         stream.current_format = to_eui64(sound_format(STREAM_FIRST_RATE));
         for (uint32_t const rate : RATES) {
-            (void)stream.push_stream_format(to_eui64(sound_format(rate)));
+            for (uint16_t const channels : is_input ? std::span<uint16_t const>{INPUT_CHANNELS} : OUTPUT_CHANNELS) {
+                (void)stream.push_stream_format(to_eui64(sound_format(rate, channels)));
+            }
         }
         add(stream);
 
         stream.descriptor_index = STREAM_CLOCK;
         stream.object_name.assign(clock);
-        if (type == DESCRIPTOR_STREAM_INPUT) {
+        if (is_input) {
             stream.stream_flags = STREAM_FLAG_CLASS_A | STREAM_FLAG_CLOCK_SYNC_SOURCE;
         }
         stream.current_format = to_eui64(CLOCK_FORMAT);
@@ -80,22 +90,22 @@ class Model
         add(stream);
     }
 
-    /// The audio unit's channels one way, each in a cluster to itself, and which of the stream's each is.
-    void add_port(uint16_t const type, uint16_t const index, std::string_view const name)
+    /// The audio unit's channels one way, each in a cluster to itself. Which of the stream's each input
+    /// is, controllers choose, as Milan v1.3 Section 5.3.3.7 has it. An output's are in order.
+    void add_port(uint16_t const type, uint16_t const base_cluster, std::string_view const name)
     {
+        bool const is_mapped_here = type == DESCRIPTOR_STREAM_PORT_OUTPUT;
         DescriptorStreamPort port{};
         port.descriptor_type = type;
         port.number_of_clusters = CHANNELS;
-        port.base_cluster = static_cast<uint16_t>(index * CHANNELS);
-        port.number_of_maps = 1;
-        port.base_map = index;
+        port.base_cluster = base_cluster;
+        port.number_of_maps = is_mapped_here ? 1 : 0;
         add(port);
 
         DescriptorAudioMap map{};
-        map.descriptor_index = index;
         for (uint16_t channel = 0; channel < CHANNELS; ++channel) {
             DescriptorAudioCluster cluster{};
-            cluster.descriptor_index = static_cast<uint16_t>(index * CHANNELS + channel);
+            cluster.descriptor_index = static_cast<uint16_t>(base_cluster + channel);
             std::array<char, 16> text{};
             (void)std::snprintf(text.data(), text.size(), "%.*s %u", static_cast<int>(name.size()), name.data(), channel + 1U);
             cluster.object_name.assign(text.data());
@@ -111,7 +121,9 @@ class Model
                 .mapping_cluster_channel = 0,
             });
         }
-        add(map);
+        if (is_mapped_here) {
+            add(map);
+        }
     }
 
     void add_clock_source(ClockSource const index, std::string_view const name, uint16_t const type, Eui64 const& id,
@@ -198,7 +210,7 @@ auto make_model(DescriptorEntity const& entity, Eui48 const& mac) -> std::vector
     model.add_streams(DESCRIPTOR_STREAM_INPUT, "Input", "Clock Input");
     model.add_streams(DESCRIPTOR_STREAM_OUTPUT, "Output", "Clock Output");
     model.add_port(DESCRIPTOR_STREAM_PORT_INPUT, 0, "Input");
-    model.add_port(DESCRIPTOR_STREAM_PORT_OUTPUT, 1, "Output");
+    model.add_port(DESCRIPTOR_STREAM_PORT_OUTPUT, CHANNELS, "Output");
 
     DescriptorAvbInterface interface{};
     interface.object_name.assign("Ethernet");
@@ -239,16 +251,23 @@ auto make_model(DescriptorEntity const& entity, Eui48 const& mac) -> std::vector
     return model.write();
 }
 
-auto sound_format(uint32_t const rate) -> uint64_t
+auto sound_format(uint32_t const rate, uint16_t const channels) -> uint64_t
 {
     avtp::AafStreamFormat format{};
     format.subtype = avtp::AvtpSubtype::aaf;
     format.nsr_field = static_cast<uint8_t>(*avtp::aaf_sample_rate_from_hz(rate));
     format.format = static_cast<uint8_t>(avtp::AafFormat::int_32bit);
     format.bit_depth = BIT_DEPTH;
-    format.packing = uint32_t{CHANNELS} << avtp::AafStreamFormat::CHANNELS_SHIFT |
+    format.packing = uint32_t{channels} << avtp::AafStreamFormat::CHANNELS_SHIFT |
         rate / 8000 << avtp::AafStreamFormat::SAMPLES_SHIFT;
     return std::bit_cast<ieee::octlet_t>(format).get();
+}
+
+auto channel_count(uint64_t const format) -> uint16_t
+{
+    return avtp::stream_format_bytes(format)[0] == avtp::AvtpSubtype::aaf
+        ? avtp::AafStreamFormat::from_u64(format).channels_per_frame()
+        : 0;
 }
 
 auto sampling_rate(uint64_t const format) -> uint32_t

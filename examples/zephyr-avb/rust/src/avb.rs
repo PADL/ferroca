@@ -90,6 +90,8 @@ unsafe extern "C" {
     fn avb_set_stream_rate(is_output: bool, index: u16, rate: u32, now: i64) -> u8;
     fn avb_get_rate() -> u32;
     fn avb_get_stream_rate(is_output: bool, index: u16) -> u32;
+    fn avb_get_stream_channels(is_output: bool, index: u16) -> u16;
+    fn avb_get_source(channel: u16) -> u16;
     fn avb_is_clock_input_used() -> bool;
     fn avb_get_input(input: u16) -> Input;
     fn avb_get_output(output: u16) -> Stream;
@@ -143,6 +145,10 @@ pub const SOUND: u16 = 0;
 /// How many samples there can be in a second, of the device's own clock and of streams of sound. The
 /// first is what there is at first.
 pub const RATES: [f32; 2] = [48_000.0, 96_000.0];
+/// How many channels are played.
+pub const CHANNELS: u16 = 2;
+/// What one that is silent has for a channel of the stream.
+const NO_CHANNEL: u16 = 0xffff;
 
 /// How many samples each has in a second. A stream is only played, or sent, while it has as many as
 /// the clock.
@@ -160,7 +166,9 @@ impl Avb {
     pub fn new(reactor: &'static Reactor) -> Result<Self, Error> {
         let mut mac = [0; 6];
         let packets = Socket::from_fd(reactor, unsafe { packet_open(mac.as_mut_ptr()) })?;
-        let name = format!("ferroca-{:02x}", mac[5]);
+        // `FERROCA_NAME`, if that was set when this was built
+        let name = option_env!("FERROCA_NAME")
+            .map_or_else(|| format!("ferroca-{:02x}", mac[5]), Into::into);
         let text = CString::new(name.as_str()).expect("a name has no zeros");
         let entity = unsafe { avb_start(mac.as_ptr(), text.as_ptr(), now(reactor)) };
         Ok(Self {
@@ -232,6 +240,20 @@ impl Avb {
             input: of_sound(Endpoint::Input(SOUND)),
             output: of_sound(Endpoint::Output(SOUND)),
         }
+    }
+
+    /// How many channels the input of sound has, which an AVDECC controller chooses.
+    pub fn input_channels(&self) -> u16 {
+        unsafe { avb_get_stream_channels(false, SOUND) }
+    }
+
+    /// Which of the stream's channels, from zero, each that is played is, unless that is silent. An
+    /// AVDECC controller chooses.
+    pub fn sources(&self) -> impl Iterator<Item = Option<u16>> {
+        (0..CHANNELS).map(|channel| {
+            let source = unsafe { avb_get_source(channel) };
+            (source != NO_CHANNEL).then_some(source)
+        })
     }
 
     /// Whether the clock goes by the clock input, when that has a stream, and not by gPTP.

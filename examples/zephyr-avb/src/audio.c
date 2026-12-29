@@ -56,6 +56,9 @@ void audio_start(const char *recording)
 	streams_start(AVB_PRESENTATION_OFFSET, launch_lead(), !IS_ENABLED(CONFIG_NATIVE_LIBC));
 	is_started = true;
 	k_mutex_unlock(&lock);
+	if (audio_set_rate(avb_get_rate()) != 0) {
+		printk("the sound cannot have the rate that was kept\n");
+	}
 	k_thread_create(&thread, stack, K_THREAD_STACK_SIZEOF(stack), run, NULL, NULL, NULL,
 			PRIORITY, K_FP_REGS, K_NO_WAIT);
 	k_thread_name_set(&thread, "audio");
@@ -63,11 +66,14 @@ void audio_start(const char *recording)
 
 int audio_set_rate(uint32_t rate)
 {
-	k_mutex_lock(&lock, K_FOREVER);
-	const int error = player_set_rate(rate);
+	int error = 0;
 
-	if (error == 0) {
-		streams_set_rate(rate);
+	k_mutex_lock(&lock, K_FOREVER);
+	if (is_started) { /* or audio_start() does it */
+		error = player_set_rate(rate);
+		if (error == 0) {
+			streams_set_rate(rate);
+		}
 	}
 	k_mutex_unlock(&lock);
 	return error;
@@ -75,9 +81,15 @@ int audio_set_rate(uint32_t rate)
 
 void audio_follow(void)
 {
+	uint16_t sources[STREAM_CHANNELS];
+
+	for (uint16_t i = 0; i < STREAM_CHANNELS; i++) {
+		sources[i] = avb_get_source(i);
+	}
 	atomic_set(&is_certain, avb_get_time().is_synchronized);
 	k_mutex_lock(&lock, K_FOREVER);
 	streams_use_clock_input(avb_is_clock_input_used());
+	streams_set_sources(sources);
 	k_mutex_unlock(&lock);
 	for (uint16_t i = 0; i < STREAM_KINDS; i++) {
 		const struct avb_input input = avb_get_input(i);
@@ -87,7 +99,9 @@ void audio_follow(void)
 
 		k_mutex_lock(&lock, K_FOREVER);
 		outputs[i] = output;
-		streams_listen(i, is_coming ? input.stream.id : 0, avb_get_stream_rate(false, i));
+		streams_set_offset(i, output.offset);
+		streams_listen(i, is_coming ? input.stream.id : 0, avb_get_stream_rate(false, i),
+			       avb_get_stream_channels(false, i));
 		streams_talk(i, is_wanted ? output.id : 0, avb_get_stream_rate(true, i));
 		k_mutex_unlock(&lock);
 	}

@@ -6,7 +6,7 @@ extern crate alloc;
 
 mod avb;
 
-use alloc::{boxed::Box, ffi::CString, format, vec};
+use alloc::{boxed::Box, ffi::CString, format, vec, vec::Vec};
 use avb::{Avb, RATES, Rates, Refused, SOUND, STREAMS, Time};
 use core::cell::Cell;
 use core::future::ready;
@@ -14,7 +14,8 @@ use core::time::Duration;
 use ferroca::classes::CounterNotifier;
 use ferroca::milan::{self, Binding, Description, Endpoint, Entity, Listener};
 use ferroca::milan::{Ptp, Stream, StreamID, aaf, crf};
-use ferroca::types::{Manufacturer, MediaStreamMode, ModelGUID, ONo, Product};
+use ferroca::types::PropertyChangeType;
+use ferroca::types::{IODirection, Manufacturer, MediaStreamMode, ModelGUID, ONo, PortID, Product};
 use ferroca::types::{TimeDeliveryMechanism, TimeSourceSyncStatus};
 use ferroca::{Clock, Config, Device, Status};
 use zephyr_port::{Board, Controls, Reactor, Socket, println};
@@ -38,7 +39,9 @@ fn refused(refused: Refused) -> Status {
     match refused {
         // CONTROLLER_NOT_AUTHORIZED, ENTITY_LOCKED: an AVDECC controller has it to itself
         Refused::Connection(16) | Refused::Change(3) => Status::Locked,
-        Refused::Change(12) => Status::InvalidRequest, // STREAM_IS_RUNNING
+        // BAD_ARGUMENTS, as the input's rate is the clock's while it has channels that are played,
+        // and STREAM_IS_RUNNING
+        Refused::Change(7 | 12) => Status::InvalidRequest,
         _ => Status::DeviceError,
     }
 }
@@ -53,14 +56,34 @@ impl Streams {
     fn report(&self) {
         let rates = self.avb.rates();
         self.clock.set_sampling_rate(rates.clock);
-        let set_mode = |stream, rate| self.entity.set_mode(stream, sound(rate));
-        set_mode(Endpoint::Input(SOUND), rates.input);
-        set_mode(Endpoint::Output(SOUND), rates.output);
+        let input = aaf(rates.input, self.avb.input_channels());
+        self.entity.set_mode(Endpoint::Input(SOUND), input);
+        self.map_channels();
+        let output = sound(rates.output);
+        self.entity.set_mode(Endpoint::Output(SOUND), output);
         for index in 0..STREAMS {
             self.entity.set_input(index, self.avb.input(index));
             let is_sent = self.avb.is_output_running(index);
             let stream = self.avb.output(index);
             self.entity.set_output(index, Some(stream), is_sent);
+        }
+    }
+
+    /// Says which of the input's channels goes to each port, one being what is played as a channel.
+    fn map_channels(&self) {
+        let played = (1..).zip(self.avb.sources());
+        let map: Vec<_> = played
+            .filter_map(|(index, source)| {
+                let direction = IODirection::Output; // out of the network
+                Some((source? + 1, PortID { direction, index }))
+            })
+            .collect();
+        // the input of sound is the first
+        let endpoints = &self.entity.application.endpoints;
+        if endpoints.borrow()[0].channel_map != map {
+            endpoints.update(PropertyChangeType::ItemChanged, |all| {
+                all[0].channel_map = map;
+            });
         }
     }
 }
@@ -251,7 +274,6 @@ fn run(reactor: &'static Reactor) -> Result<(), zephyr_port::Error> {
         Endpoint::Input(index) => avb.input_counts(index).into(),
         Endpoint::Output(index) => avb.output_counts(index).into(),
     });
-    clock.on_set_rate(move |rate| ready(avb.set_rate(rate).map_err(refused)));
     let controls = Controls::add(&device, &board).expect("and so are these");
     let streams = || Streams {
         avb,
@@ -259,6 +281,13 @@ fn run(reactor: &'static Reactor) -> Result<(), zephyr_port::Error> {
         clock: clock.clone(),
     };
     entity.listen(streams());
+    let of_clock = streams();
+    clock.on_set_rate(move |rate| {
+        let changed = avb.set_rate(rate).map_err(refused);
+        // the input's goes with it
+        of_clock.report();
+        ready(changed)
+    });
 
     let recording = CString::new(format!("{name}.raw")).expect("a name has no zeros");
     avb.start_audio(&recording);
