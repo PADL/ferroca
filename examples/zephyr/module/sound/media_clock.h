@@ -33,6 +33,9 @@ bool media_clock_follow_crf(struct media_clock *clock, uint64_t timestamp, uint3
 /* Which sample it is at a time. If a CRF stream stops, this goes on at the rate that it had. */
 uint64_t media_clock_index(const struct media_clock *clock, uint64_t time);
 
+/* The same, and how much of that sample has gone by: from 0 to 1. */
+uint64_t media_clock_position(const struct media_clock *clock, uint64_t time, double *fraction);
+
 /* When a sample is, to the nearest nanosecond: the reverse. It may be one that is still to come. */
 uint64_t media_clock_time(const struct media_clock *clock, uint64_t index);
 

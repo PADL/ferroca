@@ -29,6 +29,8 @@ constexpr size_t SAMPLE_SIZE = 4;
 /// times.
 constexpr uint32_t CLOCK_RATE = 48000;
 constexpr uint16_t CLOCK_INTERVAL = 96;
+/// Of so many frames of sound, the clock goes by the time of one. Sequence numbers go round in a multiple.
+constexpr uint8_t TIMED_FRAMES = 16;
 /// The most samples of a channel that a frame has.
 constexpr size_t MOST_SAMPLES = STREAM_MOST_RATE / 8000;
 /// Milliseconds after which a stream that nothing comes of has stopped. Of those that go by between
@@ -90,8 +92,9 @@ auto to_stream_id(uint64_t const id) -> tsn::StreamId
 class Streams
 {
   public:
-    Streams(uint32_t const offset, uint32_t const lead, bool const is_tone)
+    Streams(uint32_t const offset, uint32_t const lead, uint32_t const play_lead, bool const is_tone)
         : lead_{lead}
+        , play_lead_{play_lead}
         , is_tone_{is_tone}
         , playout_{STREAM_LEAST_KEPT, static_cast<uint32_t>(uint64_t{offset} * STREAM_MOST_RATE / 1'000'000'000), CHANNELS,
               SAMPLE_SIZE}
@@ -127,19 +130,26 @@ class Streams
         input.channels = channels;
         if (kind == STREAM_AUDIO) {
             expected_.reset();
-        } else if (id == 0) {
+        }
+        if (id == 0 && kind == clock_input()) {
             follow_ptp();
         }
     }
 
     void set_sources(std::span<uint16_t const, CHANNELS> const sources) { std::ranges::copy(sources, sources_.begin()); }
 
-    void use_clock_input(bool const is_used)
+    void use_clock(stream_clock const source)
     {
-        if (is_clock_input_used_ != is_used) {
-            is_clock_input_used_ = is_used;
+        if (source_ != source) {
+            source_ = source;
             follow_ptp();
         }
+    }
+
+    [[nodiscard]] auto position(uint64_t const now, double& fraction, uint64_t& next) const -> uint64_t
+    {
+        next = playout_.next();
+        return media_clock_position(&clock_, now, &fraction);
     }
 
     void talk(stream_kind const kind, uint64_t const id, uint32_t const rate)
@@ -182,7 +192,7 @@ class Streams
             }
         }
 
-        uint64_t const end = media_clock_index(&clock_, now) + 1;
+        uint64_t const end = media_clock_index(&clock_, now + play_lead_) + 1;
         uint64_t const sent_end = media_clock_index(&clock_, now + lead_) + 1;
         if (is_new_ || std::abs(static_cast<int64_t>(end - playout_.next())) > most_due()) {
             is_new_ = false;
@@ -223,11 +233,32 @@ class Streams
         (void)output.run(output.id != 0 && (kind == STREAM_CLOCK || output.rate == rate_));
     }
 
+    /// Which input the clock is to come from, if any.
+    [[nodiscard]] auto clock_input() const -> std::optional<stream_kind>
+    {
+        switch (source_) {
+            case STREAM_CLOCK_CRF:
+                return STREAM_CLOCK;
+            case STREAM_CLOCK_SOUND:
+                return STREAM_AUDIO;
+            default:
+                return std::nullopt;
+        }
+    }
+
     /// Goes back to gPTP's own clock, if it is a stream's that samples are counted by.
     void follow_ptp()
     {
         if (clock_.period != 0) {
             media_clock_follow_ptp(&clock_, rate_);
+            begin_again();
+        }
+    }
+
+    /// Counts samples by a stream's timestamps, of which this is that of `interval` samples after the last.
+    void follow(uint64_t const time, uint32_t const interval)
+    {
+        if (!media_clock_follow_crf(&clock_, time, interval)) {
             begin_again();
         }
     }
@@ -254,8 +285,13 @@ class Streams
             return true;  // it is what was expected, but cannot be played
         }
         input.hear(pdu);
-        uint64_t const index = place(avtp::reconstruct_avtp_timestamp(pdu.get_avtp_timestamp(), now));
+        uint64_t const time = avtp::reconstruct_avtp_timestamp(pdu.get_avtp_timestamp(), now);
         size_t const samples = payload.size() / (input.channels * SAMPLE_SIZE);
+        // as often as a CRF stream has them, which is what media_clock.c is tuned for
+        if (source_ == STREAM_CLOCK_SOUND && pdu.get_sequence_num() % TIMED_FRAMES == 0) {
+            follow(time, static_cast<uint32_t>(samples * TIMED_FRAMES));
+        }
+        uint64_t const index = place(time);
         std::array<uint8_t, MOST_SAMPLES * CHANNELS * SAMPLE_SIZE> played{};
         for (size_t place = 0; place < samples * CHANNELS; ++place) {
             size_t const channel = sources_[place % CHANNELS];
@@ -293,13 +329,13 @@ class Streams
             return false;
         }
         inputs_[STREAM_CLOCK].hear(pdu);
-        if (!is_clock_input_used_) {
+        if (source_ != STREAM_CLOCK_CRF) {
             return true;
         }
         for (size_t i = 0; i < pdu.timestamp_count(); ++i) {
             auto const time = avtp::crf_get_timestamp(times, i);
-            if (time && !media_clock_follow_crf(&clock_, *time, pdu.timestamp_interval() * (rate_ / CLOCK_RATE))) {
-                begin_again();
+            if (time) {
+                follow(*time, pdu.timestamp_interval() * (rate_ / CLOCK_RATE));
             }
         }
         return true;
@@ -354,11 +390,12 @@ class Streams
     }
 
     uint32_t lead_;
+    uint32_t play_lead_;
     bool is_tone_;
     uint32_t rate_{};
     uint16_t samples_{};  ///< of each channel, in a frame: as Milan has it, 125 us' worth
     media_clock clock_{};
-    bool is_clock_input_used_{true};
+    stream_clock source_{STREAM_CLOCK_CRF};
     std::array<Stream, STREAM_KINDS> inputs_{};
     std::array<Stream, STREAM_KINDS> outputs_{};
     std::array<uint16_t, CHANNELS> sources_{};  ///< which of the stream's channels each that is played is
@@ -374,9 +411,9 @@ std::optional<Streams> streams;
 
 }  // namespace
 
-void streams_start(uint32_t const offset, uint32_t const lead, bool const is_tone)
+void streams_start(uint32_t const offset, uint32_t const lead, uint32_t const play_lead, bool const is_tone)
 {
-    streams.emplace(offset, lead, is_tone);
+    streams.emplace(offset, lead, play_lead, is_tone);
 }
 
 void streams_set_offset(stream_kind const kind, uint32_t const offset)
@@ -399,9 +436,14 @@ void streams_set_sources(uint16_t const sources[STREAM_CHANNELS])
     streams->set_sources(std::span<uint16_t const, STREAM_CHANNELS>{sources, STREAM_CHANNELS});
 }
 
-void streams_use_clock_input(bool const is_used)
+void streams_use_clock(stream_clock const clock)
 {
-    streams->use_clock_input(is_used);
+    streams->use_clock(clock);
+}
+
+uint64_t streams_position(uint64_t const now, double* const fraction, uint64_t* const next)
+{
+    return streams->position(now, *fraction, *next);
 }
 
 void streams_talk(stream_kind const kind, uint64_t const id, uint32_t const rate)

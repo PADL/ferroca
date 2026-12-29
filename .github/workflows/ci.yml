@@ -51,7 +51,7 @@ jobs:
         working-directory: examples/zephyr/rust
       - run: cargo build --release --target thumbv7m-none-eabi
         working-directory: examples/zephyr-avb/rust
-      - run: cc -Wall -Wextra -Werror -fsanitize=address,undefined -I../sound clocks.c ../sound/rate.c ../sound/media_clock.c -lm -o /tmp/clocks && /tmp/clocks
+      - run: cc -Wall -Wextra -Werror -fsanitize=address,undefined -I../sound clocks.c ../sound/rate.c ../sound/position.c ../sound/media_clock.c -lm -o /tmp/clocks && /tmp/clocks
         working-directory: examples/zephyr/module/test
 
   # two of the devices, that send each other audio

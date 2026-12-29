@@ -133,7 +133,7 @@ impl Listener for Streams {
 struct Said {
     inputs: [Cell<Option<Binding>>; STREAMS as usize],
     are_wanted: [Cell<bool>; STREAMS as usize],
-    rates: Cell<Option<(Rates, bool)>>,
+    rates: Cell<Option<(Rates, &'static str)>>,
     time: Cell<Time>,
     /// When, for how far out the clock is.
     timed: Cell<Duration>,
@@ -168,10 +168,9 @@ impl Said {
                 println!("output {}: {whether} listener is ready", index + 1);
             }
         }
-        let rates = (avb.rates(), avb.is_clock_input_used());
+        let rates = (avb.rates(), avb.clock_source());
         if self.rates.replace(Some(rates)) != Some(rates) {
-            let (of, by_input) = rates;
-            let clock = if by_input { "the clock input" } else { "gPTP" };
+            let (of, clock) = rates;
             println!(
                 "samples a second: {} by {clock}, input {}, output {}",
                 of.clock, of.input, of.output

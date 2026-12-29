@@ -30,6 +30,17 @@ int player_set_rate(uint32_t rate)
 	return 0;
 }
 
-void player_tick(void)
+uint32_t player_lead(void)
 {
+	return 0;
+}
+
+uint32_t player_ticks(void)
+{
+	return 0;
+}
+
+void player_tick(const struct sound_time *now)
+{
+	(void)now;
 }

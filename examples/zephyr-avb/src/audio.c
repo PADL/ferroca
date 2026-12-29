@@ -15,6 +15,9 @@
 #define PERIOD   K_USEC(CONFIG_FERROCA_AUDIO_PERIOD_US)
 /* class A's, in a VLAN tag */
 #define STREAM_PRIORITY 3
+/* how often the clocks are read at the most, for the two to be this close: 2 us of a MaaXBoard RT's */
+#define MOST_READS 4
+#define MOST_TICKS 200
 
 #if defined(CONFIG_PTP_CLOCK)
 
@@ -27,6 +30,29 @@ static bool is_started;
 static K_THREAD_STACK_DEFINE(stack, CONFIG_FERROCA_AUDIO_STACK_SIZE);
 static struct k_thread thread;
 
+/* The time, and what the player's clock had counted by then. Some interrupts cannot be kept from coming
+ * between the two, so it is seen how long they took. */
+static uint64_t read_clocks(uint32_t *ticks)
+{
+	uint32_t least = UINT32_MAX;
+	uint64_t time = 0;
+
+	for (int i = 0; i < MOST_READS && least > MOST_TICKS; i++) {
+		const unsigned int key = irq_lock();
+		const uint32_t before = player_ticks();
+		const uint64_t now = clock_now();
+		const uint32_t took = player_ticks() - before;
+
+		irq_unlock(key);
+		if (took < least) {
+			least = took;
+			time = now;
+			*ticks = before + took / 2;
+		}
+	}
+	return time;
+}
+
 static void run(void *a, void *b, void *c)
 {
 	static struct k_timer timer;
@@ -38,11 +64,15 @@ static void run(void *a, void *b, void *c)
 		const int64_t uptime = k_uptime_get();
 
 		k_mutex_lock(&lock, K_FOREVER);
-		streams_tick(clock_now(), uptime, atomic_get(&is_certain));
+		struct sound_time now;
+		const uint64_t time = read_clocks(&now.ticks);
+
+		streams_tick(time, uptime, atomic_get(&is_certain));
+		now.index = streams_position(time, &now.fraction, &now.next);
 		k_mutex_unlock(&lock);
 		if (uptime != last) {
 			last = uptime;
-			player_tick();
+			player_tick(&now);
 		}
 		k_timer_status_sync(&timer);
 	}
@@ -53,7 +83,7 @@ void audio_start(const char *recording)
 	player_open(recording);
 	/* a board may have headphones, and a test looks at which samples they are */
 	k_mutex_lock(&lock, K_FOREVER);
-	streams_start(AVB_PRESENTATION_OFFSET, launch_lead(), !IS_ENABLED(CONFIG_NATIVE_LIBC));
+	streams_start(AVB_PRESENTATION_OFFSET, launch_lead(), player_lead(), !IS_ENABLED(CONFIG_NATIVE_LIBC));
 	is_started = true;
 	k_mutex_unlock(&lock);
 	if (audio_set_rate(avb_get_rate()) != 0) {
@@ -88,7 +118,7 @@ void audio_follow(void)
 	}
 	atomic_set(&is_certain, avb_get_time().is_synchronized);
 	k_mutex_lock(&lock, K_FOREVER);
-	streams_use_clock_input(avb_is_clock_input_used());
+	streams_use_clock((enum stream_clock)avb_get_clock_source());
 	streams_set_sources(sources);
 	k_mutex_unlock(&lock);
 	for (uint16_t i = 0; i < STREAM_KINDS; i++) {

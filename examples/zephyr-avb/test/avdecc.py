@@ -31,7 +31,7 @@ NOT_BOUND, PROBING, SETTLED = 0, 2, 3
 NO_SUCH_DESCRIPTOR, IS_LOCKED, BAD_ARGUMENTS, NOT_SUPPORTED, STREAM_IS_RUNNING = 2, 3, 7, 11, 12  # AECP's statuses
 OCA_LOCKED = 3
 CONNECTED, STREAMING_WAIT, ID_VALID = 0x04000000, 8, 0x40000000
-BY_GPTP, BY_INPUT = 0, 1
+BY_GPTP, BY_INPUT, BY_SOUND = 0, 1, 2
 CHANNELS = 1, 2, 4, 6, 8  # that an input takes
 IN_ORDER = [(SOUND, 0, 0, 0), (SOUND, 1, 1, 0)]  # each a stream, its channel, a cluster and its channel
 FORMATS = {48000: 0x0205022000806000, 96000: 0x020702200080C000}
@@ -199,7 +199,7 @@ def read_model(avdecc, device):
     count, at = struct.unpack_from(">HH", configuration, 70)
     counts = dict(struct.iter_unpack(">HH", configuration[at:at + 4 * count]))
     check("it has streams each way, an audio unit and a clock", counts == {
-        AUDIO_UNIT: 1, STREAM_INPUT: 2, STREAM_OUTPUT: 2, AVB_INTERFACE: 1, CLOCK_SOURCE: 2, LOCALE: 1, CLOCK_DOMAIN: 1}, counts)
+        AUDIO_UNIT: 1, STREAM_INPUT: 2, STREAM_OUTPUT: 2, AVB_INTERFACE: 1, CLOCK_SOURCE: 3, LOCALE: 1, CLOCK_DOMAIN: 1}, counts)
     for kind, count in (counts | {PORT_INPUT: 1, PORT_OUTPUT: 1, CLUSTER: 4, STRINGS: 1}).items():
         read = [avdecc.read(kind, index) for index in range(count)]
         check(f"those of kind {kind} can be read", all(
@@ -515,8 +515,8 @@ def main(folder):
         try_streams(avdecc, one, two)
         try_offset(avdecc, one, two)
         try_lock(avdecc, one, two)
-        check("the clock can go by gPTP or by the clock input, which it does at first", [
-            avdecc.set_clock_source(source) for source in (BY_INPUT, BY_GPTP, 2, BY_INPUT)] == [0, 0, BAD_ARGUMENTS, 0])
+        check("the clock can go by gPTP, the sound that comes, or the clock input, as it does at first", [
+            avdecc.set_clock_source(source) for source in (BY_INPUT, BY_GPTP, BY_SOUND, 3, BY_INPUT)] == [0, 0, 0, BAD_ARGUMENTS, 0])
         try_names(avdecc)
         check("the clock is as it began", avdecc.set_rate(48000)[0] == 0)
         try_restarts(avdecc, one, two)

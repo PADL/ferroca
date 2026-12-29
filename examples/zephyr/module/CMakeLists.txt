@@ -21,7 +21,7 @@ endif()
 
 if(CONFIG_FERROCA_SOUND)
   zephyr_library_named(ferroca_sound)
-  zephyr_library_sources(sound/sound.c sound/rate.c)
+  zephyr_library_sources(sound/sound.c sound/rate.c sound/position.c)
 endif()
 
 if(CONFIG_FERROCA_SIMULATED_BOARD)

@@ -265,6 +265,22 @@ def try_widths(device, other):
         device.unbind(SOUND)
 
 
+def try_clock_of_sound(one, two, three):
+    """Has the second go by nothing but the timestamps of the first's sound, which goes by the third's clock."""
+    from avdecc import BY_INPUT, BY_SOUND, Controller as Avdecc
+    avdecc = Avdecc(two)
+    status = avdecc.set_clock_source(BY_SOUND)
+    check("the clock can go by the sound that comes", status == 0, status)
+    one.bind(CLOCK, three)
+    check("which goes by the other clock", soon(lambda: one.has_state(RUNNING, CLOCK), 8), one.state(2))
+    time.sleep(4)  # for each to learn how fast it is
+    check_plays((two, one), 6, FAST_BY * 1e6, "by the sound that comes")
+    one.unbind(CLOCK)
+    status = avdecc.set_clock_source(BY_INPUT)
+    check("and by the clock input again", status == 0, status)
+    time.sleep(1)
+
+
 def watch(device, seconds, rate):
     """What it sends as sound: how fast the clock is that it goes by, and how long before they are to be played its
     frames are seen, in ms, and how long after each other, in us."""
@@ -385,6 +401,8 @@ def main(folder):
             check("and has no clock then", device.has_state(NOT_READY, CLOCK))
         time.sleep(1)
         check_plays(pair, 5, 0, "by gPTP once more")
+
+        try_clock_of_sound(one, two, three)
 
         sent = clock.sent
         time.sleep(0.5)

@@ -9,9 +9,16 @@ AVB stack, which does ADP, ACMP, AECP, MSRP, MVRP and, on a board with a PTP clo
 | 0 | Input, Output | AAF: 2 channels at 48 or 96 kHz, of 32-bit samples. The input can have 1, 2, 4, 6 or 8 |
 | 1 | Clock Input, Clock Output | CRF at 48 kHz, whichever the clock is at |
 
-Samples are counted by gPTP's own clock, or by a CRF stream's while the clock input has one, unless an
-AVDECC controller chooses gPTP's as the clock source. If that stream
-goes silent they go on at the rate that it had. What is sent is 1 kHz at -20 dBFS and, built for
+An AVDECC controller chooses what samples are counted by, with `SET_CLOCK_SOURCE`:
+
+| Clock source | | |
+|---|---|---|
+| 0 | gPTP | |
+| 1 | Clock Input | the CRF stream's times. This is what it is to begin with |
+| 2 | Input | the timestamps of the sound that comes |
+
+A stream's is gPTP's while its input has none, and if it goes silent they go on at the rate that it had.
+Two devices that play each other's sound are not both to go by it, as neither would then have a clock. What is sent is 1 kHz at -20 dBFS and, built for
 Linux, samples that say which they are. What is received is played by a board that has a codec: see
 [the examples' module](../zephyr/module/README.md), which has the controls of its sound too.
 

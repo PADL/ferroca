@@ -395,7 +395,7 @@ auto Player::write(std::span<Sample const> const frame) noexcept -> bool
 
 void Player::end_tick() noexcept
 {
-    player_tick();
+    player_tick(nullptr);
 }
 
 auto Player::set_rate(uint32_t const rate) noexcept -> Status
