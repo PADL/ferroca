@@ -101,6 +101,13 @@ That program is not told if the rate is changed.
 
 A sound card has its own clock, so this will click now and then as it and PTP drift apart.
 
+## Channels
+
+The output has as many channels as `--channels` says, and that many are played. The input's stream may
+have another number, from 1 to 8. The first of its channels are played, and the last of them again if there
+are too few, until a controller changes the endpoint's channel map. One that nothing is mapped to is
+silent. The map is kept until a stream with another number of channels is chosen.
+
 ## Gains, mutes and meters
 
 Every channel of the input and of the output has them, in a block of its own:
@@ -119,6 +126,15 @@ ocacli -h desk -c 'cd "Input Channels/Channel 1/Level"' -c show
 The meters are of what is on the network, so before an input's gain and mute, but after an output's.
 A change takes some milliseconds, so as not to click. What is then too loud is clipped. None of this is
 kept when the device is restarted. An input's gain is only heard in what is played with `--record`.
+
+## Link offset
+
+Samples are played 5 ms after their own time, or as `--link-offset` says. A controller can change it,
+even while the input plays, by setting the input endpoint's adaptation data with another
+`PresentationTimeOffset`: what else is there is to be as it was, or all of it left empty, and is refused
+otherwise. AES70-21 has that field but does not say when it can be changed. It can be from 3 ms, which leaves
+2 ms for a packet of 1 ms to come in, to 50 ms. Some sound is left out or heard again as it changes. It is
+not kept when the device is restarted.
 
 ## Sample rate
 

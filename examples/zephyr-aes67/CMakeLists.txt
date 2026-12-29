@@ -51,3 +51,12 @@ else()
   target_sources(app PRIVATE ../zephyr-avb/src/support.c)
   target_include_directories(app PRIVATE $<$<COMPILE_LANGUAGE:CXX>:${CMAKE_CURRENT_LIST_DIR}/src/unused>)
 endif()
+
+# what runs for every packet and every tick of the sound
+include(../zephyr/module/fast.cmake)
+set(z ${ZEPHYR_BASE}/subsys/net)
+ferroca_run_fast(src/platform.cpp src/system.c ${engine}/audio.cpp ${engine}/engine.cpp
+  ${aes67}/aes67/aes67_depacketizer.cpp ${aes67}/aes67/aes67_receiver.cpp ${aes67}/aes67/aes67_sender.cpp
+  ${aes67}/rtp/rtp_frame.cpp ${aes67}/rtp/rtp_header.cpp
+  ${z}/ip/connection.c ${z}/ip/ipv4.c ${z}/ip/net_context.c ${z}/ip/udp.c
+  ${z}/lib/sockets/sockets.c ${z}/lib/sockets/sockets_inet.c)

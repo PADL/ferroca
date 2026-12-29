@@ -2,4 +2,34 @@ config FERROCA_AUDIO_STACK_SIZE
 	int "Stack size of the audio thread"
 	default 8192
 
+config FERROCA_AUDIO_PERIOD_US
+	int "How often the audio thread sends and plays what is due, in microseconds"
+	default 1000
+	range 100 1000
+	help
+	  A packet of each stream has 1 ms. If little sound waits to be played, this is to be shorter.
+
+config FERROCA_LINK_OFFSET_US
+	int "How long after its own time a sample is played, in microseconds"
+	default 5000
+	range 3000 100000
+	help
+	  AES67's link offset, to begin with: OCA can change it. It is to be long enough for a packet, which
+	  has 1 ms, for 2 ms that it may take to come, and for what waits to be played.
+
+config FERROCA_MOST_LINK_OFFSET_US
+	int "The longest that OCA can make the link offset, in microseconds"
+	default 10000
+	range 3000 100000
+	help
+	  Samples are kept for twice this, at 96 kHz: for 10 ms, that takes about 32 KB of what malloc()
+	  has.
+
+config FERROCA_MOST_SESSIONS
+	int "How many others' sessions are remembered"
+	default 12
+	help
+	  There may be more on the network. Each takes about 5 KB of what malloc() has, and as much
+	  again while a controller is told of it: see COMMON_LIBC_MALLOC_ARENA_SIZE.
+
 source "Kconfig.zephyr"

@@ -51,10 +51,13 @@ struct engine_config {
 	uint32_t rate;
 	/* how long after a sample's own time it is played, in microseconds */
 	uint32_t link_offset_us;
+	/* how long that can be made: samples are kept for twice this */
+	uint32_t most_link_offset_us;
 	/* how long before a packet is to go it is made, in microseconds, for what sends it to keep
 	 * until then; or zero, and it is sent when it is to go */
 	uint32_t launch_lead_us;
 	uint16_t port;
+	/* of the output, and of what the input plays */
 	uint16_t channels;
 	/* send a tone, rather than samples that say which they are */
 	bool is_tone;
@@ -143,6 +146,12 @@ void engine_get_address(const struct engine *engine, uint8_t address[4], uint8_t
  * after this is of that rate, the recording included. */
 enum engine_result engine_set_rate(struct engine *engine, uint32_t rate, char *text) ENGINE_NOEXCEPT;
 
+/* The least that the link offset can be, for packets of 1 ms. */
+uint32_t engine_least_link_offset_us(const struct engine *engine) ENGINE_NOEXCEPT;
+/* Has samples be played this long after their own time, unless it is too long, or too short for the input's
+ * packets. If the input is playing, some of it is left out, or heard again. */
+enum engine_result engine_set_link_offset(struct engine *engine, uint32_t us, char *text) ENGINE_NOEXCEPT;
+
 /* Has the output's SDP name the PTP clock that this follows, or with null, that it follows
  * none. */
 void engine_set_grandmaster(struct engine *engine, const uint8_t identity[8], uint8_t domain) ENGINE_NOEXCEPT;
@@ -170,6 +179,11 @@ enum engine_result engine_connect(struct engine *engine, enum engine_end end, ch
 /* Plays or sends audio; stopped, an input is silent and an output sends nothing. */
 enum engine_result engine_set_started(struct engine *engine, enum engine_end end, bool is_started) ENGINE_NOEXCEPT;
 void engine_disconnect(struct engine *engine, enum engine_end end) ENGINE_NOEXCEPT;
+
+/* Which of its stream's channels, from zero, the input has each channel that it plays be: that is
+ * silent if the stream has no such channel, and to begin with they are the same. The stream may have 1 to
+ * 8 channels, or as many as are played. There is a source for each of the config's `channels`. */
+void engine_set_sources(struct engine *engine, const uint16_t *sources) ENGINE_NOEXCEPT;
 
 struct engine_status engine_get_status(struct engine *engine, enum engine_end end) ENGINE_NOEXCEPT;
 /* If the engine has levels. Channels are counted from zero. A gain is 0 dB to begin with, and more

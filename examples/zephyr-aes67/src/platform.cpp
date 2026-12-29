@@ -4,6 +4,7 @@
 #include "launch.hpp"
 #include "system.h"
 
+#include <media_clock.h>
 #include <player.h>
 
 #include <algorithm>
@@ -24,7 +25,7 @@ constexpr size_t MAX_DATAGRAM = 1500;
 /// How many datagrams a receiver is given at once. It asks again until there are no more.
 constexpr size_t BATCH = 2;
 /// How many others' sessions are remembered. There may be more on the network than fit here.
-constexpr size_t MOST_SESSIONS = 32;
+constexpr size_t MOST_SESSIONS = CONFIG_FERROCA_MOST_SESSIONS;
 
 using Octets = std::array<uint8_t, 4>;
 
@@ -393,9 +394,19 @@ auto Player::write(std::span<Sample const> const frame) noexcept -> bool
     return true;
 }
 
-void Player::end_tick() noexcept
+auto Player::lead_us() const noexcept -> uint32_t
 {
-    player_tick(nullptr);
+    return player_lead() / 1000;
+}
+
+void Player::end_tick(int64_t const ahead, uint64_t const next) noexcept
+{
+    media_clock clock{};
+    media_clock_follow_ptp(&clock, rate_);
+    sound_time now{.index = 0, .fraction = 0, .next = next, .ticks = 0};
+    uint64_t const time = system_ns_and_ticks(&now.ticks) + static_cast<uint64_t>(ahead);
+    now.index = media_clock_position(&clock, time, &now.fraction);
+    player_tick(&now);
 }
 
 auto Player::set_rate(uint32_t const rate) noexcept -> Status
@@ -403,6 +414,7 @@ auto Player::set_rate(uint32_t const rate) noexcept -> Status
     if (int const error = player_set_rate(rate); error < 0) {
         return make_failure(error);
     }
+    rate_ = rate;
     return statusbar::success();
 }
 

@@ -213,6 +213,40 @@ pub(crate) fn set_clock(application: &MediaTransportApplication, clock: &Clock) 
     });
 }
 
+/// Has every input's stream have any of these numbers of channels, and which go to its ports be changed.
+pub(crate) fn vary_input_channels(application: &MediaTransportApplication, counts: &[u16]) {
+    let changed = PropertyChangeType::CurrentChanged;
+    let most = counts.iter().copied().max().unwrap_or(0);
+    let max_channels = &application.max_channels_per_endpoint;
+    max_channels.set(most.max(max_channels.get()));
+    application
+        .media_stream_mode_capabilities
+        .update(changed, |all| {
+            application.endpoints.update(changed, |endpoints| {
+                let inputs = endpoints
+                    .iter_mut()
+                    .filter(|endpoint| endpoint.direction == IODirection::Input);
+                for endpoint in inputs {
+                    endpoint.channel_map_dynamic = true;
+                    let id = &mut endpoint.stream_mode_capability_ids[0];
+                    let old = usize::from(*id) - 1;
+                    if all[old].direction != MediaStreamModeCapabilityDirection::INPUT {
+                        // an output has it too, and that does not vary
+                        let own = MediaStreamModeCapability {
+                            id: all.len() as ID16 + 1,
+                            direction: MediaStreamModeCapabilityDirection::INPUT,
+                            ..all[old].clone()
+                        };
+                        all[old].direction = MediaStreamModeCapabilityDirection::OUTPUT;
+                        *id = own.id;
+                        all.push(own);
+                    }
+                    all[usize::from(*id) - 1].channel_count_list = counts.to_vec();
+                }
+            });
+        });
+}
+
 /// Fills in what a device's streams are, none of them ready, and refuses to change what is
 /// fixed. `external_id` is of the input or output with an index, from zero, and a stream.
 pub(crate) fn describe(

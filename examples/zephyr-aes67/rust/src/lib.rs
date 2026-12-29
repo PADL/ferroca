@@ -33,8 +33,6 @@ use zephyr_port::{Board, Controls, Reactor, Socket};
 
 const PORT: u16 = 65000;
 const CHANNELS: u16 = 2;
-/// How long after a sample's own time it is played.
-const LINK_OFFSET_US: u32 = 5000;
 
 type Error = Box<dyn core::error::Error>;
 
@@ -98,13 +96,14 @@ async fn watch(engine: &Engine, endpoints: &Endpoints, mut sources: Sources, rea
 
 async fn run(reactor: &Reactor) -> Result<(), Error> {
     let [a, b, c, d, e, f] = zephyr_port::mac_address();
-    let name = format!("ferroca-aes67-{f:02x}");
+    let name = zephyr_port::given_name().unwrap_or_else(|| format!("ferroca-aes67-{f:02x}"));
     println!("{name}");
     ptp::start_address();
     let board = Board::open();
     while !ptp::has_address() {
         reactor.sleep(Duration::from_millis(100)).await;
     }
+    let (link_offset_us, most_link_offset_us) = ptp::link_offsets_us();
     let config = engine::Config {
         interface: "Ethernet".into(),
         recording: Some(format!("{name}.raw")),
@@ -113,7 +112,8 @@ async fn run(reactor: &Reactor) -> Result<(), Error> {
         destination: format!("239.69.{e}.{f}"),
         port: 5004,
         rate: device::RATES[0],
-        link_offset_us: LINK_OFFSET_US,
+        link_offset_us,
+        most_link_offset_us,
         launch_lead_us: ptp::launch_lead_us(),
         channels: CHANNELS,
         // a board may have headphones, and a test looks at which samples they are

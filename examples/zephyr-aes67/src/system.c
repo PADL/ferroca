@@ -1,6 +1,7 @@
 #include "system.h"
 
 #include <errno.h>
+#include <player.h>
 #include <string.h>
 #include <zephyr/kernel.h>
 #include <zephyr/net/net_if.h>
@@ -8,6 +9,7 @@
 
 /* above every other thread but the network's own */
 #define AUDIO_PRIORITY K_PRIO_COOP(CONFIG_NUM_COOP_PRIORITIES - 1)
+#define AUDIO_PERIOD   K_USEC(CONFIG_FERROCA_AUDIO_PERIOD_US)
 #define MOST_SOCKETS 4
 #define MOST_GROUPS 4
 
@@ -25,6 +27,16 @@ uint64_t system_ns(void)
 	total = cycles;
 	k_spin_unlock(&lock, key);
 	return k_cyc_to_ns_floor64(total);
+}
+
+uint64_t system_ns_and_ticks(uint32_t *ticks)
+{
+	const unsigned int key = irq_lock();
+	const uint64_t now = system_ns();
+
+	*ticks = player_ticks();
+	irq_unlock(key);
+	return now;
 }
 
 void system_get_address(uint8_t address[4], uint8_t *prefix)
@@ -79,7 +91,7 @@ static atomic_t is_stopping;
 
 static void run_audio(void *tick, void *context, void *unused)
 {
-	k_timer_start(&audio_timer, K_MSEC(1), K_MSEC(1));
+	k_timer_start(&audio_timer, AUDIO_PERIOD, AUDIO_PERIOD);
 	while (!atomic_get(&is_stopping)) {
 		k_timer_status_sync(&audio_timer);
 		((void (*)(void *))tick)(context);
@@ -250,4 +262,14 @@ bool udp_send(int fd, const uint8_t *data, size_t size, const uint8_t to[4], uin
 		memcpy(CMSG_DATA(&control.header), &launch, sizeof(launch));
 	}
 	return zsock_sendmsg(fd, &message, ZSOCK_MSG_DONTWAIT) == size;
+}
+
+uint32_t system_link_offset(void)
+{
+	return CONFIG_FERROCA_LINK_OFFSET_US;
+}
+
+uint32_t system_most_link_offset(void)
+{
+	return CONFIG_FERROCA_MOST_LINK_OFFSET_US;
 }

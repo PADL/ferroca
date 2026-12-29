@@ -5,13 +5,15 @@ use alloc::{format, rc::Rc, string::String, vec, vec::Vec};
 use core::{fmt::Debug, future::ready};
 use ferroca::aes67::*;
 use ferroca::classes::CounterNotifier;
-use ferroca::types::{Frequency, IP4NetworkSettings, ONo, TimeDeliveryMechanism};
+use ferroca::types::{Frequency, IP4NetworkSettings, ONo, TimeDeliveryMechanism, TimeInterval};
 use ferroca::{AddError, Device, Status};
 
 /// How many samples there can be in a second.
 pub const RATES: [u32; 2] = [48_000, 96_000];
 /// Of samples, that a packet has room for in AES67.
 const MOST_BYTES: u32 = 1440;
+/// How many channels every input's stream may have, whatever is played of them.
+const MOST_RECEIVED: u16 = 8;
 const FIRST_ONO: ONo = 4096;
 const REGISTRY: ONo = 4098;
 /// And the one after it.
@@ -81,6 +83,20 @@ impl Streams for Audio {
         self.0.disconnect(which_end(endpoint));
         Ok(())
     }
+
+    async fn set_presentation_time_offset(
+        &self,
+        _: u16,
+        offset: TimeInterval,
+    ) -> Result<(), Status> {
+        let set = self.0.set_link_offset((offset * 1e6 + 0.5) as u32);
+        set.map_err(refuse(INPUT))
+    }
+
+    async fn map_channels(&self, _: u16, sources: &[Option<u16>]) -> Result<(), Status> {
+        self.0.set_sources(sources);
+        Ok(())
+    }
 }
 
 /// Those that 1 ms packets of 24-bit samples have room for: more than 5 channels have only 48 kHz.
@@ -117,6 +133,7 @@ pub fn build(
         name: name.into(),
         mode: mode.clone(),
     };
+    let seconds = |us: u32| us as f32 / 1e6;
     let (address, prefix) = engine.address();
     let description = Description {
         name: config.name.clone(),
@@ -127,10 +144,17 @@ pub fn build(
         },
         inputs: vec![stream("Input")],
         outputs: vec![stream("Output")],
+        input_channel_counts: (1..=MOST_RECEIVED.max(config.channels))
+            .filter(|&count| count <= MOST_RECEIVED || count == config.channels)
+            .collect(),
         transmission_capabilities: TransmissionCapabilities::UNICAST
             | TransmissionCapabilities::MULTICAST
             | TransmissionCapabilities::INSECURE,
-        presentation_time_offset: config.link_offset_us as f32 / 1e6,
+        presentation_time_offset: seconds(config.link_offset_us),
+        input_presentation_time_offsets: Some((
+            seconds(engine.least_link_offset_us().min(config.link_offset_us)),
+            seconds(config.most_link_offset_us.max(config.link_offset_us)),
+        )),
     };
     let endpoints = Endpoints::add(device, &device.root(), FIRST_ONO, description)?;
     endpoints.control(Audio(engine.clone()));

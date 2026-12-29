@@ -32,6 +32,7 @@ struct RawConfig {
     recording: *const c_char,
     rate: u32,
     link_offset_us: u32,
+    most_link_offset_us: u32,
     launch_lead_us: u32,
     port: u16,
     channels: u16,
@@ -91,6 +92,8 @@ unsafe extern "C" {
     fn engine_knows_tai() -> bool;
     fn engine_read_clock(path: *const c_char, ahead_of_utc: *mut i64) -> bool;
     fn engine_set_rate(engine: *mut RawEngine, rate: u32, text: *mut c_char) -> i32;
+    fn engine_least_link_offset_us(engine: *const RawEngine) -> u32;
+    fn engine_set_link_offset(engine: *mut RawEngine, us: u32, text: *mut c_char) -> i32;
     fn engine_set_grandmaster(engine: *mut RawEngine, identity: *const u8, domain: u8);
     fn engine_set_time(engine: *mut RawEngine, ahead_of_utc: i64);
     fn engine_poll(engine: *mut RawEngine);
@@ -108,6 +111,7 @@ unsafe extern "C" {
     fn engine_connect(engine: *mut RawEngine, end: End, text: *mut c_char) -> i32;
     fn engine_set_started(engine: *mut RawEngine, end: End, is_started: bool) -> i32;
     fn engine_disconnect(engine: *mut RawEngine, end: End);
+    fn engine_set_sources(engine: *mut RawEngine, sources: *const u16);
     fn engine_get_status(engine: *mut RawEngine, end: End) -> Status;
     fn engine_set_gain(engine: *mut RawEngine, end: End, channel: u16, db: f32);
     fn engine_set_mute(engine: *mut RawEngine, end: End, channel: u16, is_muted: bool);
@@ -242,9 +246,12 @@ pub struct Config {
     pub rate: u32,
     /// How long after a sample's own time it is played, in microseconds.
     pub link_offset_us: u32,
+    /// How long that can be made: samples are kept for twice this.
+    pub most_link_offset_us: u32,
     /// How long before a packet is to go it is made, in microseconds, for what sends it to keep
     /// until then. If this is zero, it is sent when it is to go.
     pub launch_lead_us: u32,
+    /// Of the output, and of what the input plays.
     pub channels: u16,
     /// Send a tone, rather than samples that say which they are.
     pub is_tone: bool,
@@ -257,6 +264,7 @@ pub struct Config {
 #[derive(Debug)]
 pub struct Engine {
     raw: NonNull<RawEngine>,
+    channels: u16,
     /// How many of each stream's channels have a gain and a meter: all, or none.
     levels: u16,
 }
@@ -279,6 +287,7 @@ impl Engine {
             recording: recording.as_ref().map_or(ptr::null(), |s| s.as_ptr()),
             rate: config.rate,
             link_offset_us: config.link_offset_us,
+            most_link_offset_us: config.most_link_offset_us,
             launch_lead_us: config.launch_lead_us,
             port: config.port,
             channels: config.channels,
@@ -293,7 +302,11 @@ impl Engine {
         } else {
             0
         };
-        Ok(Self { raw, levels })
+        Ok(Self {
+            raw,
+            channels: config.channels,
+            levels,
+        })
     }
 
     /// Whether the audio thread was given realtime priority.
@@ -317,6 +330,17 @@ impl Engine {
     /// still goes to where it did, and an input forgets its SDP, which was of another rate.
     pub fn set_rate(&self, rate: u32) -> Result<(), Error> {
         check(|text| unsafe { engine_set_rate(self.raw.as_ptr(), rate, text) })
+    }
+
+    /// The least that the link offset can be, in microseconds, for packets of 1 ms.
+    pub fn least_link_offset_us(&self) -> u32 {
+        unsafe { engine_least_link_offset_us(self.raw.as_ptr()) }
+    }
+
+    /// Has samples be played this long after their own time, unless it is too long, or too short for
+    /// the input's packets. If the input is playing, some of it is left out, or heard again.
+    pub fn set_link_offset(&self, us: u32) -> Result<(), Error> {
+        check(|text| unsafe { engine_set_link_offset(self.raw.as_ptr(), us, text) })
     }
 
     /// Has the output's SDP name the PTP clock that this follows, and its domain.
@@ -399,6 +423,16 @@ impl Engine {
 
     pub fn disconnect(&self, end: End) {
         unsafe { engine_disconnect(self.raw.as_ptr(), end) }
+    }
+
+    /// Which of its stream's channels, from zero, the input has each channel that it plays be, or none. The
+    /// stream may have 1 to 8 channels, or as many as are played.
+    pub fn set_sources(&self, sources: &[Option<u16>]) {
+        let mut all = vec![u16::MAX; self.channels.into()];
+        for (one, source) in all.iter_mut().zip(sources) {
+            *one = source.unwrap_or(u16::MAX);
+        }
+        unsafe { engine_set_sources(self.raw.as_ptr(), all.as_ptr()) }
     }
 
     pub fn status(&self, end: End) -> Status {

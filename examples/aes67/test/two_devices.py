@@ -426,7 +426,7 @@ def test(one, two):
             ("a film", session + film, PARAMETER_ERROR),
             ("another rate", sdp[two].replace(str(RATE), str(48000 + 96000 - RATE)), PARAMETER_ERROR),
             ("another encoding", sdp[two].replace("L24", "opus"), PARAMETER_ERROR),
-            ("too many channels", sdp[two].replace(f"{RATE}/2", f"{RATE}/8"), PARAMETER_ERROR),
+            ("too many channels", sdp[two].replace(f"{RATE}/2", f"{RATE}/9"), PARAMETER_ERROR),
             ("too long a packet", sdp[two].replace("ptime:1", "ptime:20"), PARAMETER_ERROR),
             ("another clock", sdp[two].replace("direct=0", "sender"), PARAMETER_ERROR)):
         refused = one.configure(INPUT, text)

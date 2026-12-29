@@ -32,11 +32,15 @@ constexpr uint32_t MOST_RATE = 96000;
 /// How long an input goes without packets before it is said to be interrupted.
 constexpr uint32_t SILENCE_US = 100'000;
 constexpr uint16_t MAX_CHANNELS = 16;
+/// Of an input's stream, that AES67 has every receiver take.
+constexpr uint16_t MOST_RECEIVED = 8;
 /// Of a sample, as L24 has it.
 constexpr size_t WIRE_BYTES = 3;
 /// Beside a packet's own length, how long before it is played it has to have been sent:
 /// a tick at each end.
 constexpr uint32_t MARGIN_US = 2000;
+/// What a packet has of sound, unless its SDP says otherwise.
+constexpr uint32_t PACKET_US = 1000;
 
 /// How far out the time may be before that is put right at once, and how much of that each tick
 /// makes up until then: 500 ppm, which is more than clocks differ by.
@@ -172,10 +176,11 @@ struct engine
         , is_tone_{config.is_tone}
         , name_{config.name}
         , link_offset_us_{config.link_offset_us}
+        , most_link_offset_us_{std::max(config.link_offset_us, config.most_link_offset_us)}
         , launch_lead_us_{config.launch_lead_us}
-        , playout_{platform::LEAST_KEPT, count_frames(MOST_RATE, link_offset_us_), config.channels, WIRE_BYTES}
+        , playout_{platform::LEAST_KEPT, count_frames(MOST_RATE, most_link_offset_us_), config.channels, WIRE_BYTES}
         , player_{std::move(player)}
-        , recording_start_{now() - link_offset()}
+        , recording_start_{played_by(now())}
     {
         playout_.restart(recording_start_);
         if (config.has_levels) {
@@ -228,10 +233,31 @@ struct engine
             format_ = format;
             clock_ = *mediaclock::PtpMediaClock::make(rate);
             uint64_t const time = ahead_ == NOT_SET ? platform::ptp_ns() : local_time();
-            playout_.restart(clock_.index_at(time) - link_offset());
+            playout_.restart(played_by(clock_.index_at(time)));
         }
         output_ = std::move(output);
         input_.reset();
+        return ENGINE_OK;
+    }
+
+    [[nodiscard]] auto least_link_offset_us() const noexcept -> uint32_t
+    {
+        return PACKET_US + MARGIN_US + (player_ ? player_->lead_us() : 0);
+    }
+
+    [[nodiscard]] auto set_link_offset(uint32_t const us, char* const text) noexcept -> engine_result
+    {
+        if (us < least_link_offset_us() || us > most_link_offset_us_) {
+            return explain(text, ENGINE_UNSUPPORTED, "the link offset cannot be that");
+        }
+        if (input_ && !has_time_for(input_->media.front(), us)) {
+            return explain(text, ENGINE_UNSUPPORTED, "the input's packets are too long for that link offset");
+        }
+        std::scoped_lock const lock{mutex_};
+        uint32_t const last = link_offset();
+        link_offset_us_ = us;
+        // by just as much, so that the player is given as many samples as it would have been
+        playout_.restart(playout_.next() + last - link_offset());
         return ENGINE_OK;
     }
 
@@ -254,11 +280,11 @@ struct engine
         (void)media.prefer(format_.encoding);
         Trial trial{*transport_};
         if (end == ENGINE_INPUT) {
-            Receiver receiver{format_, {}, trial};
+            Receiver receiver{input_format(session), {}, trial};
             if (auto const configured = receiver.configure(session); !configured) {
                 return explain(text, ENGINE_UNSUPPORTED, configured.error().message());
             }
-            if (media.frames_per_packet() + count_frames(format_.sample_rate, MARGIN_US) > link_offset()) {
+            if (!has_time_for(media, link_offset_us_)) {
                 return explain(text, ENGINE_UNSUPPORTED, "its packets are too long for the link offset");
             }
         } else {
@@ -340,6 +366,14 @@ struct engine
         return true;
     }
 
+    void set_sources(std::span<uint16_t const> const sources) noexcept
+    {
+        std::scoped_lock const lock{mutex_};
+        playout_.set_sources(sources);
+    }
+
+    [[nodiscard]] auto channels() const noexcept -> uint16_t { return format_.channels; }
+
     /// If there are any.
     [[nodiscard]] auto levels(engine_end const end) noexcept -> std::optional<Levels>&
     {
@@ -416,6 +450,25 @@ struct engine
         return count_frames(format_.sample_rate, link_offset_us_);
     }
 
+    /// How long before they are heard the player is to have samples.
+    [[nodiscard]] auto play_lead() const noexcept -> uint32_t
+    {
+        return player_ ? count_frames(format_.sample_rate, player_->lead_us()) : 0;
+    }
+
+    /// Whether an input's packets can be there in time to be played.
+    [[nodiscard]] auto has_time_for(sdp::Media const& media, uint32_t const link_offset_us) const noexcept -> bool
+    {
+        uint32_t const rate = format_.sample_rate;
+        return media.frames_per_packet() + count_frames(rate, MARGIN_US) + play_lead() <= count_frames(rate, link_offset_us);
+    }
+
+    /// The first that the player is not to have yet when it is sample `index`.
+    [[nodiscard]] auto played_by(uint64_t const index) const noexcept -> uint64_t
+    {
+        return index - link_offset() + play_lead();
+    }
+
     /// Something that another device, or this one, has announced, or its end.
     void found(sap::SapDirectory::Event const& event)
     {
@@ -478,6 +531,15 @@ struct engine
         }
     }
 
+    /// An input's stream may have another number of channels than are played.
+    [[nodiscard]] auto input_format(sdp::Session const& session) const noexcept -> StreamFormat
+    {
+        auto format = format_;
+        uint16_t const channels = session.media.front().channels;
+        format.channels = channels >= 1 && channels <= MOST_RECEIVED ? channels : format.channels;
+        return format;
+    }
+
     [[nodiscard]] auto make_sender(StreamFormat const& format, Transport& transport) -> std::unique_ptr<Sender>
     {
         FrameProvider provider = [this](uint64_t const index, uint32_t, std::span<uint8_t> const out) {
@@ -494,11 +556,13 @@ struct engine
             is_heard_ = true;
             playout_.keep(index, frames);
         };
-        auto receiver = std::make_unique<Receiver>(format_, std::move(handler), *transport_);
+        auto const format = input_format(*input_);
+        auto receiver = std::make_unique<Receiver>(format, std::move(handler), *transport_);
         if (auto const configured = receiver->configure(*input_); !configured) {
             return configured;
         }
         std::scoped_lock const lock{mutex_};
+        playout_.set_stream(format.channels);
         receiver_ = std::move(receiver);
         return statusbar::success();
     }
@@ -569,7 +633,7 @@ struct engine
             receiver_->drain(index);
             listen(index);
         }
-        play(index - link_offset());
+        play(played_by(index));
         if (is_sending_) {
             uint64_t const due = index + count_frames(format_.sample_rate, launch_lead_us_);
             sender_->tick(due, launch_lead_us_ == 0 ? 0 : clock_.time_for(due));
@@ -598,7 +662,7 @@ struct engine
         ahead_ += is_step ? out : std::clamp(out, -SLEW_NS, SLEW_NS);
         uint64_t const index = clock_.index_at(local_time());
         if (is_step) {
-            playout_.restart(index - link_offset());
+            playout_.restart(played_by(index));
             if (heard_at_) {
                 heard_at_ = index;
             }
@@ -649,7 +713,7 @@ struct engine
             }
         }
         if (player_) {
-            player_->end_tick();
+            player_->end_tick(ahead_ == NOT_SET ? 0 : ahead_, playout_.next() + link_offset());
         }
     }
 
@@ -666,7 +730,8 @@ struct engine
     mediaclock::PtpMediaClock clock_;  ///< of the format's rate
     bool is_tone_;
     std::string name_;
-    uint32_t link_offset_us_;
+    uint32_t link_offset_us_;  ///< changes only while `mutex_` is held
+    uint32_t most_link_offset_us_;
     uint32_t launch_lead_us_;
     std::optional<sdp::Session> input_;
     std::optional<sdp::Session> output_;
@@ -790,6 +855,21 @@ engine_result engine_set_started(engine* const engine, engine_end const end, boo
 void engine_disconnect(engine* const engine, engine_end const end) noexcept
 {
     engine->disconnect(end);
+}
+
+uint32_t engine_least_link_offset_us(engine const* const engine) noexcept
+{
+    return engine->least_link_offset_us();
+}
+
+engine_result engine_set_link_offset(engine* const engine, uint32_t const us, char* const text) noexcept
+{
+    return engine->set_link_offset(us, text);
+}
+
+void engine_set_sources(engine* const engine, uint16_t const* const sources) noexcept
+{
+    engine->set_sources({sources, engine->channels()});
 }
 
 engine_status engine_get_status(engine* const engine, engine_end const end) noexcept

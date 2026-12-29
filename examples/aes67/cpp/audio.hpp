@@ -67,6 +67,11 @@ class Playout
     [[nodiscard]] auto next() const noexcept -> uint64_t { return next_; }
     [[nodiscard]] auto size() const noexcept -> uint64_t { return indices_.size(); }
 
+    /// Has what is kept from now on be of a stream of this many channels.
+    void set_stream(uint16_t channels) noexcept { stream_channels_ = channels; }
+    /// Has each channel be this one of the stream's, from zero, or silent if the stream has no such channel.
+    void set_sources(std::span<uint16_t const> sources) noexcept;
+
     /// Keeps a packet's frames, as they are on the wire.
     void keep(uint64_t index, std::span<uint8_t const> frames) noexcept;
     /// Takes the next frame into `out`, or silence if it never came.
@@ -77,7 +82,9 @@ class Playout
 
   private:
     size_t channels_;
+    size_t stream_channels_;
     size_t wire_bytes_;
+    std::vector<uint16_t> sources_;
     std::vector<uint64_t> indices_;  ///< of the frame in each place
     std::vector<Sample> samples_;
     uint64_t next_{0};

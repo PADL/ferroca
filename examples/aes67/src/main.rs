@@ -168,6 +168,7 @@ fn options(mut args: impl Iterator<Item = String>) -> Result<Options, Box<dyn Er
         recording: None,
         rate: device::RATES[0],
         link_offset_us: 5000,
+        most_link_offset_us: 50_000,
         launch_lead_us: 0,
         channels: 2,
         is_tone: false,

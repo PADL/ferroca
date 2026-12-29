@@ -166,6 +166,27 @@ pub trait Streams {
 
     /// Closes an endpoint's connection, whether or not it is started.
     async fn disconnect(&self, endpoint: Endpoint) -> Result<(), Status>;
+
+    /// Has each of an input's ports, in order, be given a channel of its stream, numbered from zero, or none.
+    /// This is asked when a controller does, and when the stream that an input is configured for has
+    /// another number of channels than the last, but only if the device's
+    /// [`Description`] has `input_channel_counts`. It holds until it is asked again.
+    async fn map_channels(&self, _input: u16, _sources: &[Option<u16>]) -> Result<(), Status> {
+        Err(Status::NotImplemented)
+    }
+
+    /// Has an input's samples be played this long after their timestamps, in seconds. This is asked
+    /// whatever the input is doing, but only if the device's [`Description`] has
+    /// `input_presentation_time_offsets`, and only for what is between them.
+    ///
+    /// Refuse what is too short for the input's stream with [`ParameterError`](Status::ParameterError).
+    async fn set_presentation_time_offset(
+        &self,
+        _input: u16,
+        _offset: TimeInterval,
+    ) -> Result<(), Status> {
+        Err(Status::NotImplemented)
+    }
 }
 
 /// A stream of 24-bit samples in packets of `packet_time`, in seconds.
@@ -191,11 +212,18 @@ pub struct Description {
     /// The network interface's name in the operating system.
     pub interface: String,
     pub settings: IP4NetworkSettings,
+    /// Each has as many ports as its mode has channels.
     pub inputs: Vec<Stream>,
     pub outputs: Vec<Stream>,
+    /// How many channels an input's stream may have, if that is not only what its mode has. Controllers
+    /// then choose which go to its ports: see [`Streams::map_channels`].
+    pub input_channel_counts: Vec<u16>,
     pub transmission_capabilities: TransmissionCapabilities,
     /// How long after its timestamp a sample is played, in seconds: AES67's link offset.
     pub presentation_time_offset: TimeInterval,
+    /// The least and the most that controllers can make that for an input, if they can. They do it by
+    /// setting the endpoint's adaptation data, in which nothing else can be changed.
+    pub input_presentation_time_offsets: Option<(TimeInterval, TimeInterval)>,
 }
 
 /// A device's AES67 streams, and the two objects that there are for them.
@@ -204,6 +232,9 @@ pub struct Endpoints {
     pub interface: Rc<NetworkInterface>,
     pub application: Rc<Application>,
     last_counts: Rc<LastCounts>,
+    /// The first of each input's ports, and after the last one's, if their channels can be mapped.
+    input_ports: Rc<[u16]>,
+    input_offsets: Option<(TimeInterval, TimeInterval)>,
 }
 
 impl Endpoints {
@@ -247,6 +278,21 @@ impl Endpoints {
                 ..Default::default()
             }),
         );
+        let input_ports = match description.input_channel_counts.is_empty() {
+            true => Rc::default(),
+            false => {
+                cm4::vary_input_channels(&application, &description.input_channel_counts);
+                let counts = description
+                    .inputs
+                    .iter()
+                    .map(|stream| stream.mode.channel_count);
+                let ends = counts.scan(1, |end, count| {
+                    *end += count;
+                    Some(*end)
+                });
+                core::iter::once(1).chain(ends).collect()
+            }
+        };
         application.label.set(description.name);
         application.adaptation_identifier.set(ADAPTATION.into());
         refuse! { application.stream_source_registry_ono.on_set; }
@@ -256,6 +302,8 @@ impl Endpoints {
             interface,
             application,
             last_counts: Rc::default(),
+            input_ports,
+            input_offsets: description.input_presentation_time_offsets,
         };
         this.answer_about_offsets(description.presentation_time_offset);
         Ok(this)
@@ -266,8 +314,28 @@ impl Endpoints {
         let control = Rc::new(Control {
             application: Rc::downgrade(&self.application),
             streams,
+            input_ports: self.input_ports.clone(),
+            input_offsets: self.input_offsets,
         });
         let this = control.clone();
+        if self.input_offsets.is_some() {
+            let this = control.clone();
+            self.application
+                .set_endpoint_adaptation_data
+                .on_call(move |(id, data)| {
+                    let this = this.clone();
+                    async move { this.set_data(id, &data).await }
+                });
+        }
+        if !self.input_ports.is_empty() {
+            let this = control.clone();
+            self.application
+                .set_endpoint_channel_map
+                .on_call(move |(id, map)| {
+                    let this = this.clone();
+                    async move { this.map_channels(id, map).await }
+                });
+        }
         self.application
             .configure_endpoint_from_sdp
             .on_call(move |(id, sdp, kind, media)| {
@@ -357,18 +425,29 @@ impl Endpoints {
         cm4::set_counters(&self.application, &self.last_counts, endpoint, counts);
     }
 
-    /// The offset is fixed, whatever the stream.
+    /// An output's offset is fixed, and an input's may be, whatever the stream.
     fn answer_about_offsets(&self, offset: TimeInterval) {
         let application = Rc::downgrade(&self.application);
+        let input_offsets = self.input_offsets;
         self.application
             .get_presentation_time_offset_constraints
             .on_call(move |(id, _)| {
-                let range = Interval {
-                    min: offset,
-                    max: offset,
-                    bounds: IntervalBounds::MIN_INCLUSIVE | IntervalBounds::MAX_INCLUSIVE,
-                };
-                ready(find(&application, id).map(|_| (range, vec![offset])))
+                ready(find(&application, id).map(|_| {
+                    let is_input = matches!(Endpoint::from_id(id), Endpoint::Input(_));
+                    let variable = input_offsets.filter(|_| is_input);
+                    let (min, max) = variable.unwrap_or((offset, offset));
+                    let range = Interval {
+                        min,
+                        max,
+                        bounds: IntervalBounds::MIN_INCLUSIVE | IntervalBounds::MAX_INCLUSIVE,
+                    };
+                    let list = if variable.is_some() {
+                        vec![]
+                    } else {
+                        vec![offset]
+                    };
+                    (range, list)
+                }))
             });
     }
 }
@@ -376,6 +455,14 @@ impl Endpoints {
 struct Control<S> {
     application: Weak<Application>,
     streams: S,
+    input_ports: Rc<[u16]>,
+    input_offsets: Option<(TimeInterval, TimeInterval)>,
+}
+
+fn channel_count(application: &Application, id: MediaStreamEndpointID) -> u16 {
+    let endpoints = application.endpoints.borrow();
+    let endpoint = endpoints.iter().find(|one| one.id_internal == id);
+    endpoint.map_or(0, |one| one.current_stream_mode.channel_count)
 }
 
 impl<S: Streams> Control<S> {
@@ -396,6 +483,8 @@ impl<S: Streams> Control<S> {
             Some(self.streams.configure(endpoint, &chosen).await?)
         };
         let is_cleared = flow.is_none();
+        let count = flow.as_ref().map(|flow| flow.mode.channel_count);
+        let is_other = count.is_some_and(|count| count != channel_count(&application, id));
         show_flow(&application, id, flow, |data| {
             forget_sdp(data);
             if !is_cleared {
@@ -404,6 +493,86 @@ impl<S: Streams> Control<S> {
                 data.media_id = media;
             }
         });
+        if let (true, Some(count), Endpoint::Input(input)) = (is_other, count, endpoint)
+            && let Some(ports) = self.ports(input)
+        {
+            // the first of its channels, and the last again if there are more ports
+            let map = ports.enumerate().map(|(channel, index)| {
+                let direction = IODirection::Output;
+                (count.min(channel as u16 + 1), PortID { direction, index })
+            });
+            self.map_channels(id, map.collect()).await?;
+        }
+        Ok(())
+    }
+
+    /// Only an input's offset can be changed: the rest is to be as it was, or not there.
+    async fn set_data(&self, id: MediaStreamEndpointID, data: &[u8]) -> Result<(), Status> {
+        let (application, _) = find(&self.application, id)?;
+        let (Endpoint::Input(input), Some((least, most))) =
+            (Endpoint::from_id(id), self.input_offsets)
+        else {
+            return Err(Status::NotImplemented);
+        };
+        let wanted = EndpointData::from_bytes(data).map_err(|_| Status::BadFormat)?;
+        let offset = wanted.presentation_time_offset;
+        let now = endpoint_data(&application, id);
+        let is_same = |data: EndpointData| {
+            wanted
+                == EndpointData {
+                    presentation_time_offset: offset,
+                    ..data
+                }
+        };
+        if !is_same(now.clone()) && !is_same(EndpointData::default()) {
+            return Err(Status::ParameterError);
+        }
+        // which NaN is not
+        if !(least..=most).contains(&offset) {
+            return Err(Status::ParameterOutOfRange);
+        }
+        if offset != now.presentation_time_offset {
+            self.streams
+                .set_presentation_time_offset(input, offset)
+                .await?;
+            edit_data(&application, id, |data| {
+                data.presentation_time_offset = offset
+            });
+        }
+        Ok(())
+    }
+
+    /// Those of an input whose channels can be mapped.
+    fn ports(&self, input: u16) -> Option<core::ops::Range<u16>> {
+        let input = usize::from(input);
+        Some(*self.input_ports.get(input)?..*self.input_ports.get(input + 1)?)
+    }
+
+    async fn map_channels(
+        &self,
+        id: MediaStreamEndpointID,
+        map: Vec<(u16, PortID)>,
+    ) -> Result<(), Status> {
+        let (application, _) = find(&self.application, id)?;
+        let Endpoint::Input(input) = Endpoint::from_id(id) else {
+            return Err(Status::NotImplemented);
+        };
+        let ports = self.ports(input).ok_or(Status::NotImplemented)?;
+        let count = channel_count(&application, id);
+        let mut sources = vec![None; ports.len()];
+        for (channel, port) in &map {
+            // which is the network's output, as the application sees it
+            let is_ours = port.direction == IODirection::Output && ports.contains(&port.index);
+            if !is_ours || !(1..=count).contains(channel) {
+                return Err(Status::ParameterOutOfRange);
+            }
+            let source = &mut sources[usize::from(port.index - ports.start)];
+            if source.replace(channel - 1).is_some() {
+                return Err(Status::ParameterError);
+            }
+        }
+        self.streams.map_channels(input, &sources).await?;
+        cm4::edit_endpoint(&application, id, |endpoint| endpoint.channel_map = map);
         Ok(())
     }
 
@@ -494,6 +663,13 @@ fn edit_data(
     cm4::edit_endpoint(application, id, |endpoint| {
         edit_endpoint_data(endpoint, edit)
     });
+}
+
+fn endpoint_data(application: &Application, id: MediaStreamEndpointID) -> EndpointData {
+    let endpoints = application.endpoints.borrow();
+    let endpoint = endpoints.iter().find(|one| one.id_internal == id);
+    let data = endpoint.and_then(|one| EndpointData::from_bytes(&one.adaptation_data).ok());
+    data.unwrap_or_default()
 }
 
 fn edit_endpoint_data(endpoint: &mut MediaStreamEndpoint, edit: impl FnOnce(&mut EndpointData)) {

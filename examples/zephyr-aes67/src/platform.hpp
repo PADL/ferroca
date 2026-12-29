@@ -120,9 +120,15 @@ class Player
   public:
     static auto open(char const* name, uint16_t channels) -> StatusValue<std::unique_ptr<Player>>;
     [[nodiscard]] auto write(std::span<Sample const> frame) noexcept -> bool;
-    /// All that there is by now has been written.
-    void end_tick() noexcept;
+    /// How long before it is heard a frame is to be written.
+    [[nodiscard]] auto lead_us() const noexcept -> uint32_t;
+    /// All that there is by now has been written, and the next frame is to be heard at sample `next` of
+    /// PTP's time, which is `ahead` of `local_ns()`.
+    void end_tick(int64_t ahead, uint64_t next) noexcept;
     [[nodiscard]] auto set_rate(uint32_t rate) noexcept -> statusbar::Status;
+
+  private:
+    uint32_t rate_{48000};  ///< which is what `player_open` has
 };
 
 }  // namespace platform

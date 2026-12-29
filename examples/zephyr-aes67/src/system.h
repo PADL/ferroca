@@ -14,6 +14,8 @@ extern "C" {
 /* The processor's clock, in nanoseconds since about when it started. Something has to call this
  * at least once a second. */
 uint64_t system_ns(void);
+/* The same, and player_ticks() at that moment. */
+uint64_t system_ns_and_ticks(uint32_t *ticks);
 /* The clock that PTP keeps, since its epoch, or zero if there is none. */
 uint64_t ptp_now(void);
 
@@ -45,6 +47,11 @@ int udp_receive(int fd, uint8_t *data, size_t size, uint8_t from[4], uint16_t *p
  * launch_lead() is for can do the first. */
 bool udp_send(int fd, const uint8_t *data, size_t size, const uint8_t to[4], uint16_t port,
 	      uint64_t launch);
+
+/* As configured, in microseconds: how long after its own time a sample is played, and the longest that
+ * can be made. */
+uint32_t system_link_offset(void);
+uint32_t system_most_link_offset(void);
 
 #ifdef __cplusplus
 }

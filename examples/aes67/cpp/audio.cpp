@@ -5,6 +5,7 @@
 #include <bit>
 #include <cmath>
 #include <numbers>
+#include <numeric>
 
 namespace {
 
@@ -107,19 +108,29 @@ void Levels::measure(std::span<Sample const> const frame) noexcept
 Playout::Playout(
     size_t const least, uint32_t const link_offset, uint16_t const channels, size_t const wire_bytes)
     : channels_{channels}
+    , stream_channels_{channels}
     , wire_bytes_{wire_bytes}
+    , sources_(channels)
     , indices_(std::bit_ceil(std::max(size_t{link_offset} * 2, least)), UINT64_MAX)
     , samples_(indices_.size() * channels)
-{}
+{
+    std::iota(sources_.begin(), sources_.end(), uint16_t{0});
+}
+
+void Playout::set_sources(std::span<uint16_t const> const sources) noexcept
+{
+    std::ranges::copy(sources.first(std::min(sources.size(), sources_.size())), sources_.begin());
+}
 
 void Playout::keep(uint64_t index, std::span<uint8_t const> frames) noexcept
 {
-    size_t const count = frames.size() / (channels_ * wire_bytes_);
+    size_t const frame_size = stream_channels_ * wire_bytes_;
+    size_t const count = frames.size() / frame_size;
     late += index < next_ ? 1 : 0;
     early += index + count > next_ + indices_.size() ? 1 : 0;
-    for (; frames.size() >= channels_ * wire_bytes_; ++index) {
-        auto const frame = frames.first(channels_ * wire_bytes_);
-        frames = frames.subspan(frame.size());
+    for (; frames.size() >= frame_size; ++index) {
+        auto const frame = frames.first(frame_size);
+        frames = frames.subspan(frame_size);
         if (index < next_ || index >= next_ + indices_.size()) {
             continue;
         }
@@ -127,8 +138,9 @@ void Playout::keep(uint64_t index, std::span<uint8_t const> frames) noexcept
         indices_[place] = index;
         for (size_t channel = 0; channel < channels_; ++channel) {
             uint32_t sample = 0;
-            for (size_t byte = 0; byte < wire_bytes_; ++byte) {
-                sample |= uint32_t{frame[channel * wire_bytes_ + byte]} << (24U - 8U * byte);
+            size_t const source = sources_[channel];
+            for (size_t byte = 0; source < stream_channels_ && byte < wire_bytes_; ++byte) {
+                sample |= uint32_t{frame[source * wire_bytes_ + byte]} << (24U - 8U * byte);
             }
             samples_[place * channels_ + channel] = static_cast<Sample>(sample);
         }

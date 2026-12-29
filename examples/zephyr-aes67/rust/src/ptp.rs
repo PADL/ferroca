@@ -22,6 +22,8 @@ unsafe extern "C" {
     fn ptp_get_status(status: *mut Status);
     fn address_start();
     fn launch_lead() -> u32;
+    fn system_link_offset() -> u32;
+    fn system_most_link_offset() -> u32;
     fn system_get_address(address: *mut u8, prefix: *mut u8);
 }
 
@@ -31,6 +33,13 @@ pub fn launch_lead_us() -> u32 {
     // SAFETY: it only asks the interface's driver
     let ns = unsafe { launch_lead() };
     ns / 1000
+}
+
+/// How long after its own time a sample is played, as the firmware was configured, and the longest that
+/// can be made, in microseconds.
+pub fn link_offsets_us() -> (u32, u32) {
+    // SAFETY: they only return what they were built with
+    unsafe { (system_link_offset(), system_most_link_offset()) }
 }
 
 /// The grandmaster that is followed, if one is. `last` is what this returned before.

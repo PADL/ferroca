@@ -76,7 +76,9 @@ class Player
 
     /// False if there is no room.
     [[nodiscard]] auto write(std::span<Sample const> frame) noexcept -> bool;
-    void end_tick() noexcept {}
+    /// A file has nothing to be in time for.
+    [[nodiscard]] auto lead_us() const noexcept -> uint32_t { return 0; }
+    void end_tick(int64_t /*ahead*/, uint64_t /*next*/) noexcept {}
     /// The file has only samples in it, whatever their rate.
     [[nodiscard]] auto set_rate(uint32_t /*rate*/) noexcept -> statusbar::Status { return statusbar::success(); }
 

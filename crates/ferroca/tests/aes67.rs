@@ -77,6 +77,14 @@ impl Streams for Fake {
     async fn disconnect(&self, endpoint: Endpoint) -> Result<(), Status> {
         self.ask(format!("disconnect {endpoint:?}"))
     }
+
+    async fn map_channels(&self, input: u16, sources: &[Option<u16>]) -> Result<(), Status> {
+        self.ask(format!("map {input} {sources:?}"))
+    }
+
+    async fn set_presentation_time_offset(&self, input: u16, offset: f32) -> Result<(), Status> {
+        self.ask(format!("offset {input} {offset}"))
+    }
 }
 
 fn flow(destination: [u8; 4]) -> Flow {
@@ -1065,5 +1073,179 @@ fn a_device_counts_only_when_somebody_wants_to_know() {
         let so_far = asked.get();
         tokio::time::sleep(PERIOD).await;
         assert_eq!(asked.get(), so_far);
+    });
+}
+
+#[test]
+fn an_input_has_streams_of_several_sizes() {
+    run(async {
+        let device = Device::new();
+        let stream = |name: &str| Stream {
+            name: name.into(),
+            mode: l24(48000.0, 2, 1e-3),
+        };
+        let description = Description {
+            inputs: vec![stream("In 1"), stream("In 2")],
+            outputs: vec![stream("Out")],
+            input_channel_counts: vec![1, 2, 8],
+            ..Default::default()
+        };
+        let endpoints = Endpoints::add(&device, &device.root(), INTERFACE, description).unwrap();
+        let asked = Rc::<Asked>::default();
+        endpoints.control(Sizes(Fake(asked.clone()), 8));
+        let mut controller = Controller::connect(&device);
+
+        let capabilities: Vec<MediaStreamModeCapability> =
+            controller.call(APPLICATION, (3, 15), 0, ()).await.unwrap();
+        let (input, _) = endpoint(&mut controller, 2).await;
+        let (output, _) = endpoint(&mut controller, OUTPUT).await;
+        let counts = |endpoint: &MediaStreamEndpoint| {
+            let id = endpoint.stream_mode_capability_ids[0];
+            let one = capabilities.iter().find(|one| one.id == id).unwrap();
+            one.channel_count_list.clone()
+        };
+        assert_eq!(counts(&input), [1, 2, 8]);
+        assert_eq!(counts(&output), [2]);
+        assert!(input.channel_map_dynamic && !output.channel_map_dynamic);
+        let port = |index| PortID {
+            direction: IODirection::Output,
+            index,
+        };
+        assert_eq!(input.channel_map, [(1, port(3)), (2, port(4))]);
+
+        // a stream of another size starts with its first channels
+        configure(&mut controller, 2, SDP).await.unwrap();
+        assert_eq!(
+            asked.take(),
+            ["configure Input(1)", "map 1 [Some(0), Some(1)]"]
+        );
+        // and one of the same size keeps what a controller chose
+        let mut map = async |id: u32, map: &[(u16, PortID)]| -> Result<(), Status> {
+            let map = map.to_vec();
+            controller.call(APPLICATION, (3, 30), 2, (id, map)).await
+        };
+        map(2, &[(8, port(3))]).await.unwrap();
+        assert_eq!(asked.take(), ["map 1 [Some(7), None]"]);
+        for (id, wrong, status) in [
+            (2, vec![(9, port(3))], Status::ParameterOutOfRange),
+            (2, vec![(0, port(3))], Status::ParameterOutOfRange),
+            (2, vec![(1, port(1))], Status::ParameterOutOfRange),
+            (2, vec![(1, port(3)), (2, port(3))], Status::ParameterError),
+            (OUTPUT, vec![(1, port(1))], Status::NotImplemented),
+            (7, vec![], Status::ParameterOutOfRange),
+        ] {
+            assert_eq!(map(id, &wrong).await, Err(status), "{id} {wrong:?}");
+        }
+        configure(&mut controller, 2, SDP).await.unwrap();
+        assert_eq!(asked.take(), ["configure Input(1)"]);
+        let (input, _) = endpoint(&mut controller, 2).await;
+        assert_eq!(input.channel_map, [(8, port(3))]);
+        assert_eq!(input.current_stream_mode.channel_count, 8);
+    });
+}
+
+/// A fake whose streams have this many channels.
+struct Sizes(Fake, u16);
+
+impl Streams for Sizes {
+    async fn configure(&self, endpoint: Endpoint, sdp: &str) -> Result<Flow, Status> {
+        let mut flow = self.0.configure(endpoint, sdp).await?;
+        flow.mode.channel_count = self.1;
+        Ok(flow)
+    }
+
+    async fn clear(&self, endpoint: Endpoint) -> Result<(), Status> {
+        self.0.clear(endpoint).await
+    }
+
+    async fn connect(&self, endpoint: Endpoint) -> Result<Option<String>, Status> {
+        self.0.connect(endpoint).await
+    }
+
+    async fn set_started(&self, endpoint: Endpoint, started: bool) -> Result<(), Status> {
+        self.0.set_started(endpoint, started).await
+    }
+
+    async fn disconnect(&self, endpoint: Endpoint) -> Result<(), Status> {
+        self.0.disconnect(endpoint).await
+    }
+
+    async fn map_channels(&self, input: u16, sources: &[Option<u16>]) -> Result<(), Status> {
+        self.0.map_channels(input, sources).await
+    }
+}
+
+#[test]
+fn a_controller_changes_an_inputs_offset_and_nothing_else() {
+    run(async {
+        let device = Device::new();
+        let stream = |name: &str| Stream {
+            name: name.into(),
+            mode: l24(48000.0, 2, 1e-3),
+        };
+        let description = Description {
+            inputs: vec![stream("In")],
+            outputs: vec![stream("Out")],
+            presentation_time_offset: 5e-3,
+            input_presentation_time_offsets: Some((4e-3, 2e-2)),
+            ..Default::default()
+        };
+        let endpoints = Endpoints::add(&device, &device.root(), INTERFACE, description).unwrap();
+        let asked = Rc::<Asked>::default();
+        endpoints.control(Fake(asked.clone()));
+        let mut controller = Controller::connect(&device);
+        configure(&mut controller, INPUT, SDP).await.unwrap();
+        asked.take();
+
+        type Offsets = (Interval<f32>, Vec<f32>);
+        let mode = l24(48000.0, 2, 1e-3);
+        for (id, least, most, list) in [
+            (INPUT, 4e-3, 2e-2, vec![]),
+            (OUTPUT, 5e-3, 5e-3, vec![5e-3]),
+        ] {
+            let (range, offsets): Offsets = controller
+                .call(APPLICATION, (4, 2), 2, (id, &mode))
+                .await
+                .unwrap();
+            assert_eq!((range.min, range.max, offsets), (least, most, list));
+        }
+
+        let (_, before) = endpoint(&mut controller, INPUT).await;
+        assert!(!before.active_sdp.is_empty());
+        let mut set = async |id: u32, data: EndpointData| -> Result<(), Status> {
+            let blob = data.to_bytes().unwrap();
+            controller.call(APPLICATION, (3, 33), 2, (id, blob)).await
+        };
+        let with = |offset| EndpointData {
+            presentation_time_offset: offset,
+            ..before.clone()
+        };
+        let only = |offset| EndpointData {
+            presentation_time_offset: offset,
+            ..Default::default()
+        };
+        set(INPUT, with(1e-2)).await.unwrap();
+        set(INPUT, with(1e-2)).await.unwrap();
+        assert_eq!(asked.take(), ["offset 0 0.01"]);
+        set(INPUT, only(2e-2)).await.unwrap();
+        assert_eq!(asked.take(), ["offset 0 0.02"]);
+        let other = EndpointData {
+            payload_type: 9,
+            ..with(1e-2)
+        };
+        for (id, wrong, status) in [
+            (INPUT, with(3e-3), Status::ParameterOutOfRange),
+            (INPUT, with(3e-2), Status::ParameterOutOfRange),
+            (INPUT, with(f32::NAN), Status::ParameterError),
+            (INPUT, other, Status::ParameterError),
+            (OUTPUT, only(1e-2), Status::NotImplemented),
+            (7, only(1e-2), Status::ParameterOutOfRange),
+        ] {
+            assert_eq!(set(id, wrong).await, Err(status));
+        }
+        asked.failing.set(Some(("offset", Status::ParameterError)));
+        assert_eq!(set(INPUT, with(1e-2)).await, Err(Status::ParameterError));
+        let (_, after) = endpoint(&mut controller, INPUT).await;
+        assert_eq!(after, with(2e-2));
     });
 }

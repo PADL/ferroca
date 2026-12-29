@@ -25,6 +25,7 @@ def main(folder):
     device = network.Device(1, os.path.join(folder, "zephyr/zephyr.exe"))
     try:
         check("it has an address", soon(lambda: any(line.startswith("address") for line in device.log), 15))
+        device.wait_until_listening()
         controller = Controller(device.address)
         clock = "ptp=IEEE1588-2008:00-1D-C1-FF-FE-12-34-56:0"
         check("it follows the grandmaster", soon(lambda: ptp(controller) == (SYNCHRONIZED, clock), 30), ptp(controller))
