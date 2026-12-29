@@ -43,8 +43,12 @@ const uint32_t dcd_data[] = {
 	TO(0x400e80ac, 0x10),
 	LISTIFY(40, PAD, (,)),
 	SEMC(0x00, 0x10000004),
-	SEMC(0x08, 0x00030524),
-	SEMC(0x0c, 0x06030524),
+	/* BMCR0 and 1: with weights for page hits or for reads against writes, as the ROM's own set-up
+	 * has, a read can overtake a write to the same address, and what was written seems lost
+	 * (RM 29.3.1.2.1, https://github.com/zephyrproject-rtos/zephyr/issues/121878)
+	 */
+	SEMC(0x08, 0x81),
+	SEMC(0x0c, 0x81),
 	/* where it is: 0x80000000 */
 	SEMC(0x10, 0x8000001b),
 	/* SDRAMCR0 to 3 */
