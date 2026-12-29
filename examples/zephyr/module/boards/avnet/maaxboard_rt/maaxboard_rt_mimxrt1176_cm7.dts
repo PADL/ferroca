@@ -96,6 +96,18 @@
 			reg = <0x0 DT_SIZE_M(32)>;
 			erase-block-size = <DT_SIZE_K(256)>;
 			write-block-size = <16>;
+
+			partitions {
+				compatible = "fixed-partitions";
+				#address-cells = <1>;
+				#size-cells = <1>;
+
+				/* the last megabyte, which programs do not get to */
+				storage_partition: partition@1f00000 {
+					label = "storage";
+					reg = <0x1f00000 DT_SIZE_M(1)>;
+				};
+			};
 		};
 	};
 };

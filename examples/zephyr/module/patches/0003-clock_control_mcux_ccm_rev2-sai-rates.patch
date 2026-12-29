@@ -1,0 +1,26 @@
+drivers: clock_control: mcux_ccm_rev2: get the rate of the SAI that is asked for
+
+The switch is on the peripheral without its instance, so every SAI was taken
+for the first, and a codec on another was given the wrong clock.
+
+--- a/drivers/clock_control/clock_control_mcux_ccm_rev2.c
++++ b/drivers/clock_control/clock_control_mcux_ccm_rev2.c
+@@ -249,16 +249,8 @@ static int mcux_ccm_get_subsys_rate(const struct device *dev, clock_control_subs
+ 		break;
+ #else
+ 	case IMX_CCM_SAI1_CLK:
+-		clock_root = kCLOCK_Root_Sai1;
+-		break;
+-	case IMX_CCM_SAI2_CLK:
+-		clock_root = kCLOCK_Root_Sai2;
+-		break;
+-	case IMX_CCM_SAI3_CLK:
+-		clock_root = kCLOCK_Root_Sai3;
+-		break;
+-	case IMX_CCM_SAI4_CLK:
+-		clock_root = kCLOCK_Root_Sai4;
++		/* The switch is on the peripheral alone, so this is every SAI. */
++		clock_root = kCLOCK_Root_Sai1 + instance;
+ 		break;
+ #endif
+ #endif

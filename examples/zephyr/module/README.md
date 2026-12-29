@@ -15,11 +15,22 @@ west build -b maaxboard_rt/mimxrt1176/cm7 <an example>
 That uses the 100 Mb/s port. For the gigabit one, add
 `-- -DEXTRA_DTC_OVERLAY_FILE=<this directory>/boards/avnet/maaxboard_rt/gigabit.overlay`.
 
-**It has not been run on a board yet.** What it says of the pins, the flash and the SDRAM is from
-Avnet's guide and its own programs. These are still to be seen:
+The Milan example has been run on one, with sound, by the 100 Mb/s port. Zephyr 4.5 needs these first:
 
-- the flash. LinkServer needs Avnet's `MaaXBoard_S26KS256.cfx` to write it, instead of what it has
-  for NXP's kit. NXP-MCUBootUtility can write it over USB with the jumper J19 at 2-3.
+```sh
+git -C $ZEPHYR_BASE apply $PWD/patches/0002-eth_nxp_enet-packet-references.patch
+git -C $ZEPHYR_BASE apply $PWD/patches/0003-clock_control_mcux_ccm_rev2-sai-rates.patch
+```
+
+Without the first, packets are freed while they are in use, and a busy board soon stops. Without the
+second, the codec is told the wrong clock, and there is no sound.
+
+NXP's `blhost` can write the flash over USB, with the jumper J19 at 2-3. LinkServer needs Avnet's
+`MaaXBoard_S26KS256.cfx`, instead of what it has for NXP's kit, which has not been tried.
+
+These are still to be seen:
+
+- the gigabit port.
 - whether either Ethernet PHY has a reset or interrupt pin. The board is described without.
 - the headset's microphone, which is not set up. The four on the board have their pins, but nothing
   uses them.
@@ -39,8 +50,7 @@ the same from its own engine.
 Both play through `sound/player.h`, which does nothing where there is no codec. Built for Linux it is
 `test/recorder.c` instead, and what is played goes to a file.
 
-That the PLL can be adjusted while it runs, and without a click, is also still to be seen on a
-board.
+On a MaaXBoard RT the PLL is adjusted while it plays, and music has been played by it.
 
 ## Controls
 
