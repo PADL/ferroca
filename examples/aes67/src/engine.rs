@@ -99,6 +99,7 @@ unsafe extern "C" {
     fn engine_poll(engine: *mut RawEngine);
     fn engine_next_source(engine: *mut RawEngine, source: *mut RawSource) -> bool;
     fn engine_get_address(engine: *const RawEngine, address: *mut u8, prefix: *mut u8);
+    fn engine_get_mac_address(engine: *const RawEngine, address: *mut u8);
     fn engine_configure(
         engine: *mut RawEngine,
         end: End,
@@ -324,6 +325,13 @@ impl Engine {
         let (mut address, mut prefix) = ([0; 4], 0);
         unsafe { engine_get_address(self.raw.as_ptr(), address.as_mut_ptr(), &mut prefix) }
         (address.into(), prefix)
+    }
+
+    /// The interface's MAC address, which is all zeros if it has none.
+    pub fn mac_address(&self) -> [u8; 6] {
+        let mut address = [0; 6];
+        unsafe { engine_get_mac_address(self.raw.as_ptr(), address.as_mut_ptr()) }
+        address
     }
 
     /// Has every stream be of this many samples in a second, unless one is connected. An output

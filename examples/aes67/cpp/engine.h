@@ -140,6 +140,8 @@ bool engine_is_realtime(const struct engine *engine) ENGINE_NOEXCEPT;
 uint64_t engine_recording_start(const struct engine *engine) ENGINE_NOEXCEPT;
 
 void engine_get_address(const struct engine *engine, uint8_t address[4], uint8_t *prefix) ENGINE_NOEXCEPT;
+/* All zeros if the interface has none. */
+void engine_get_mac_address(const struct engine *engine, uint8_t address[6]) ENGINE_NOEXCEPT;
 
 /* Has every stream be of this many samples in a second, unless one is connected. An output still
  * goes to where it did, and an input forgets its SDP, which was of another rate. What is played

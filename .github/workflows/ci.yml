@@ -21,10 +21,14 @@ jobs:
       - run: rustup toolchain install stable --profile minimal --component clippy,rustfmt && rustup default stable
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --features ferroca/mdns,ferroca/tokio
+      - run: cargo clippy -p ferroca --all-targets --all-features
       - run: cargo test --workspace --features ferroca/mdns,ferroca/tokio
-      - run: cargo doc -p ferroca --no-deps --features mdns,tokio
+      - run: cargo test -p ferroca --all-features
+      - run: cargo doc -p ferroca --no-deps --all-features
         env:
           RUSTDOCFLAGS: -D warnings
+      - name: Nothing of NMOS unless it is asked for
+        run: '! cargo tree -p ferroca -e normal --features mdns,tokio | grep -E "edge-http|serde_json|sha1_smol"'
 
   # another implementation's controller, which is GPL: run it, but copy nothing from it
   aes70js:
@@ -47,6 +51,7 @@ jobs:
       - uses: actions/checkout@v5
       - run: rustup toolchain install 1.88 --profile minimal --target thumbv7m-none-eabi,thumbv7em-none-eabihf && rustup default 1.88
       - run: cargo build -p ferroca --target thumbv7m-none-eabi --target thumbv7em-none-eabihf
+      - run: cargo build -p ferroca --features nmos --target thumbv7m-none-eabi --target thumbv7em-none-eabihf
       - run: cargo build --release --target thumbv7m-none-eabi
         working-directory: examples/zephyr/rust
       - run: cargo build --release --target thumbv7m-none-eabi
@@ -93,4 +98,19 @@ jobs:
       - run: unshare -rn test/levels.py target/release/ferroca-aes67
         working-directory: examples/aes67
       - run: RATE=96000 unshare -rn test/two_devices.py target/release/ferroca-aes67
+        working-directory: examples/aes67
+      - run: cargo clippy --all-targets --features nmos
+        working-directory: examples/aes67
+      - run: cargo build --release --features nmos
+        working-directory: examples/aes67
+      - run: unshare -rn test/nmos.py target/release/ferroca-aes67
+        working-directory: examples/aes67
+      - uses: actions/checkout@v5
+        with:
+          repository: AMWA-TV/nmos-testing
+          ref: a05bdb5e112bf7fe53254d3c0e26dc6ae08f1389
+          path: nmos-testing
+      - run: python3 -m venv ../venv && ../venv/bin/pip install -r requirements.txt && ../venv/bin/python nmos-test.py suite IS-04-01 --list-tests
+        working-directory: nmos-testing
+      - run: ../../venv/bin/python test/amwa.py target/release/ferroca-aes67 ../../nmos-testing
         working-directory: examples/aes67

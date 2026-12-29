@@ -6,6 +6,10 @@ rust-version = "1.88"
 license = "MIT"
 publish = false
 
+[features]
+## Has NMOS controllers find and connect it too.
+nmos = ["ferroca/nmos"]
+
 [dependencies]
 ferroca = { path = "../../crates/ferroca", features = ["mdns", "tokio"] }
 tokio = { version = "1.40", features = ["macros", "net", "rt", "signal", "time"] }
