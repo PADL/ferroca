@@ -39,9 +39,13 @@ pub mod classes;
 mod cm4;
 mod counters;
 mod device;
+#[cfg(feature = "nmos")]
+mod local;
 mod media_clock;
 pub mod milan;
 pub mod net;
+#[cfg(feature = "nmos")]
+pub mod nmos;
 mod object;
 mod session;
 mod slots;

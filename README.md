@@ -24,6 +24,8 @@ serve_tcp(&device, &TcpListener::bind("0.0.0.0:65000").await?).await?;
 - **Transports:** TCP, UDP and Unix sockets on tokio. Others need only `embedded-io-async`'s
   `Read` and `Write`; the [Zephyr example](examples/zephyr) shows how.
 - **Found by mDNS**, as `_oca._tcp`, with the `mdns` feature or Zephyr's own responder.
+- **NMOS too, if wanted.** The `nmos` feature has broadcast controllers find a device's AES67 streams
+  and connect them (IS-04 and IS-05). Without it there is none of that in the program.
 
 ## Try it
 
@@ -47,8 +49,11 @@ adaptations:
 - `ferroca::aes67`, by SDP or from a list of streams. The [AES67 example](examples/aes67) uses it to
   send and receive audio, and [another](examples/zephyr-aes67) does on Zephyr, so far in simulation.
 
+`ferroca::nmos` passes AMWA's own tests of a node, but for two that change where an output sends, which
+AES70 has no way to do. It has been run on Linux only, though it builds without `std`.
+
 Every other method answers `NotImplemented` unless the device handles it.
-There is no TLS or WebSocket, so who a controller is can only be told from its address or, on a Unix
+There is no TLS or WebSocket, for AES70 or NMOS, so who a controller is can only be told from its address or, on a Unix
 socket, its user.
 
 ## The model

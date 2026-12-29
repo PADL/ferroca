@@ -1,5 +1,11 @@
 //! Advertising by mDNS, so that controllers find the device by themselves.
 
+#[cfg(feature = "nmos")]
+mod nmos;
+
+#[cfg(feature = "nmos")]
+pub use nmos::discover_nmos;
+
 use super::{SERVICE, service_name, service_records};
 use crate::Device;
 use mdns_sd::{IfKind, IfPredicate, ServiceDaemon, ServiceInfo};
@@ -53,17 +59,12 @@ impl Advertisement {
             };
             is_served && name.as_ref().is_none_or(|name| *name == interface.name)
         }));
-        let daemon = ServiceDaemon::new()?;
         let advertisement = Self {
-            daemon,
+            daemon: start(&interface)?,
             address,
             interface,
             service: (service_name(device), service_records(device)),
         };
-        // neither heard nor answered on any other
-        advertisement.daemon.disable_interface(IfKind::All)?;
-        let interface = advertisement.interface.clone();
-        advertisement.daemon.enable_interface(interface)?;
         advertisement.register()?;
         Ok(advertisement)
     }
@@ -87,7 +88,7 @@ impl Advertisement {
     fn info(&self) -> Result<ServiceInfo, Error> {
         let (name, records) = &self.service;
         let service = format!("{SERVICE}.local.");
-        let host = format!("{}.local.", host_name(name));
+        let host = format!("{}.local.", host_name("oca", name));
         let port = self.address.port();
         let mut info = ServiceInfo::new(&service, name, &host, "", port, &records[..])?;
         info.set_interfaces([self.interface.clone()].into());
@@ -98,18 +99,30 @@ impl Advertisement {
 impl Drop for Advertisement {
     /// Says that the service has gone, which takes a moment.
     fn drop(&mut self) {
-        if let Ok(stopped) = self.daemon.shutdown() {
-            let _ = stopped.recv_timeout(Duration::from_secs(1));
-        }
+        stop(&self.daemon);
+    }
+}
+
+/// Starts to speak mDNS, neither heard nor answered on any other interface.
+fn start(interface: &IfKind) -> Result<ServiceDaemon, Error> {
+    let daemon = ServiceDaemon::new()?;
+    daemon.disable_interface(IfKind::All)?;
+    daemon.enable_interface(interface.clone())?;
+    Ok(daemon)
+}
+
+fn stop(daemon: &ServiceDaemon) {
+    if let Ok(stopped) = daemon.shutdown() {
+        let _ = stopped.recv_timeout(Duration::from_secs(1));
     }
 }
 
 /// A host's name may have only letters, digits and hyphens. This is not the machine's own
 /// name, for which something else may answer.
-fn host_name(name: &str) -> String {
+fn host_name(kind: &str, name: &str) -> String {
     let is_plain = |c: char| c.is_ascii_alphanumeric();
     let words = name.split(|c| !is_plain(c)).filter(|word| !word.is_empty());
-    let mut host = "oca".to_string();
+    let mut host = kind.to_string();
     for word in words {
         host.push('-');
         host.push_str(&word.to_ascii_lowercase());

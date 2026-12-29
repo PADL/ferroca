@@ -665,7 +665,7 @@ fn edit_data(
     });
 }
 
-fn endpoint_data(application: &Application, id: MediaStreamEndpointID) -> EndpointData {
+pub(crate) fn endpoint_data(application: &Application, id: MediaStreamEndpointID) -> EndpointData {
     let endpoints = application.endpoints.borrow();
     let endpoint = endpoints.iter().find(|one| one.id_internal == id);
     let data = endpoint.and_then(|one| EndpointData::from_bytes(&one.adaptation_data).ok());
@@ -732,7 +732,7 @@ fn show_flow(
 
 /// The SDP of one of the streams in `sdp`: the only one that has the `id` which a controller
 /// gives. This reads no more of it than it needs to for that.
-fn select_media(sdp: &str, kind: MediaIDType, id: &str) -> Result<String, Status> {
+pub(crate) fn select_media(sdp: &str, kind: MediaIDType, id: &str) -> Result<String, Status> {
     #[derive(Default)]
     struct Media<'a> {
         lines: Vec<&'a str>,

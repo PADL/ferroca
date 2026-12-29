@@ -14,6 +14,8 @@ default = []
 tokio = ["dep:tokio", "dep:embedded-io-adapters", "dep:socket2"]
 ## Advertising by mDNS, on a thread of its own.
 mdns = ["dep:mdns-sd"]
+## An NMOS node (IS-04 and IS-05) for the device's AES67 streams, over HTTP without TLS.
+nmos = ["dep:edge-http", "dep:serde_json", "dep:sha1_smol", "mdns-sd?/async"]
 
 [dependencies]
 embedded-io-async = { version = "0.7", features = ["alloc"] }
@@ -22,9 +24,13 @@ tokio = { version = "1.40", default-features = false, features = ["net", "rt", "
 embedded-io-adapters = { version = "0.7", features = ["tokio-1"], optional = true }
 socket2 = { version = "0.6", features = ["all"], optional = true }
 mdns-sd = { version = "0.23", default-features = false, optional = true }
+edge-http = { version = "0.9", default-features = false, features = ["io"], optional = true }
+serde_json = { version = "1", default-features = false, features = ["alloc"], optional = true }
+sha1_smol = { version = "1", default-features = false, optional = true }
 
 [dev-dependencies]
-mdns-sd = { version = "0.23", default-features = false }
+mdns-sd = { version = "0.23", default-features = false, features = ["async"] }
+serde_json = { version = "1", default-features = false, features = ["alloc"] }
 tokio = { version = "1.40", features = ["full", "test-util"] }
 embedded-io-adapters = { version = "0.7", features = ["tokio-1"] }
 
@@ -46,6 +52,14 @@ required-features = ["tokio"]
 [[test]]
 name = "mdns"
 required-features = ["mdns"]
+
+[[test]]
+name = "nmos"
+required-features = ["nmos", "tokio"]
+
+[[test]]
+name = "nmos_mdns"
+required-features = ["mdns", "nmos", "tokio"]
 
 [[test]]
 name = "milan"

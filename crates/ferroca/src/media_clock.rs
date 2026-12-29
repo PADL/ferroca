@@ -181,6 +181,8 @@ impl Clock {
             false => ptp.reference(),
         });
         let reference = reference.unwrap_or_default();
+        let reference_id = ptp.map(|ptp| format!("{}:{}", ptp.identity(), ptp.domain));
+        source.reference_id.set(reference_id.unwrap_or_default());
         source.parameters.set(reference.clone());
         source.reference_sdp_description.set(reference);
         let status = ptp.map(|ptp| ptp.sync_status);

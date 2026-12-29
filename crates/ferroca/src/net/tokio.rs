@@ -4,6 +4,8 @@
 //! with `tokio::spawn`. A handler may still hand work to other threads and await it.
 
 use super::serve_accepted;
+#[cfg(feature = "nmos")]
+use crate::nmos::{Client, Connect, Node};
 use crate::{Clock, Datagrams, Device};
 use core::time::Duration;
 use embedded_io_adapters::tokio_1::FromTokio;
@@ -110,6 +112,38 @@ pub async fn serve_unix(device: &Device, listener: &UnixListener) -> io::Result<
         },
     )
     .await
+}
+
+/// Serves the HTTP clients that connect to `listener`, until it fails. See [`crate::nmos`].
+#[cfg(feature = "nmos")]
+pub async fn serve_nmos(node: &Node, listener: &TcpListener) -> io::Result<()> {
+    serve_accepted(
+        async || accept(async || listener.accept().await).await,
+        async |(stream, address): (TcpStream, SocketAddr)| {
+            let _ = stream.set_nodelay(true);
+            let stream = FromTokio::new(stream);
+            node.serve(stream, Client(address), &TokioClock::default())
+                .await;
+        },
+    )
+    .await
+}
+
+/// Connects to registries by TCP.
+#[cfg(feature = "nmos")]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct TokioConnector;
+
+#[cfg(feature = "nmos")]
+impl Connect for TokioConnector {
+    type Stream = FromTokio<TcpStream>;
+    type Error = io::Error;
+
+    async fn connect(&self, host: &str, port: u16) -> io::Result<Self::Stream> {
+        let stream = TcpStream::connect((host, port)).await?;
+        let _ = stream.set_nodelay(true);
+        Ok(FromTokio::new(stream))
+    }
 }
 
 /// Serves the controllers that send to `socket`, until it fails.
