@@ -170,9 +170,7 @@ impl Avb {
     pub fn new(reactor: &'static Reactor) -> Result<Self, Error> {
         let mut mac = [0; 6];
         let packets = Socket::from_fd(reactor, unsafe { packet_open(mac.as_mut_ptr()) })?;
-        // `FERROCA_NAME`, if that was set when this was built
-        let name = option_env!("FERROCA_NAME")
-            .map_or_else(|| format!("ferroca-{:02x}", mac[5]), Into::into);
+        let name = zephyr_port::given_name().unwrap_or_else(|| format!("ferroca-{:02x}", mac[5]));
         let text = CString::new(name.as_str()).expect("a name has no zeros");
         let entity = unsafe { avb_start(mac.as_ptr(), text.as_ptr(), now(reactor)) };
         Ok(Self {

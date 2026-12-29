@@ -13,7 +13,7 @@ mod controls;
 
 pub use controls::{Board, Controls};
 
-use alloc::{collections::BTreeMap, ffi::CString, sync::Arc, task::Wake, vec::Vec};
+use alloc::{collections::BTreeMap, ffi::CString, string::String, sync::Arc, task::Wake, vec::Vec};
 use core::alloc::{GlobalAlloc, Layout};
 use core::cell::{Cell, RefCell};
 use core::ffi::c_char;
@@ -65,6 +65,11 @@ pub fn mac_address() -> [u8; 6] {
     // SAFETY: that is as many bytes as C writes
     unsafe { port_get_mac(mac.as_mut_ptr()) };
     mac
+}
+
+/// What the device is to be called: `FERROCA_NAME`, if that was set when this was built.
+pub fn given_name() -> Option<String> {
+    option_env!("FERROCA_NAME").map(Into::into)
 }
 
 /// Has controllers find the device by mDNS, from now on and by the name it has now. Call this
