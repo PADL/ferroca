@@ -15,4 +15,17 @@ config FERROCA_PRESENTATION_OFFSET_US
 	help
 	  By then they are to have got to every listener. Milan has it be 2 ms.
 
+config FERROCA_PHY_TX_DELAY_NS
+	int "How long the PHY takes to send, at 100 Mb/s, in nanoseconds"
+	default 1044
+	help
+	  gPTP adds this to the time that the hardware gives a packet it sends. If this and the
+	  next are too high, the cable seems to have a negative delay, and if they are too low,
+	  a long one. Either has the neighbour say that it is not capable of AVB. Together
+	  they are twice the delay that is measured without them, less twice the cable's own.
+
+config FERROCA_PHY_RX_DELAY_NS
+	int "How long the PHY takes to receive, at 100 Mb/s, in nanoseconds"
+	default 2133
+
 source "Kconfig.zephyr"

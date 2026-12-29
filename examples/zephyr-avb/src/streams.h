@@ -14,7 +14,7 @@ extern "C" {
 
 /* The entity has one of each as an input, and one as an output. */
 enum stream_kind {
-	/* AAF: 2 channels at 48 or 96 kHz, of 32-bit samples */
+	/* AAF: 2 channels at 48 or 96 kHz, of 32-bit samples. An input takes others: see streams_listen() */
 	STREAM_AUDIO,
 	/* CRF: when every 96th of a 48 kHz clock's samples is, whichever sound has */
 	STREAM_CLOCK,
@@ -24,12 +24,23 @@ enum stream_kind {
 #define STREAM_FIRST_RATE 48000
 #define STREAM_MOST_RATE  96000
 
+/* Of what is sent and played, and the most that a stream which comes may have. */
+#define STREAM_CHANNELS      2
+#define STREAM_MOST_CHANNELS 8
+/* What a channel that is played has in place of the stream's, if it is to be silent. */
+#define STREAM_NO_CHANNEL    0xffff
+/* How many samples of each channel an input has room for, at least, before they are to be played. */
+#define STREAM_LEAST_KEPT 1024
+
 /* What a frame of each has in it, from AVTP's header on: 125 us of sound, or one time. */
-#define STREAM_AUDIO_SIZE(rate) (24 + (rate) / 8000 * 2 * 4)
+#define STREAM_AUDIO_SIZE(rate) (24 + (rate) / 8000 * STREAM_CHANNELS * 4)
 #define STREAM_CLOCK_SIZE       (20 + 8)
 #define STREAM_MOST_SIZE        STREAM_AUDIO_SIZE(STREAM_MOST_RATE)
+/* The same of what may come. */
+#define STREAM_MOST_RECEIVED    (24 + STREAM_MOST_RATE / 8000 * STREAM_MOST_CHANNELS * 4)
 
-/* How a stream has been since the device started. An output only has the first three and `frames`. */
+/* How a stream has been since the device started. An output only has the first three, `resets`,
+ * which it has none of, `uncertain` and `frames`. */
 struct stream_state {
 	/* it is being sent, or arrives and is what was expected */
 	bool is_running;
@@ -53,15 +64,22 @@ struct stream_state {
  * if that is zero, when they are to. */
 void streams_start(uint32_t offset, uint32_t lead, bool is_tone);
 
+/* Has the samples of an output be played this long after they are made, instead of streams_start()'s. */
+void streams_set_offset(enum stream_kind kind, uint32_t offset);
+
 /* Has the clock count this many samples in a second, STREAM_FIRST_RATE or STREAM_MOST_RATE, which is
  * what is played. Sound that comes at another rate is let go by, and an output that has another is not
  * sent, until the two are the same. */
 void streams_set_rate(uint32_t rate);
 
 /* Has an input take the stream with an ID, or none if that is zero, which has this many samples in a
- * second. Samples are counted by gPTP's own clock until something comes for STREAM_CLOCK, and again
- * once it has none to take. If that goes silent, they go on at the rate that it had. */
-void streams_listen(enum stream_kind kind, uint64_t id, uint32_t rate);
+ * second, of each of so many channels. Samples are counted by gPTP's own clock until something comes for
+ * STREAM_CLOCK, and again once it has none to take. If that goes silent, they go on at the rate that it
+ * had. */
+void streams_listen(enum stream_kind kind, uint64_t id, uint32_t rate, uint16_t channels);
+/* Has each channel that is played be one of the stream's, or STREAM_NO_CHANNEL, from the next frame that
+ * comes. To begin with all are silent, as is one that the stream does not have. */
+void streams_set_sources(const uint16_t sources[STREAM_CHANNELS]);
 /* Or they always go by gPTP's own clock, if this is false. */
 void streams_use_clock_input(bool is_used);
 /* Has an output be sent, with an ID, or not if that is zero. */

@@ -22,15 +22,15 @@ namespace {
 
 using namespace statusbar;
 
-constexpr uint16_t CHANNELS = 2;
+constexpr uint16_t CHANNELS = STREAM_CHANNELS;
 constexpr uint8_t BIT_DEPTH = 32;
 constexpr size_t SAMPLE_SIZE = 4;
 /// Of a CRF stream, as Milan has it: how many samples in a second its clock has, and between the
 /// times.
 constexpr uint32_t CLOCK_RATE = 48000;
 constexpr uint16_t CLOCK_INTERVAL = 96;
-/// What there is room for if talkers' offsets are more than this one's.
-constexpr size_t LEAST_KEPT = 1024;
+/// The most samples of a channel that a frame has.
+constexpr size_t MOST_SAMPLES = STREAM_MOST_RATE / 8000;
 /// Milliseconds after which a stream that nothing comes of has stopped. Of those that go by between
 /// ticks only a few count, as if there are more then nothing here has run, what receives included.
 constexpr int64_t SILENCE = 100;
@@ -45,6 +45,8 @@ struct Stream
 {
     uint64_t id{0};
     uint32_t rate{STREAM_FIRST_RATE};  ///< of its samples, or its clock's
+    uint16_t channels{CHANNELS};  ///< if it is of sound
+    uint32_t offset{0};  ///< from when its samples are made to when they are to be played, if it is sent
     uint8_t sequence{0};  ///< the last that came, or the next to send
     bool is_reset{false};
     bool is_heard{false};  ///< since the last tick
@@ -89,12 +91,15 @@ class Streams
 {
   public:
     Streams(uint32_t const offset, uint32_t const lead, bool const is_tone)
-        : offset_{offset}
-        , lead_{lead}
+        : lead_{lead}
         , is_tone_{is_tone}
-        , playout_{LEAST_KEPT, static_cast<uint32_t>(uint64_t{offset} * STREAM_MOST_RATE / 1'000'000'000), CHANNELS,
+        , playout_{STREAM_LEAST_KEPT, static_cast<uint32_t>(uint64_t{offset} * STREAM_MOST_RATE / 1'000'000'000), CHANNELS,
               SAMPLE_SIZE}
     {
+        sources_.fill(STREAM_NO_CHANNEL);
+        for (auto& output : outputs_) {
+            output.offset = offset;
+        }
         set_rate(STREAM_FIRST_RATE);
     }
 
@@ -110,21 +115,24 @@ class Streams
         run_output(STREAM_AUDIO);
     }
 
-    void listen(stream_kind const kind, uint64_t const id, uint32_t const rate)
+    void listen(stream_kind const kind, uint64_t const id, uint32_t const rate, uint16_t const channels)
     {
         auto& input = inputs_[kind];
-        if (id == input.id && rate == input.rate) {
+        if (id == input.id && rate == input.rate && channels == input.channels) {
             return;
         }
         (void)input.run(false);
         input.id = id;
         input.rate = rate;
+        input.channels = channels;
         if (kind == STREAM_AUDIO) {
             expected_.reset();
         } else if (id == 0) {
             follow_ptp();
         }
     }
+
+    void set_sources(std::span<uint16_t const, CHANNELS> const sources) { std::ranges::copy(sources, sources_.begin()); }
 
     void use_clock_input(bool const is_used)
     {
@@ -140,6 +148,8 @@ class Streams
         outputs_[kind].rate = rate;
         run_output(kind);
     }
+
+    void set_offset(stream_kind const kind, uint32_t const offset) { outputs_[kind].offset = offset; }
 
     void receive(std::span<uint8_t const> const frame, size_t const whole, uint64_t const now)
     {
@@ -235,8 +245,9 @@ class Streams
         auto const payload = avtp::aaf_get_audio_payload(pdu, frame);
         auto& input = inputs_[STREAM_AUDIO];
         if (pdu.get_format() != avtp::AafFormat::int_32bit || avtp::aaf_sample_rate_hz(pdu.nsr()) != input.rate ||
-            pdu.channels_per_frame() != CHANNELS || payload.empty() || payload.size() % (CHANNELS * SAMPLE_SIZE) != 0 ||
-            !pdu.tv()) {
+            input.channels == 0 || pdu.channels_per_frame() != input.channels || payload.empty() ||
+            payload.size() % (input.channels * SAMPLE_SIZE) != 0 ||
+            payload.size() > MOST_SAMPLES * input.channels * SAMPLE_SIZE || !pdu.tv()) {
             return false;
         }
         if (input.rate != rate_) {
@@ -244,8 +255,18 @@ class Streams
         }
         input.hear(pdu);
         uint64_t const index = place(avtp::reconstruct_avtp_timestamp(pdu.get_avtp_timestamp(), now));
-        playout_.keep(index, payload);
-        expected_ = index + payload.size() / (CHANNELS * SAMPLE_SIZE);
+        size_t const samples = payload.size() / (input.channels * SAMPLE_SIZE);
+        std::array<uint8_t, MOST_SAMPLES * CHANNELS * SAMPLE_SIZE> played{};
+        for (size_t place = 0; place < samples * CHANNELS; ++place) {
+            size_t const channel = sources_[place % CHANNELS];
+            if (channel >= input.channels) {
+                continue;  // it is silent
+            }
+            auto const from = payload.subspan((place / CHANNELS * input.channels + channel) * SAMPLE_SIZE, SAMPLE_SIZE);
+            std::ranges::copy(from, played.begin() + place * SAMPLE_SIZE);
+        }
+        playout_.keep(index, std::span{played}.first(samples * CHANNELS * SAMPLE_SIZE));
+        expected_ = index + samples;
         return true;
     }
 
@@ -287,7 +308,7 @@ class Streams
     /// Sends the samples from `index` on, and when that one was if a clock's listeners are told.
     void send(uint64_t const index, bool const is_certain)
     {
-        uint64_t const time = media_clock_time(&clock_, index) + offset_;
+        uint64_t const time = media_clock_time(&clock_, index);
         // when the last of them is
         uint64_t const launch = lead_ == 0 ? 0 : media_clock_time(&clock_, index + samples_ - 1);
         if (auto& output = outputs_[STREAM_AUDIO]; output.state.is_running) {
@@ -295,12 +316,16 @@ class Streams
             pdu.init(to_stream_id(output.id), avtp::AafFormat::int_32bit, *avtp::aaf_sample_rate_from_hz(rate_), CHANNELS, BIT_DEPTH);
             pdu.set_dimensions(samples_, CHANNELS);
             pdu.set_tv(true);
-            pdu.set_avtp_timestamp(static_cast<uint32_t>(time));
+            pdu.set_avtp_timestamp(static_cast<uint32_t>(time + output.offset));
             send(STREAM_AUDIO, STREAM_AUDIO_SIZE(rate_), pdu, is_certain, launch, [&](std::span<uint8_t> const payload) {
-                if (is_tone_) {
-                    make_tone(index, rate_, CHANNELS, payload, SAMPLE_SIZE);
-                } else {
-                    make_ramp(index, CHANNELS, payload, SAMPLE_SIZE);
+                std::array<Sample, CHANNELS> frame;
+                for (size_t i = 0; i < samples_; ++i) {
+                    if (is_tone_) {
+                        make_tone(index + i, rate_, frame);
+                    } else {
+                        make_ramp(index + i, frame);
+                    }
+                    put_frame(frame, payload.subspan(i * CHANNELS * SAMPLE_SIZE), SAMPLE_SIZE);
                 }
             });
         }
@@ -308,7 +333,7 @@ class Streams
             avtp::CrfPdu pdu;
             pdu.init_audio_sample(to_stream_id(output.id), CLOCK_RATE, avtp::CrfPull::multiply_1_0, CLOCK_INTERVAL, 1);
             send(STREAM_CLOCK, STREAM_CLOCK_SIZE, pdu, is_certain, launch, [&](std::span<uint8_t> const payload) {
-                (void)avtp::crf_set_timestamp(payload, 0, time);
+                (void)avtp::crf_set_timestamp(payload, 0, time + output.offset);
             });
         }
     }
@@ -324,10 +349,10 @@ class Streams
         std::memcpy(frame.data(), &pdu, sizeof(pdu));
         fill(frame.subspan(sizeof(pdu)));
         ++output.state.frames;
+        output.state.uncertain += is_certain ? 0 : 1;
         streams_send(kind, frame.data(), frame.size(), launch);
     }
 
-    uint32_t offset_;
     uint32_t lead_;
     bool is_tone_;
     uint32_t rate_{};
@@ -336,6 +361,7 @@ class Streams
     bool is_clock_input_used_{true};
     std::array<Stream, STREAM_KINDS> inputs_{};
     std::array<Stream, STREAM_KINDS> outputs_{};
+    std::array<uint16_t, CHANNELS> sources_{};  ///< which of the stream's channels each that is played is
     /// What is played, by the sample that it is to be played as.
     Playout playout_;
     std::optional<uint64_t> expected_;  ///< the first sample of the next frame that comes
@@ -353,14 +379,24 @@ void streams_start(uint32_t const offset, uint32_t const lead, bool const is_ton
     streams.emplace(offset, lead, is_tone);
 }
 
+void streams_set_offset(stream_kind const kind, uint32_t const offset)
+{
+    streams->set_offset(kind, offset);
+}
+
 void streams_set_rate(uint32_t const rate)
 {
     streams->set_rate(rate);
 }
 
-void streams_listen(stream_kind const kind, uint64_t const id, uint32_t const rate)
+void streams_listen(stream_kind const kind, uint64_t const id, uint32_t const rate, uint16_t const channels)
 {
-    streams->listen(kind, id, rate);
+    streams->listen(kind, id, rate, channels);
+}
+
+void streams_set_sources(uint16_t const sources[STREAM_CHANNELS])
+{
+    streams->set_sources(std::span<uint16_t const, STREAM_CHANNELS>{sources, STREAM_CHANNELS});
 }
 
 void streams_use_clock_input(bool const is_used)

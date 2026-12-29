@@ -6,7 +6,7 @@ AVB stack, which does ADP, ACMP, AECP, MSRP, MVRP and, on a board with a PTP clo
 
 | Stream | | |
 |---|---|---|
-| 0 | Input, Output | AAF: 2 channels at 48 or 96 kHz, each stream with a rate of its own, of 32-bit samples |
+| 0 | Input, Output | AAF: 2 channels at 48 or 96 kHz, of 32-bit samples. The input can have 1, 2, 4, 6 or 8 |
 | 1 | Clock Input, Clock Output | CRF at 48 kHz, whichever the clock is at |
 
 Samples are counted by gPTP's own clock, or by a CRF stream's while the clock input has one, unless an
@@ -65,18 +65,37 @@ ocacli -h localhost -p 65010 -c 'cd "Milan Sessions"' -c 'reset-session 1'
 Session 2 is the clock input's, to be connected to a stream 1 such as `525400fffe000002:1`.
 
 The media clock, by which sound is played and recorded, has a rate, and so has each sound stream. All
-are 48 kHz to begin with. A stream's sound is only sent or played while its rate is the clock's.
-Until then an output sends nothing, and what an input receives is let go by. To have a device at 96
-kHz, change all three, from an AVDECC controller or by OCA, where this changes the clock:
+are 48 kHz to begin with. The input goes with the clock. The output does not, and sends nothing while its
+rate is not the clock's. To have a device at 96 kHz, change the clock and the output, from an AVDECC
+controller or by OCA, where this changes the clock:
 
 ```sh
 ocacli -h localhost -p 65010 -c 'cd "Media Clock"' -c 'set-media-clock-rate 96000'
 ```
 
-The clock's can be changed at any time, an input's while it is not connected, and an output's while
-nobody listens. After that an output cannot be listened to for up to half a minute, as it needs another
+The clock's, and so the input's, can be changed while the input is not connected, and the output's while
+nobody listens. After that the output cannot be listened to for up to half a minute, as it needs another
 amount of the network: IEEE 802.1Q has the bridges forget what was reserved before they are asked
-again. Rates are not kept when the device is restarted.
+again. Rates are kept when the device is restarted, if it has somewhere to keep them.
+
+## Which channels are played
+
+An AVDECC controller chooses which of the input's channels is played as each of the two that there are,
+with `ADD_AUDIO_MAPPINGS` and `REMOVE_AUDIO_MAPPINGS`, while sound is playing too. To begin with they are
+the first two in order. One that has none is silent, and one of the stream's can be played as both. OCA
+only says which they are, as the endpoint's channel map. Like all that is set, this is kept.
+
+As Milan has it, while any channel is mapped the input cannot have another rate than the clock, nor a
+format without a channel that is mapped, which are refused with `BAD_ARGUMENTS`. So for a talker that sends
+one channel:
+
+1. disconnect the input
+2. remove the mapping of the stream's second channel
+3. set the format, which has one
+4. map its first channel to the second that is played, or only the first is heard
+
+With none mapped the input can have either rate, though it cannot be mapped again until it has the clock's.
+The output's channels are always in order: its port has an `AUDIO_MAP`, and refuses these commands.
 
 Controllers find a device by mDNS, as `_oca._tcp`, but not on QEMU's own network. To
 have them on this machine's, join them to a bridge, by QEMU's `qemu-bridge-helper`:
@@ -114,14 +133,17 @@ west flash -d /tmp/ferroca-avb-nucleo
 
 Its console, at 115200 baud, says its address and how far its clock is from the grandmaster's. It
 also builds for NXP's i.MX RT1170 EVK (`mimxrt1170_evk/mimxrt1176/cm7`) and the MaaXBoard RT
-(`maaxboard_rt/mimxrt1176/cm7`: see [the examples' module](../zephyr/module/README.md)). It has not
-been run on any of them.
+(`maaxboard_rt/mimxrt1176/cm7`: see [the examples' module](../zephyr/module/README.md)).
+
+Of these, it has been run on the MaaXBoard RT, by its 100 Mb/s port: it plays a stream of eight channels
+through an AVB switch, with about a quarter of the processor. What is set, connections included, is kept
+in the last megabyte of its flash. **Zephyr 4.5 needs two of the patches there first.** Without them it
+soon stops when a stream comes, and has no sound.
 
 ## What it is not
 
 - It follows a gPTP grandmaster and cannot be one, so two of them on their own have no common time.
-- AVDECC controllers cannot give it names, have it identify itself, or ask for its gPTP path or Milan's
-  extended stream input information.
+- AVDECC controllers cannot have it identify itself.
 - The output's address is made from the MAC address, where MAAP should find a free one.
 - The output is always declared, where Milan waits for a listener to ask.
 - A talker that goes silent is noticed when the bridge withdraws it. With no bridge between
@@ -132,4 +154,4 @@ been run on any of them.
 - A frame of each stream goes every 125 us, by the kernel's timer, or on a MaaXBoard RT's gigabit port,
   with a patched driver, by the Ethernet hardware's: see
   [launch times](../zephyr/module/README.md#launch-times). A Nucleo has only the first.
-- It has run only in simulation, and nothing here has been tried on hardware.
+- Only the input has been tried on hardware, and only at 48 kHz. The rest has run in simulation alone.

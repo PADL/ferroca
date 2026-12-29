@@ -11,7 +11,7 @@ its clock, and then by the third's, as its CRF stream has it. That is made to sa
 is fast. The samples that they send say which they are, so one that is lost or repeated shows.
 """
 
-import os, select, socket, struct, sys, tempfile, threading, time
+import array, os, select, socket, struct, subprocess, sys, tempfile, threading, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path += [os.path.join(HERE, folder) for folder in ("../../aes67/test", "../../zephyr-aes67/test")]
@@ -38,9 +38,20 @@ class Device(network.Device):
         self.recording = f"ferroca-0{number}.raw"
         open(self.recording, "w").close()
         # it tells the time by this machine's clock, which its own keeps to by jumps that are this long
-        super().__init__(number, program, "-rt-period=0.0001")
+        # and what it keeps for its next start is its own
+        super().__init__(number, program, "-rt-period=0.0001", f"-flash=ferroca-0{number}.flash")
         self.port = gptp.Neighbour(number)
         self.declared = []  # MSRP's frames
+
+    def restart(self):
+        """As if its power had gone and come back."""
+        self.stop()
+        self.log.clear()
+        self.process = subprocess.Popen(self.process.args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        self.reader = threading.Thread(target=self.read_console, daemon=True)
+        self.reader.start()
+        self.wait_until_listening()
+        self.connect()
 
     def connect(self):
         # it listens before it has an address
@@ -52,25 +63,29 @@ class Device(network.Device):
             return True
         assert soon(is_connected, 15), "it does not answer"
 
+    def endpoint(self, number):
+        """Which of its channels goes to which port, each a pair, and its rate."""
+        reader = self.controller.call(4097, (3, 22), 1, struct.pack(">I", number))[1]
+        reader.take("I")
+        reader.blob()
+        reader.take("B")
+        reader.blob()
+        for _ in range(2):  # networks, and modes that it can have
+            for _ in range(reader.take("H")):
+                reader.take("H")
+        reader.take("IB")
+        ports = [reader.take("HBH")[::2] for _ in range(reader.take("H"))]
+        reader.take("fB")
+        reader.blob()
+        return ports, reader.take("f")
+
     def modes(self):
         """The rates of the streams of sound: the input's and the output's."""
-        rates = []
-        for endpoint in 1, 1001:
-            reader = self.controller.call(4097, (3, 22), 1, struct.pack(">I", endpoint))[1]
-            reader.take("I")
-            reader.blob()
-            reader.take("B")
-            reader.blob()
-            for _ in range(2):  # networks, and modes that it can have
-                for _ in range(reader.take("H")):
-                    reader.take("H")
-            reader.take("IB")
-            for _ in range(reader.take("H")):
-                reader.take("HBH")
-            reader.take("fB")
-            reader.blob()
-            rates.append(reader.take("f"))
-        return tuple(rates)
+        return self.endpoint(1)[1], self.endpoint(1001)[1]
+
+    def channel_map(self):
+        """The input's, from one."""
+        return self.endpoint(1)[0]
 
     def set_mode(self, endpoint, rate, channels=2):
         mode = struct.pack(">BH9sfHf", 2, 9, b"audio/L32", rate, channels, 125e-6)
@@ -159,6 +174,95 @@ class FastClock(threading.Thread):
             for port in self.others:
                 port.socket.send(frame)
             self.sent += 1
+
+
+class Reshaper(threading.Thread):
+    """Passes on what a device sends as sound to another, as if it had so many channels."""
+
+    def __init__(self, source, other, channels):
+        super().__init__(daemon=True)
+        self.source, self.other, self.channels = gptp.listen(source.port.name, True), other.port, channels
+        self.start()
+
+    def run(self):
+        while True:
+            frame, _ = gptp.receive(self.source)
+            if frame is None or frame[14] != AAF:
+                continue
+            # that it says which channel it is, in the lowest bits but 8, is all that differs between them
+            samples = [first + (channel << 8) for first in struct.unpack_from(">" + "I4x" * 6, frame, 14 + 24)
+                       for channel in range(self.channels)]
+            header = bytearray(frame[14:14 + 24])
+            header[18], header[20:22] = self.channels, struct.pack(">H", 4 * len(samples))
+            frame = frame[:12] + bytes.fromhex("8100600222f0") + header + struct.pack(f">{len(samples)}I", *samples)
+            self.other.socket.send(frame)
+
+
+def heard(device, start):
+    """From `start` bytes into its recording on, which of the stream's channels each that was played was, in turn, with
+    None for silence, and whether no sample was lost or repeated."""
+    samples = array.array("i")
+    with open(device.recording, "rb") as file:
+        file.seek(start)
+        data = file.read()
+    samples.frombytes(data[:len(data) // 8 * 8])
+    turns, following, is_whole = [], None, True
+    for frame in zip(*[iter(samples)] * 2):
+        values = [value >> 8 & 0xFFFFFF for value in frame]
+        said = {value >> 4 for value in values if value}
+        if following == 0:  # when the first channel's sample is silence too
+            following = 1
+            continue
+        is_whole = is_whole and len(said) < 2 and (following is None or not said or said == {following})
+        following = min(said) if said else following
+        following = None if following is None else following + 1 & 0xFFFFF
+        channels = tuple(value & 15 if value else None for value in values)
+        if not turns or turns[-1] != channels:
+            turns.append(channels)
+    return turns, is_whole
+
+
+def try_mappings(device):
+    """Has other channels of the stream be played while it runs."""
+    from avdecc import Controller as Avdecc  # which has this
+    avdecc = Avdecc(device)
+    before, start = device.input(SOUND), device.size()
+    left, right, other_left, other_right = ((SOUND, channel, played, 0) for channel, played in ((0, 0), (1, 1), (1, 0), (0, 1)))
+    statuses = []
+    add, remove = avdecc.map, avdecc.unmap
+    for change, mappings in ((remove, [right]), (remove, [left]), (add, [other_left, other_right]), (remove, [other_right]),
+                             (add, [right]), (remove, [other_left]), (add, [left])):
+        time.sleep(0.3)
+        statuses.append(change(*mappings))
+    time.sleep(0.5)
+    check("what is played can be changed while the stream runs", statuses == [0] * len(statuses), statuses)
+    turns, is_whole = heard(device, start)
+    check("silence is where nothing is mapped, and left and right can be swapped, or one be both", turns == [
+        (0, 1), (0, None), (None, None), (1, 0), (1, None), (1, 1), (None, 1), (0, 1)], turns)
+    now = device.input(SOUND)
+    check("with no sample lost", is_whole and all(
+        now[counter] == before[counter] for counter in (UNLOCKED, INTERRUPTED, GAPS, UNSUPPORTED, LATE, EARLY)), (before, now))
+
+
+def try_widths(device, other):
+    """Has it play what comes with other numbers of channels, of which there can be 1, 2, 4, 6 or 8."""
+    from avdecc import STREAM_INPUT, Controller as Avdecc, sound_format
+    avdecc = Avdecc(device)
+    reshaper = Reshaper(other, device, 8)
+    for channels, played in (8, (0, 1)), (8, (6, 7)), (4, (3, 2)), (1, (0, 0)), (1, (0, None)):
+        held, format = avdecc.mappings()[2], sound_format(RATE, channels)
+        wanted = [(SOUND, channel, place, 0) for place, channel in enumerate(played) if channel is not None]
+        statuses = avdecc.unmap(*held), avdecc.set_format(STREAM_INPUT, SOUND, format)[0], avdecc.map(*wanted)
+        check(f"of {channels} channels {played} can be played", statuses == (0, 0, 0), statuses)
+        reshaper.channels = channels
+        device.bind(SOUND, other)
+        check("sound comes", soon(lambda: device.has_state(RUNNING, SOUND), 8), device.state(1))
+        time.sleep(0.5)
+        start = device.size()
+        time.sleep(1)
+        turns, _ = heard(device, start)
+        check("and those are what are heard", turns == [played], turns[:5])
+        device.unbind(SOUND)
 
 
 def watch(device, seconds, rate):
@@ -254,6 +358,8 @@ def main(folder):
         time.sleep(0.5)
         check_plays(pair, 6, 0, "by gPTP")
 
+        try_mappings(one)
+
         for device in pair:
             device.bind(CLOCK, three)
         for device in pair:
@@ -292,6 +398,7 @@ def main(folder):
         runs = one.played(start)
         check("and it plays silence", len(runs) == 1 and runs[0][0] == "silence", runs[:5])
         check("while the first still sends", one.state(1001)[0] == RUNNING and two.has_state(RUNNING, SOUND))
+        try_widths(one, three)
         for device in pair:
             device.check_launches()
     finally:

@@ -75,17 +75,24 @@ uint8_t avb_unbind(uint16_t input, int64_t now);
  * of those has the entity locked, they are refused. */
 uint8_t avb_set_started(uint16_t input, bool started);
 /* How many samples in a second the device's own clock has: an AVDECC audio unit's sampling rate. It is
- * STREAM_FIRST_RATE to begin with, or can be STREAM_MOST_RATE. Streams stay as they are, but sound is
- * only sent and played while its stream has the same rate. */
+ * STREAM_FIRST_RATE to begin with, or can be STREAM_MOST_RATE. The input of sound goes with it, so this
+ * is refused while that is bound. The output stays as it is, and is only sent while it has the same rate. */
 uint8_t avb_set_rate(uint32_t rate, int64_t now);
 /* The same of a stream of sound, which is an AVDECC stream's format. This is refused while an input is
- * bound, or somebody listens to an output. An output with another rate needs more or less of the
+ * bound, or has a channel that is played, which is to have the clock's rate, or while somebody listens to
+ * an output. An output with another rate needs more or less of the
  * network, and is not declared again until the bridge has forgotten what it was, as IEEE 802.1Q has it:
  * that takes 20 to 30 s, and nobody can listen meanwhile. */
 uint8_t avb_set_stream_rate(bool is_output, uint16_t index, uint32_t rate, int64_t now);
 
 uint32_t avb_get_rate(void);
 uint32_t avb_get_stream_rate(bool is_output, uint16_t index);
+/* How many channels it has, or none if it is of a clock's times. Only AVDECC controllers can have an
+ * input take other than STREAM_CHANNELS. */
+uint16_t avb_get_stream_channels(bool is_output, uint16_t index);
+/* Which of the stream's channels one of the STREAM_CHANNELS that are played is, or STREAM_NO_CHANNEL.
+ * AVDECC controllers choose, and to begin with they are the first two in order. */
+uint16_t avb_get_source(uint16_t channel);
 /* Whether the clock is to go by the clock input's stream, when it has one, and not by gPTP's. AVDECC
  * controllers choose, and to begin with it is. */
 bool avb_is_clock_input_used(void);
@@ -97,6 +104,13 @@ struct avb_time avb_get_time(void);
 
 /* The application's: sends an Ethernet frame, or not if there is no room. On any thread. */
 void avb_send(const uint8_t to[6], uint16_t type, const uint8_t *payload, size_t len);
+
+/* The application's: keeps something for when the device next starts, by a number, or forgets it if
+ * there is nothing of it. Milan has it keep what inputs are bound to, names, and whatever else
+ * controllers set. */
+void avb_save(uint16_t key, const void *data, size_t len);
+/* False if there is none of just this length. */
+bool avb_load(uint16_t key, void *data, size_t len);
 
 /* The application's too, if CONFIG_PTP_CLOCK: the clock that frames are timed by. */
 int64_t clock_now(void);
