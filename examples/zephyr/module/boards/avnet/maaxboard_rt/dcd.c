@@ -37,7 +37,8 @@ __attribute__((section(".boot_hdr.dcd_data"), used))
 const uint32_t dcd_data[] = {
 	COMMAND(0xd2, LENGTH, 0x41),
 	WRITE(93),
-	TO(CLOCK_ROOT4_CONTROL, 0x602),
+	/* 166 MHz, the most there may be without SEMC_DCCR, which the ROM does not let this set (ERR050790) */
+	TO(CLOCK_ROOT4_CONTROL, 0x703),
 	/* the pins GPIO_EMC_B1_00 to _39 */
 	LISTIFY(39, MUX, (,)),
 	TO(0x400e80ac, 0x10),
