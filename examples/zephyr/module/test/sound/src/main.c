@@ -38,7 +38,7 @@ static void send(int milliseconds, size_t channels)
 
 			sound_write(frame, channels);
 		}
-		sound_update();
+		sound_update(NULL);
 	}
 	k_timer_stop(&tick);
 }

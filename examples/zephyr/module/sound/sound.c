@@ -9,6 +9,7 @@
 #include <zephyr/kernel.h>
 #include <zephyr/logging/log.h>
 
+#include "position.h"
 #include "rate.h"
 
 LOG_MODULE_REGISTER(sound, CONFIG_AUDIO_CODEC_LOG_LEVEL);
@@ -20,22 +21,28 @@ LOG_MODULE_REGISTER(sound, CONFIG_AUDIO_CODEC_LOG_LEVEL);
 #define LIKELY_MCLK (256 * MOST_RATE)
 #define CHANNELS    2
 #define FRAME_SIZE  (CHANNELS * sizeof(int32_t))
-/* DMA is given blocks of a millisecond. This many are to be waiting, which is for a thread that is
- * most of a millisecond late while the rate is still being learnt, and there is room for as many
- * again, one that is being filled and one that has just been played. */
+/* DMA is given blocks, of which this many are to be waiting. That is for a thread that is most of one
+ * late while the rate is still being learnt, and there is room for as many again, one that is being
+ * filled and one that has just been played. */
 #define WAITING     4
+#define BLOCK_FRAMES(rate) ((rate) / 1000 * CONFIG_FERROCA_SOUND_QUEUE_US / WAITING / 1000)
+/* and half of the one that is being filled, as it is on the whole */
+#define LEAD_US     (CONFIG_FERROCA_SOUND_QUEUE_US + CONFIG_FERROCA_SOUND_QUEUE_US / WAITING / 2)
 #define BLOCKS      (2 * WAITING + 2)
 
 BUILD_ASSERT(CONFIG_I2S_TX_BLOCK_COUNT >= BLOCKS);
+BUILD_ASSERT(BLOCK_FRAMES(FIRST_RATE) * 1000 * WAITING == FIRST_RATE / 1000 * CONFIG_FERROCA_SOUND_QUEUE_US);
 
 /* DMA goes past the cache */
-K_MEM_SLAB_DEFINE_IN_SECT_STATIC(slab, __nocache, MOST_RATE / 1000 * FRAME_SIZE, BLOCKS, 32);
+K_MEM_SLAB_DEFINE_IN_SECT_STATIC(slab, __nocache, BLOCK_FRAMES(MOST_RATE) * FRAME_SIZE, BLOCKS, 32);
 
 static const struct device *const i2s = DEVICE_DT_GET(I2S_NODE);
 static const struct device *const codec = DEVICE_DT_GET(DT_NODELABEL(audio_codec));
 static struct rate rate;
+static struct position position;
 static struct sound_status status;
 static atomic_t peaks[CHANNELS];
+static uint32_t rate_now;
 static uint32_t frames_per_block;
 /* what is being filled, if anything, and with how many frames so far */
 static int32_t *block;
@@ -45,6 +52,7 @@ static bool is_playing;
 
 #if defined(CONFIG_SOC_SERIES_IMXRT11XX)
 #include <fsl_anatop_ai.h>
+#include <fsl_clock.h>
 
 #define PLL(part) DT_PHA_BY_NAME(I2S_NODE, pll_clocks, part, value)
 
@@ -58,7 +66,43 @@ static void steer(float ppb)
 	ANATOP_AI_Write(kAI_Itf_Audio, kAI_PLLAUDIO_CTRL2, (uint32_t)(PLL(num) + by));
 	status.ppb = (int32_t)ppb;
 }
+
+/* GPT2 counts what leaves the PLL, which has divided it by a power of two, divided again to 98.304 MHz: a
+ * tick is 10 ns, and it goes round in 43 s. */
+#define COUNTED_DIV 4
+#define TICKS_PER_SECOND                                                                           \
+	(24000000.0 * (PLL(lp) + (double)PLL(num) / PLL(den)) / (1 << PLL(pd)) / COUNTED_DIV)
+
+static void start_count(void)
+{
+	const clock_root_config_t root = {.mux = kCLOCK_GPT2_ClockRoot_MuxAudioPllOut, .div = COUNTED_DIV};
+
+	CLOCK_SetRootClock(kCLOCK_Root_Gpt2, &root);
+	CLOCK_EnableClock(kCLOCK_Gpt2);
+	GPT2->CR = 0;
+	GPT2->PR = 0;
+	/* from its root clock, without end, and while the processor is idle too */
+	GPT2->CR = GPT_CR_CLKSRC(1) | GPT_CR_FRR_MASK | GPT_CR_ENMOD_MASK | GPT_CR_WAITEN_MASK |
+		   GPT_CR_DOZEEN_MASK | GPT_CR_DBGEN_MASK;
+	GPT2->CR |= GPT_CR_EN_MASK;
+}
+
+uint32_t sound_ticks(void)
+{
+	return GPT2->CNT;
+}
 #else
+#define TICKS_PER_SECOND 0
+
+static void start_count(void)
+{
+}
+
+uint32_t sound_ticks(void)
+{
+	return 0;
+}
+
 static void steer(float ppb)
 {
 	ARG_UNUSED(ppb);
@@ -87,7 +131,7 @@ static int configure(uint32_t sample_rate)
 		.options = I2S_OPT_BIT_CLK_CONTROLLER | I2S_OPT_FRAME_CLK_CONTROLLER,
 		.frame_clk_freq = sample_rate,
 		.mem_slab = &slab,
-		.block_size = sample_rate / 1000 * FRAME_SIZE,
+		.block_size = BLOCK_FRAMES(sample_rate) * FRAME_SIZE,
 		.timeout = 0,
 	};
 	struct audio_codec_cfg settings = {
@@ -114,11 +158,27 @@ int sound_open(void)
 		error = sound_set_gain(SOUND_GAIN_FIRST);
 	}
 	if (error == 0) {
+		start_count();
 		audio_codec_start_output(codec);
-		frames_per_block = FIRST_RATE / 1000;
+		rate_now = FIRST_RATE;
+		frames_per_block = BLOCK_FRAMES(FIRST_RATE);
 		is_open = true;
 	}
 	return error;
+}
+
+/* How many frames are in the I2S's own FIFO, if there is telling. */
+static uint32_t left_in_fifo(void)
+{
+#if defined(CONFIG_SOC_SERIES_IMXRT11XX)
+	const uint32_t fifo = ((I2S_Type *)DT_REG_ADDR(I2S_NODE))->TFR[0];
+	const uint32_t words = ((fifo & I2S_TFR_WFP_MASK) >> I2S_TFR_WFP_SHIFT) - (fifo & I2S_TFR_RFP_MASK);
+
+	/* each pointer has a bit more than a place in it needs */
+	return (words & (I2S_TFR_RFP_MASK >> I2S_TFR_RFP_SHIFT)) / CHANNELS;
+#else
+	return 0;
+#endif
 }
 
 /* How many frames of the block that is being played are left, or all if there is no telling. */
@@ -142,6 +202,7 @@ static void stop(void)
 	(void)i2s_trigger(i2s, I2S_DIR_TX, I2S_TRIGGER_DROP);
 	is_playing = false;
 	rate_restart(&rate);
+	position_restart(&position);
 }
 
 static void interrupt(void)
@@ -155,9 +216,7 @@ int sound_set_rate(uint32_t sample_rate)
 	if (sample_rate != FIRST_RATE && sample_rate != MOST_RATE) {
 		return -ENOTSUP;
 	}
-	const uint32_t frames = sample_rate / 1000;
-
-	if (!is_open || frames == frames_per_block) {
+	if (!is_open || sample_rate == rate_now) {
 		return 0;
 	}
 	stop();
@@ -168,10 +227,11 @@ int sound_set_rate(uint32_t sample_rate)
 	const int error = configure(sample_rate);
 
 	if (error < 0) {
-		(void)configure(frames_per_block * 1000);
+		(void)configure(rate_now);
 		return error;
 	}
-	frames_per_block = frames;
+	rate_now = sample_rate;
+	frames_per_block = BLOCK_FRAMES(sample_rate);
 	return 0;
 }
 
@@ -240,9 +300,30 @@ void sound_write(const int32_t *samples, size_t channels)
 	}
 }
 
-void sound_update(void)
+uint32_t sound_lead(void)
 {
-	uint32_t blocks, left;
+	return LEAD_US * 1000;
+}
+
+/* How many frames too many are to be played before what is due, of which `status.frames` were waiting
+ * when the codec's clock had counted `ticks`. */
+static double excess(const struct sound_time *now, uint32_t ticks)
+{
+	const double per_frame = (double)TICKS_PER_SECOND / rate_now;
+
+	if (now == NULL || per_frame == 0) {
+		return status.frames - (double)rate_now * LEAD_US / 1000000;
+	}
+	const double since = (uint32_t)(ticks - now->ticks) / per_frame;
+	const double ahead = (double)(int64_t)(now->next - now->index) - now->fraction;
+
+	return position_update(&position, now->index, now->fraction, now->ticks, per_frame,
+			       status.frames + since - ahead);
+}
+
+void sound_update(const struct sound_time *now)
+{
+	uint32_t blocks, left, ticks;
 	float ppb;
 
 	if (!is_playing) {
@@ -250,15 +331,13 @@ void sound_update(void)
 	}
 	do {
 		blocks = k_mem_slab_num_used_get(&slab);
-		left = left_of_block();
+		left = left_of_block() + left_in_fifo();
+		ticks = sound_ticks();
 	} while (blocks != k_mem_slab_num_used_get(&slab)); /* one ended meanwhile */
 
 	blocks -= filled > 0 ? 1 : 0; /* which is not whole yet */
 	status.frames = (blocks == 0 ? 0 : (blocks - 1) * frames_per_block + left) + filled;
-	/* in blocks, of which each is a millisecond */
-	const float waiting = (float)status.frames / (float)frames_per_block;
-
-	if (rate_update(&rate, (waiting - WAITING) / 1000, &ppb)) {
+	if (rate_update(&rate, (float)(excess(now, ticks) / rate_now), &ppb)) {
 		steer(ppb);
 	}
 }

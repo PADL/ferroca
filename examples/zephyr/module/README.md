@@ -38,10 +38,19 @@ These are still to be seen:
 ## Sound
 
 `sound/sound.h` plays through the board's SGTL5000, whose driver is `drivers/sgtl5000.c`. The
-processor gives the codec its clock, and adjusts it so that as much sound is always waiting. The
-codec then runs at the rate that the sound comes at, whatever clock that is by. This waits for 4 ms
-of sound. That may be at 48 or 96 kHz, and changing it leaves the volume as it was. The codec's clock
-is the same for both: 24.576 MHz.
+processor gives the codec its clock, and adjusts it so that the codec is given each sample when the
+media clock gets to it. That may be at 48 or 96 kHz, and changing it leaves the volume as it was. The
+codec's clock is the same for both: 24.576 MHz.
+
+On an i.MX RT1170 a timer counts the audio PLL, and is read together with the PTP clock. The PLL is
+adjusted by how far apart the two say that the sample being played and the one that is due are.
+`CONFIG_FERROCA_SOUND_QUEUE_US` is how much waits to be played. Sound is sent that long before it is
+due, so it has to have come by then. The Milan example has it be 1 ms on a MaaXBoard RT, as Milan has
+samples be played 2 ms after they are sent. What the codec itself takes is not allowed for, nor has the
+delay to its output been measured.
+
+The AES67 example does not say yet when samples are due. It goes by how much is waiting, of 4 ms, which
+is less exact and has them be played that much later.
 
 `sound/media_clock.h` says which sample it is at a given time. It goes by PTP's own time, as AES67
 does, or by a CRF stream's timestamps, as Milan may. The Milan example uses it, and the AES67 one has
@@ -50,7 +59,8 @@ the same from its own engine.
 Both play through `sound/player.h`, which does nothing where there is no codec. Built for Linux it is
 `test/recorder.c` instead, and what is played goes to a file.
 
-On a MaaXBoard RT the PLL is adjusted while it plays, and music has been played by it.
+On a MaaXBoard RT, with a stream from another device, the two clocks settle to within a microsecond of
+each other in about half a minute, by gPTP, by a CRF stream and by the sound's own timestamps.
 
 ## Controls
 

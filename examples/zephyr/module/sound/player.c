@@ -23,9 +23,19 @@ int player_set_rate(uint32_t rate)
 	return IS_ENABLED(CONFIG_FERROCA_SOUND) ? sound_set_rate(rate) : 0;
 }
 
-void player_tick(void)
+uint32_t player_lead(void)
+{
+	return IS_ENABLED(CONFIG_FERROCA_SOUND) ? sound_lead() : 0;
+}
+
+uint32_t player_ticks(void)
+{
+	return IS_ENABLED(CONFIG_FERROCA_SOUND) ? sound_ticks() : 0;
+}
+
+void player_tick(const struct sound_time *now)
 {
 	if (IS_ENABLED(CONFIG_FERROCA_SOUND)) {
-		sound_update();
+		sound_update(now);
 	}
 }

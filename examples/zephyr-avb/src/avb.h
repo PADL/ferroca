@@ -10,6 +10,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "streams.h"
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -93,9 +95,9 @@ uint16_t avb_get_stream_channels(bool is_output, uint16_t index);
 /* Which of the stream's channels one of the STREAM_CHANNELS that are played is, or STREAM_NO_CHANNEL.
  * AVDECC controllers choose, and to begin with they are the first two in order. */
 uint16_t avb_get_source(uint16_t channel);
-/* Whether the clock is to go by the clock input's stream, when it has one, and not by gPTP's. AVDECC
- * controllers choose, and to begin with it is. */
-bool avb_is_clock_input_used(void);
+/* Which `enum stream_clock` the clock is to go by, which AVDECC controllers choose with SET_CLOCK_SOURCE. To begin with it is
+ * the clock input's stream. A stream's is gPTP's while that input has none. */
+uint16_t avb_get_clock_source(void);
 struct avb_input avb_get_input(uint16_t input);
 struct avb_stream avb_get_output(uint16_t output);
 /* Whether a listener is ready for an output, and so whether it is to be sent. */

@@ -21,6 +21,16 @@ enum stream_kind {
 	STREAM_KINDS,
 };
 
+/* What samples are counted by: AVDECC's clock sources, by the same numbers. */
+enum stream_clock {
+	STREAM_CLOCK_GPTP,
+	/* the clock input's stream */
+	STREAM_CLOCK_CRF,
+	/* the timestamps of the stream of sound that is played */
+	STREAM_CLOCK_SOUND,
+	STREAM_CLOCKS,
+};
+
 #define STREAM_FIRST_RATE 48000
 #define STREAM_MOST_RATE  96000
 
@@ -61,8 +71,8 @@ struct stream_state {
 
 /* Samples are to be played `offset` after they are made. What is sent is 1 kHz, or samples that say
  * which they are. Frames are made `lead` before they are to go, for the hardware to keep until then, or
- * if that is zero, when they are to. */
-void streams_start(uint32_t offset, uint32_t lead, bool is_tone);
+ * if that is zero, when they are to. What is played is given to the player `play_lead` before it is due. */
+void streams_start(uint32_t offset, uint32_t lead, uint32_t play_lead, bool is_tone);
 
 /* Has the samples of an output be played this long after they are made, instead of streams_start()'s. */
 void streams_set_offset(enum stream_kind kind, uint32_t offset);
@@ -73,15 +83,18 @@ void streams_set_offset(enum stream_kind kind, uint32_t offset);
 void streams_set_rate(uint32_t rate);
 
 /* Has an input take the stream with an ID, or none if that is zero, which has this many samples in a
- * second, of each of so many channels. Samples are counted by gPTP's own clock until something comes for
- * STREAM_CLOCK, and again once it has none to take. If that goes silent, they go on at the rate that it
- * had. */
+ * second, of each of so many channels. */
 void streams_listen(enum stream_kind kind, uint64_t id, uint32_t rate, uint16_t channels);
 /* Has each channel that is played be one of the stream's, or STREAM_NO_CHANNEL, from the next frame that
  * comes. To begin with all are silent, as is one that the stream does not have. */
 void streams_set_sources(const uint16_t sources[STREAM_CHANNELS]);
-/* Or they always go by gPTP's own clock, if this is false. */
-void streams_use_clock_input(bool is_used);
+/* Has samples be counted by one of these, STREAM_CLOCK_CRF to begin with. One that is a stream's is
+ * gPTP's until something comes, and again once that input has none to take. If the stream goes silent,
+ * they go on at the rate that it had. */
+void streams_use_clock(enum stream_clock clock);
+/* Which sample it is at a time, by that clock, how much of it has gone by, and which is the next that the
+ * player is to be given. */
+uint64_t streams_position(uint64_t now, double *fraction, uint64_t *next);
 /* Has an output be sent, with an ID, or not if that is zero. */
 void streams_talk(enum stream_kind kind, uint64_t id, uint32_t rate);
 

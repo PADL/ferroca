@@ -106,7 +106,7 @@ if(CONFIG_CODE_DATA_RELOCATION)
     ${ZEPHYR_HAL_NXP_MODULE_DIR}/mcux/mcux-sdk-ng/drivers/enet/fsl_enet.c
     ${ZEPHYR_HAL_NXP_MODULE_DIR}/mcux/mcux-sdk-ng/drivers/sai/fsl_sai.c
     ../zephyr/module/launch/launch.c ../zephyr/module/sound/media_clock.c
-    ../zephyr/module/sound/player.c ../zephyr/module/sound/rate.c ../zephyr/module/sound/sound.c
+    ../zephyr/module/sound/player.c ../zephyr/module/sound/position.c ../zephyr/module/sound/rate.c ../zephyr/module/sound/sound.c
     src/audio.c src/clock.c src/packet.c src/streams.cpp ${engine}/audio.cpp
     ${avb}/avtp/avtp_aaf.cpp ${avb}/avtp/avtp_crf.cpp ${avb}/avtp/avtp_stream_common.cpp)
   foreach(file ${hot})

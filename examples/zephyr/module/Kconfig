@@ -17,6 +17,15 @@ config FERROCA_SOUND
 
 if FERROCA_SOUND
 
+config FERROCA_SOUND_QUEUE_US
+	int "How much sound waits to be played, in microseconds"
+	default 4000
+	help
+	  It is played in quarters of this, of which DMA is to be given each in time. The thread that
+	  sends sound has to do so more often than that, and is not to be kept from it for much longer.
+	  To play samples at their presentation times, they have to have come by a little more than this
+	  before then.
+
 # as many as sound.c has
 config I2S_TX_BLOCK_COUNT
 	int

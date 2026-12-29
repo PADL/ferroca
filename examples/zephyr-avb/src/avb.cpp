@@ -456,9 +456,23 @@ class Entity
         return sources;
     }
 
-    [[nodiscard]] auto is_clock_input_used() const -> bool
+    [[nodiscard]] auto clock_source() const -> stream_clock
     {
-        return model_.current_clock_source(descriptor(aem::DESCRIPTOR_CLOCK_DOMAIN, 0)) == CLOCK_SOURCE_INPUT;
+        auto const source = model_.current_clock_source(descriptor(aem::DESCRIPTOR_CLOCK_DOMAIN, 0));
+        return static_cast<stream_clock>(source.value_or(STREAM_CLOCK_GPTP));
+    }
+
+    /// Whether what the clock is to go by is there.
+    [[nodiscard]] auto has_clock_source() const -> bool
+    {
+        switch (clock_source()) {
+            case STREAM_CLOCK_CRF:
+                return audio_get_input(STREAM_CLOCK).is_running;
+            case STREAM_CLOCK_SOUND:
+                return audio_get_input(STREAM_AUDIO).is_running;
+            default:
+                return time_state().is_synchronized;
+        }
     }
 
     [[nodiscard]] auto input(uint16_t const index) const -> avb_input
@@ -1071,7 +1085,7 @@ class Entity
     /// Counts how often the clock domain has begun and ceased to go by the source that it is to.
     void follow_media_clock()
     {
-        bool const is_locked = is_clock_input_used() ? audio_get_input(STREAM_CLOCK).is_running : time_state().is_synchronized;
+        bool const is_locked = has_clock_source();
         if (std::exchange(is_locked_, is_locked) != is_locked) {
             ++(is_locked ? locks_ : unlocks_);
         }
@@ -1243,9 +1257,9 @@ uint16_t avb_get_source(uint16_t const channel)
     return entity->sources()[channel];
 }
 
-bool avb_is_clock_input_used()
+uint16_t avb_get_clock_source()
 {
-    return entity->is_clock_input_used();
+    return entity->clock_source();
 }
 
 avb_input avb_get_input(uint16_t const input)

@@ -8,6 +8,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "sound.h"
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -20,8 +22,10 @@ void player_write(const int32_t *samples, size_t channels);
  * called. Nothing is to be written meanwhile. Returns zero, or a negated errno, and then it is as
  * it was. */
 int player_set_rate(uint32_t rate);
-/* For the thread that writes to call about every millisecond, when it has written all there is. */
-void player_tick(void);
+/* These are sound_lead(), or zero if there is no sound, sound_ticks() and sound_update(). */
+uint32_t player_lead(void);
+uint32_t player_ticks(void);
+void player_tick(const struct sound_time *now);
 
 #ifdef __cplusplus
 }

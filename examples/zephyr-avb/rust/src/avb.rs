@@ -92,7 +92,7 @@ unsafe extern "C" {
     fn avb_get_stream_rate(is_output: bool, index: u16) -> u32;
     fn avb_get_stream_channels(is_output: bool, index: u16) -> u16;
     fn avb_get_source(channel: u16) -> u16;
-    fn avb_is_clock_input_used() -> bool;
+    fn avb_get_clock_source() -> u16;
     fn avb_get_input(input: u16) -> Input;
     fn avb_get_output(output: u16) -> Stream;
     fn avb_is_output_wanted(output: u16) -> bool;
@@ -256,9 +256,14 @@ impl Avb {
         })
     }
 
-    /// Whether the clock goes by the clock input, when that has a stream, and not by gPTP.
-    pub fn is_clock_input_used(&self) -> bool {
-        unsafe { avb_is_clock_input_used() }
+    /// What the clock goes by, which an AVDECC controller chooses. A stream's is gPTP's while its input
+    /// has none.
+    pub fn clock_source(&self) -> &'static str {
+        match unsafe { avb_get_clock_source() } {
+            1 => "the clock input",
+            2 => "the input",
+            _ => "gPTP",
+        }
     }
 
     pub fn input(&self, index: u16) -> Option<Binding> {

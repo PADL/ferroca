@@ -1,9 +1,9 @@
 /* SPDX-License-Identifier: MIT */
 
-/* Tests of rate.c and media_clock.c, on the machine that this is built on:
+/* Tests of rate.c, position.c and media_clock.c, on the machine that this is built on:
  *
  *     cc -Wall -Wextra -g -fsanitize=address,undefined -I../sound clocks.c ../sound/rate.c \
- *         ../sound/media_clock.c -lm -o /tmp/clocks && /tmp/clocks
+ *         ../sound/position.c ../sound/media_clock.c -lm -o /tmp/clocks && /tmp/clocks
  */
 
 #include <math.h>
@@ -11,6 +11,7 @@
 #include <stdlib.h>
 
 #include "media_clock.h"
+#include "position.h"
 #include "rate.h"
 
 #define RATE 48000
@@ -168,6 +169,88 @@ static void keeps_level(double sender, double player, double most_late, bool is_
 	check(settled < 5, "level: settles on the sender's rate, within ppm", settled);
 }
 
+/* The same, with a count of the player's clock that is read within `apart` seconds of PTP's. Tells how
+ * far what is played strays from the media clock, in ns, and what the player's rate does, in ppb. */
+static void keeps_time(double sender, double player, bool is_counted, double most, double most_ppb)
+{
+	const double tick = 0.001, target = 192, per_sample = 2048, apart = 200e-9, most_late = 0.0008;
+	struct media_clock clock;
+	struct position position = {0};
+	struct rate rate = {0};
+	double played = 0, now = 0, ppb_now = 0, low = 1e9, high = -1e9, slowest = 1e9, fastest = -1e9;
+	uint64_t start = 0, crf_index = 0;
+
+	media_clock_follow_ptp(&clock, RATE);
+	for (long i = 0; i < 300000; i++) {
+		const double last = now;
+
+		now = i * tick + most_late * rand() / RAND_MAX;
+		played += (now - last) * RATE * (1 + player * 1e-6) * (1 + ppb_now * 1e-9);
+		const uint64_t time = EPOCH + (uint64_t)(now * 1e9);
+
+		while (talker(RATE, sender, crf_index) <= time) {
+			media_clock_follow_crf(&clock, talker(RATE, sender, crf_index) + (int64_t)jitter(100),
+					       INTERVAL);
+			crf_index += INTERVAL;
+		}
+		double fraction;
+		const uint64_t index = media_clock_position(&clock, time, &fraction);
+
+		if (i == 0) {
+			start = index;
+			continue;
+		}
+		const double truth = target + (now * RATE * (1 + sender * 1e-6)) - played;
+		const double seen = floor(target + (index - start) - played - 2.0 * rand() / RAND_MAX);
+		const uint32_t ticks = (uint32_t)(uint64_t)((played + jitter(apart) * RATE + 1) * per_sample);
+		const double behind =
+			is_counted ? position_update(&position, index, fraction, ticks, per_sample, seen) : seen;
+		float ppb;
+
+		if (rate_update(&rate, (float)((behind - target) / RATE), &ppb)) {
+			ppb_now = ppb;
+		}
+		if (i > 200000) {
+			low = fmin(low, truth);
+			high = fmax(high, truth);
+			slowest = fmin(slowest, ppb_now);
+			fastest = fmax(fastest, ppb_now);
+		}
+	}
+	const double strays = (high - low) / RATE * 1e9;
+
+	printf("     sender %+.0f ppm, player %+.0f ppm, by %s: strays %.0f ns, %.0f ppb\n", sender, player,
+	       is_counted ? "the count" : "what waits", strays, fastest - slowest);
+	check(strays < most, "time: what is played keeps to the media clock, within ns", strays);
+	check(fastest - slowest < most_ppb, "time: the player's rate is steady, within ppb", fastest - slowest);
+}
+
+/* Which sample is played is found again if a clock jumps, or something was not played. */
+static void finds_position(void)
+{
+	struct position position = {0};
+	double behind = 0;
+	uint32_t ticks = 0xffff0000; /* it goes round */
+
+	for (int i = 0; i < 1500; i++, ticks += 48 * 2048) {
+		behind = position_update(&position, i * 48, 0.25, ticks, 2048, i % 2 ? 191 : 193);
+	}
+	check(fabs(behind - 192) < 0.01, "position: averages what waits", behind);
+	behind = position_update(&position, 1500 * 48, 0.5, ticks, 2048, 191);
+	check(fabs(behind - 192.25) < 0.01, "position: then goes by the clocks", behind);
+	ticks += 48 * 2048;
+	behind = position_update(&position, 1501 * 48 + 1000, 0.75, ticks, 2048, 190);
+	check(behind == 190 && position.count == 0, "position: begins again if a clock jumps", behind);
+	for (int i = 1502; i < 3000; i++) {
+		ticks += 48 * 2048;
+		behind = position_update(&position, i * 48 + 1000, 0.75, ticks, 2048, 192);
+	}
+	check(fabs(behind - 192) < 0.01, "position: and finds it", behind);
+	ticks += 48 * 2048;
+	behind = position_update(&position, 3000 * 48 + 1000, 0.75, ticks, 2048, 60);
+	check(behind == 60 && !position.is_begun, "position: or if far less waits", behind);
+}
+
 int main(void)
 {
 	follows_ptp();
@@ -185,6 +268,10 @@ int main(void)
 	keeps_level(0, -100, 0.0008, false);
 	keeps_level(100, -100, 0.0002, true);
 	keeps_level(-60, 40, 0.0008, true);
+	finds_position();
+	keeps_time(100, -100, false, 1e9, 1e9);
+	keeps_time(100, -100, true, 1000, 1000);
+	keeps_time(0, 32, true, 1000, 1000);
 	printf("%d failed\n", failures);
 	return failures != 0;
 }

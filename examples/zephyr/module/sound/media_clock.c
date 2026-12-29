@@ -63,14 +63,24 @@ bool media_clock_follow_crf(struct media_clock *clock, uint64_t timestamp, uint3
 	return true;
 }
 
-uint64_t media_clock_index(const struct media_clock *clock, uint64_t time)
+uint64_t media_clock_position(const struct media_clock *clock, uint64_t time, double *fraction)
 {
 	if (clock->period == 0) {
+		*fraction = (double)(time % SECOND * clock->rate % SECOND) / SECOND;
 		return ptp_index(clock->rate, time);
 	}
 	const double since = (double)(int64_t)(time - clock->time) - clock->fraction;
+	const double samples = since / clock->period;
 
-	return clock->index + (int64_t)floor(since / clock->period);
+	*fraction = samples - floor(samples);
+	return clock->index + (int64_t)floor(samples);
+}
+
+uint64_t media_clock_index(const struct media_clock *clock, uint64_t time)
+{
+	double fraction;
+
+	return media_clock_position(clock, time, &fraction);
 }
 
 uint64_t media_clock_time(const struct media_clock *clock, uint64_t index)

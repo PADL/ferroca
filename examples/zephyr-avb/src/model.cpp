@@ -29,7 +29,7 @@ using ieee::Eui64;
 /// Which model this is, so that controllers can keep what they have read of one for the next. It
 /// begins with PADL's code, so a device of your own needs another, as does any change to what is
 /// here.
-constexpr uint64_t MODEL = 0x0ae9'1bfe'0000'0303;
+constexpr uint64_t MODEL = 0x0ae9'1bfe'0000'0304;
 constexpr uint16_t CHANNELS = STREAM_CHANNELS;
 /// Those of a stream that an input has to be able to take, by Milan v1.3 Section 6.5.
 constexpr std::array<uint16_t, 5> INPUT_CHANNELS{1, 2, 4, 6, STREAM_MOST_CHANNELS};
@@ -126,7 +126,7 @@ class Model
         }
     }
 
-    void add_clock_source(ClockSource const index, std::string_view const name, uint16_t const type, Eui64 const& id,
+    void add_clock_source(stream_clock const index, std::string_view const name, uint16_t const type, Eui64 const& id,
                           uint16_t const place, uint16_t const place_index)
     {
         DescriptorClockSource source{};
@@ -187,7 +187,7 @@ auto make_model(DescriptorEntity const& entity, Eui48 const& mac) -> std::vector
              {DESCRIPTOR_STREAM_INPUT, STREAM_KINDS},
              {DESCRIPTOR_STREAM_OUTPUT, STREAM_KINDS},
              {DESCRIPTOR_AVB_INTERFACE, 1},
-             {DESCRIPTOR_CLOCK_SOURCE, CLOCK_SOURCES},
+             {DESCRIPTOR_CLOCK_SOURCE, STREAM_CLOCKS},
              {DESCRIPTOR_LOCALE, 1},
              {DESCRIPTOR_CLOCK_DOMAIN, 1},
          })) {
@@ -228,14 +228,16 @@ auto make_model(DescriptorEntity const& entity, Eui48 const& mac) -> std::vector
     interface.port_number = 1;
     model.add(interface);
 
-    model.add_clock_source(CLOCK_SOURCE_GPTP, "gPTP", CLOCK_SOURCE_TYPE_INTERNAL, entity.entity_id, DESCRIPTOR_AVB_INTERFACE, 0);
-    model.add_clock_source(CLOCK_SOURCE_INPUT, "Clock Input", CLOCK_SOURCE_TYPE_INPUT_STREAM, entity.entity_id,
+    model.add_clock_source(STREAM_CLOCK_GPTP, "gPTP", CLOCK_SOURCE_TYPE_INTERNAL, entity.entity_id, DESCRIPTOR_AVB_INTERFACE, 0);
+    model.add_clock_source(STREAM_CLOCK_CRF, "Clock Input", CLOCK_SOURCE_TYPE_INPUT_STREAM, entity.entity_id,
                            DESCRIPTOR_STREAM_INPUT, STREAM_CLOCK);
+    model.add_clock_source(STREAM_CLOCK_SOUND, "Input", CLOCK_SOURCE_TYPE_INPUT_STREAM, entity.entity_id,
+                           DESCRIPTOR_STREAM_INPUT, STREAM_AUDIO);
     DescriptorClockDomain domain{};
     domain.object_name.assign("Media Clock");
     domain.localized_description = NO_TEXT;
-    domain.clock_source_index = CLOCK_SOURCE_INPUT;
-    for (uint16_t source = 0; source < CLOCK_SOURCES; ++source) {
+    domain.clock_source_index = STREAM_CLOCK_CRF;
+    for (uint16_t source = 0; source < STREAM_CLOCKS; ++source) {
         (void)domain.push_clock_source(source);
     }
     model.add(domain);

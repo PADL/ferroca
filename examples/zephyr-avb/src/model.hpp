@@ -11,14 +11,6 @@
 #include <string_view>
 #include <vector>
 
-/// What there is in the one clock domain to count samples by.
-enum ClockSource : uint16_t {
-    CLOCK_SOURCE_GPTP,
-    /// The clock input's stream, and gPTP while that input is not connected.
-    CLOCK_SOURCE_INPUT,
-    CLOCK_SOURCES,
-};
-
 /// What ADP says of it too.
 auto describe_entity(statusbar::ieee::Eui48 const& mac, std::string_view name) -> statusbar::atdecc::aem::DescriptorEntity;
 
