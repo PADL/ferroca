@@ -10,12 +10,12 @@ Its codec says on the console what its registers are set to, and its LED shines 
 A second one sends the first something to play.
 """
 
-import os, re, struct, sys, tempfile, time
+import os, re, select, struct, sys, tempfile, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path += [os.path.join(HERE, folder) for folder in (
     "../../../aes67/test", "../../../zephyr-aes67/test", "../../../zephyr-avb/test")]
-import audio, network, streams, two_devices
+import audio, avdecc, network, streams, two_devices
 from two_devices import CONNECT_AND_START, INPUT, OK, OUTPUT, STOP_AND_DISCONNECT, Controller, check, soon
 
 HEADPHONES, GAIN, MUTE, LEFT, RIGHT, CLOCK, INTERRUPTIONS = range(8192, 8199)
@@ -91,13 +91,31 @@ def try_identify(board):
 
     count = events(1)
     check("and is not pressed", count == 0, count)
+    since = time.monotonic()
     check("the LED can be lit", board.set(IDENTIFY, "B", 1) == OK and board.get(IDENTIFY, "B") == 1)
-    count = events(3)
-    check("and blinks twice a second, by which the button is pressed", 4 <= count <= 8, count)
-    check("and put out", board.set(IDENTIFY, "B", 0) == OK)
-    events(0.2)
+    count = events(4)
+    check("and stays so, by which the button is pressed once", count == 1 and board.get(IDENTIFY, "B") == 1, count)
+    check("for 5 s", soon(lambda: not board.get(IDENTIFY, "B"), 3) and 4.7 < time.monotonic() - since < 6,
+          time.monotonic() - since)
     count = events(1.5)
-    check("for good", count == 0, count)
+    check("and is then out for good", count == 0 and not board.get(IDENTIFY, "B"), count)
+    check("it can be lit again", board.set(IDENTIFY, "B", 1) == OK and events(0.5) == 1)
+    check("and put out sooner", board.set(IDENTIFY, "B", 0) == OK and events(1) == 0 and not board.get(IDENTIFY, "B"))
+
+
+def try_press(board):
+    """That the button is pressed, Milan's controllers are told three times, whether they asked to be or not."""
+    listener = avdecc.gptp.listen(board.device.port.name, False)
+    board.set(IDENTIFY, "B", 1)
+    heard, until = [], time.monotonic() + 1
+    while (left := until - time.monotonic()) > 0:
+        if select.select([listener], [], [], left)[0]:
+            frame, _ = avdecc.gptp.receive(listener)
+            if frame and frame[12:15] == bytes.fromhex("22f0fb") and int.from_bytes(frame[36:38]) & 0x7FFF == avdecc.IDENTIFIED:
+                heard.append((frame[:6].hex(), frame[26:34].hex(), frame[34:36], frame[38:42].hex()))
+    check("AVDECC is told of the button three times", len(heard) == 3 and len(set(heard)) == 1
+          and heard[0][:2] == ("91e0f0010001", "90e0f0fffe010001") and heard[0][3] == "001a0000", heard)
+    board.set(IDENTIFY, "B", 0)
 
 
 def connect_aes67(devices):
@@ -188,6 +206,8 @@ def main(folder):
         try_gain(board)
         try_mute(board)
         try_identify(board)
+        if not is_aes67:
+            try_press(board)
         (connect_aes67 if is_aes67 else connect_milan)(devices)
         try_sound(boards)
         disconnect(devices, is_aes67)

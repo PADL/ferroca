@@ -65,12 +65,15 @@ static void run(void *a, void *b, void *c)
 
 		k_mutex_lock(&lock, K_FOREVER);
 		struct sound_time now;
-		const uint64_t time = read_clocks(&now.ticks);
+		const bool is_due = uptime != last;
+		const uint64_t time = is_due ? read_clocks(&now.ticks) : clock_now();
 
 		streams_tick(time, uptime, atomic_get(&is_certain));
-		now.index = streams_position(time, &now.fraction, &now.next);
+		if (is_due) {
+			now.index = streams_position(time, &now.fraction, &now.next);
+		}
 		k_mutex_unlock(&lock);
-		if (uptime != last) {
+		if (is_due) {
 			last = uptime;
 			player_tick(&now);
 		}
@@ -113,9 +116,7 @@ void audio_follow(void)
 {
 	uint16_t sources[STREAM_CHANNELS];
 
-	for (uint16_t i = 0; i < STREAM_CHANNELS; i++) {
-		sources[i] = avb_get_source(i);
-	}
+	avb_get_sources(sources);
 	atomic_set(&is_certain, avb_get_time().is_synchronized);
 	k_mutex_lock(&lock, K_FOREVER);
 	streams_use_clock((enum stream_clock)avb_get_clock_source());
@@ -126,13 +127,15 @@ void audio_follow(void)
 		const struct avb_stream output = avb_get_output(i);
 		const bool is_coming = input.started && input.progress == AVB_RESERVED;
 		const bool is_wanted = avb_is_output_wanted(i);
+		/* asked for before the audio thread is kept waiting */
+		const uint32_t input_rate = avb_get_stream_rate(false, i);
+		const uint32_t output_rate = avb_get_stream_rate(true, i);
+		const uint16_t channels = avb_get_stream_channels(false, i);
 
 		k_mutex_lock(&lock, K_FOREVER);
 		outputs[i] = output;
-		streams_set_offset(i, output.offset);
-		streams_listen(i, is_coming ? input.stream.id : 0, avb_get_stream_rate(false, i),
-			       avb_get_stream_channels(false, i));
-		streams_talk(i, is_wanted ? output.id : 0, avb_get_stream_rate(true, i));
+		streams_listen(i, is_coming ? input.stream.id : 0, input_rate, channels);
+		streams_talk(i, is_wanted ? output.id : 0, output_rate, output.offset);
 		k_mutex_unlock(&lock);
 	}
 }

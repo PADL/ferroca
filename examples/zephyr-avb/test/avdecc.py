@@ -18,7 +18,9 @@ from two_devices import INVALID_REQUEST, OK, OUT_OF_RANGE, RUNNING, check, soon
 AVTP, ADP, AECP = 0x22F0, 0xFA, 0xFB
 AVB_INTERFACE, AUDIO_UNIT, STREAM_INPUT, STREAM_OUTPUT, CLOCK_DOMAIN = 9, 2, 5, 6, 0x24
 ENTITY, CONFIGURATION, CLOCK_SOURCE, LOCALE, STRINGS = 0, 1, 0xA, 0xC, 0xD
-PORT_INPUT, PORT_OUTPUT, CLUSTER, MAP = 0xE, 0xF, 0x14, 0x17
+PORT_INPUT, PORT_OUTPUT, CLUSTER, MAP, CONTROL = 0xE, 0xF, 0x14, 0x17, 0x1A
+SET_CONTROL, GET_CONTROL, IDENTIFIED = 0x18, 0x19, 0x26
+IDENTIFY = 8209  # OCA's
 LOCK, READ_DESCRIPTOR, SET_FORMAT, GET_FORMAT, GET_STREAM_INFO = 1, 4, 8, 9, 0xF
 SET_RATE, GET_RATE, SET_CLOCK_SOURCE, GET_CLOCK_SOURCE = 0x14, 0x15, 0x16, 0x17
 START, STOP, REGISTER, GET_AVB_INFO, GET_AS_PATH, GET_COUNTERS = 0x22, 0x23, 0x24, 0x27, 0x28, 0x29
@@ -33,6 +35,7 @@ OCA_LOCKED = 3
 CONNECTED, STREAMING_WAIT, ID_VALID = 0x04000000, 8, 0x40000000
 BY_GPTP, BY_INPUT, BY_SOUND = 0, 1, 2
 CHANNELS = 1, 2, 4, 6, 8  # that an input takes
+CROSSED = [(SOUND, 1, 0, 0), (SOUND, 0, 1, 0)]
 IN_ORDER = [(SOUND, 0, 0, 0), (SOUND, 1, 1, 0)]  # each a stream, its channel, a cluster and its channel
 FORMATS = {48000: 0x0205022000806000, 96000: 0x020702200080C000}
 CLOCK_FORMAT = 0x041060010000BB80
@@ -66,27 +69,35 @@ class Controller:
                 return status >> 11, command, sequence, frame[38:26 + (status & 0x7FF)]
         return None
 
-    def ask(self, command, data=b""):
-        """Returns the status and what else is returned."""
+    def catch_up(self):
+        """Notes what has come meanwhile, or there may be no room for an answer."""
+        while answer := self.receive(0):
+            self.note(answer)
+
+    def exchange(self, kind, key, body):
+        """Sends an AECP message, and returns the status and what else is returned."""
+        self.catch_up()
         self.sequence += 1
         self.socket.send(self.device.device_mac + self.mac + struct.pack(
-            ">HBBHQQHH", AVTP, AECP, 0, 12 + len(data), self.device.entity, self.entity, self.sequence, command) + data)
+            ">HBBHQQH", AVTP, AECP, kind, 10 + len(body), self.device.entity, self.entity, self.sequence) + body)
         while answer := self.receive(1):
-            if answer[1:3] == (command, self.sequence):
+            if answer[1:3] == (key, self.sequence):
                 return answer[0], answer[3]
             self.note(answer)
         return None, b""
 
+    def ask(self, command, data=b""):
+        return self.exchange(0, command, struct.pack(">H", command) + data)
+
     def ask_milan(self, command, data):
         """The same, of one of Milan's own commands."""
-        self.sequence += 1
-        self.socket.send(self.device.device_mac + self.mac + struct.pack(
-            ">HBBHQQH6sH", AVTP, AECP, 6, 18 + len(data), self.device.entity, self.entity, self.sequence, MILAN, command) + data)
-        while answer := self.receive(1):
-            if answer[1:3] == ((MILAN, command), self.sequence):
-                return answer[0], answer[3]
-            self.note(answer)
-        return None, b""
+        return self.exchange(6, (MILAN, command), MILAN + struct.pack(">H", command) + data)
+
+    def lock(self):
+        return self.ask(LOCK, struct.pack(">IQHH", 0, 0, ENTITY, 0))[0]
+
+    def unlock(self):
+        return self.ask(LOCK, struct.pack(">IQHH", 1, 0, ENTITY, 0))[0]
 
     def input_info(self, index):
         """The talker that an input is bound to, which of its outputs, and how that is going."""
@@ -199,7 +210,7 @@ def read_model(avdecc, device):
     count, at = struct.unpack_from(">HH", configuration, 70)
     counts = dict(struct.iter_unpack(">HH", configuration[at:at + 4 * count]))
     check("it has streams each way, an audio unit and a clock", counts == {
-        AUDIO_UNIT: 1, STREAM_INPUT: 2, STREAM_OUTPUT: 2, AVB_INTERFACE: 1, CLOCK_SOURCE: 3, LOCALE: 1, CLOCK_DOMAIN: 1}, counts)
+        AUDIO_UNIT: 1, STREAM_INPUT: 2, STREAM_OUTPUT: 2, AVB_INTERFACE: 1, CLOCK_SOURCE: 3, LOCALE: 1, CLOCK_DOMAIN: 1, CONTROL: 1}, counts)
     for kind, count in (counts | {PORT_INPUT: 1, PORT_OUTPUT: 1, CLUSTER: 4, STRINGS: 1}).items():
         read = [avdecc.read(kind, index) for index in range(count)]
         check(f"those of kind {kind} can be read", all(
@@ -224,7 +235,10 @@ def read_model(avdecc, device):
             check(f"stream {index} of kind {kind} has the formats that it should", (format, formats) == (first, expected),
                   [hex(format) for format in formats])
             check("and is made by the clock domain's clock", struct.unpack_from(">H", stream, 70) == (0,))
-    check("there is no more", avdecc.read(0x1A, 0) is None)
+    control = avdecc.read(CONTROL, 0)
+    check("a control has it identify itself, for 5 s", struct.unpack_from(">HQIHH", control, 80) == (
+        1, 0x90E0F00000000001, 5000000, 104, 1) and control[104:109] == bytes((0, 255, 255, 0, 0)), control[80:])
+    check("there is no more", avdecc.read(0x1B, 0) is None)
 
 
 def try_rates(avdecc, device):
@@ -291,7 +305,6 @@ def try_rates(avdecc, device):
 def try_mappings(avdecc, device):
     """Which of the input's channels each that is played is. What is heard is for streams.py to check."""
     left, right = IN_ORDER
-    crossed = [(SOUND, 1, 0, 0), (SOUND, 0, 1, 0)]
     check("the input's channels are mapped in order", avdecc.is_mapped(left, right), avdecc.mappings())
     check("which OCA sees", device.channel_map() == [(1, 1), (2, 2)], device.channel_map())
     status = avdecc.mappings(which=1)[0]
@@ -310,7 +323,7 @@ def try_mappings(avdecc, device):
         # with one that could be
         status = avdecc.map(left, mapping)
         check(f"{what} cannot be mapped", status == BAD_ARGUMENTS and avdecc.is_mapped(left, right), status)
-    check("nor can what is not mapped be removed, or what is with it", avdecc.unmap(left, crossed[0]) == BAD_ARGUMENTS
+    check("nor can what is not mapped be removed, or what is with it", avdecc.unmap(left, CROSSED[0]) == BAD_ARGUMENTS
           and avdecc.is_mapped(left, right), avdecc.mappings())
     check("no other controller is told of what is refused, or not new", not another.is_told(ADD_MAPPINGS, b"", 0.5)
           and not another.is_told(REMOVE_MAPPINGS, b"", 0), another.told)
@@ -320,17 +333,16 @@ def try_mappings(avdecc, device):
     check("and OCA", soon(lambda: device.channel_map() == [(1, 1)]), device.channel_map())
     check("and the other", avdecc.unmap(left) == 0 and avdecc.is_mapped(), avdecc.mappings())
     device.controller.wait_told(4097, lambda reader: False, 0.2)
-    check("they can be crossed", avdecc.map(*crossed) == 0 and avdecc.is_mapped(*crossed), avdecc.mappings())
-    check("which another controller is told", another.is_told(ADD_MAPPINGS, port_mappings(crossed)), another.told)
+    check("they can be crossed", avdecc.map(*CROSSED) == 0 and avdecc.is_mapped(*CROSSED), avdecc.mappings())
+    check("which another controller is told", another.is_told(ADD_MAPPINGS, port_mappings(CROSSED)), another.told)
     check("and OCA", device.controller.wait_told(4097, lambda reader: reader.take("HH") == (3, 10), 3)
           and device.channel_map() == [(2, 1), (1, 2)], device.channel_map())
-    check("one channel can be both", avdecc.unmap(crossed[1]) == 0 and avdecc.map(right) == 0
-          and avdecc.is_mapped(crossed[0], right), avdecc.mappings())
+    check("one channel can be both", avdecc.unmap(CROSSED[1]) == 0 and avdecc.map(right) == 0
+          and avdecc.is_mapped(CROSSED[0], right), avdecc.mappings())
     check("the one that asks is told only that it is so", not avdecc.is_told(ADD_MAPPINGS, b"", 0.5), avdecc.told)
-    lock = struct.pack(">IQHH", 0, 0, ENTITY, 0)
-    check("what another has locked cannot be mapped", another.ask(LOCK, lock)[0] == 0 and avdecc.unmap(right) == IS_LOCKED
-          and another.ask(LOCK, struct.pack(">I", 1) + lock[4:])[0] == 0)
-    check("they can be put back", avdecc.unmap(crossed[0]) == 0 and avdecc.map(left) == 0 and avdecc.is_mapped(left, right))
+    check("what another has locked cannot be mapped", another.lock() == 0 and avdecc.unmap(right) == IS_LOCKED
+          and another.unlock() == 0)
+    check("they can be put back", avdecc.unmap(CROSSED[0]) == 0 and avdecc.map(left) == 0 and avdecc.is_mapped(left, right))
 
 
 def try_streams(avdecc, device, other):
@@ -395,19 +407,68 @@ def try_offset(avdecc, device, other):
 def try_lock(avdecc, device, other):
     """What one controller has locked, others cannot change."""
     another = Controller(device, 0x98)
-    lock = struct.pack(">IQHH", 0, 0, ENTITY, 0)
-    check("AVDECC can lock it", avdecc.ask(LOCK, lock)[0] == 0)
+    check("AVDECC can lock it", avdecc.lock() == 0)
     status = another.set_rate(96000)
     check("then another controller cannot change it", status == (IS_LOCKED, 48000), status)
     statuses = device.set_rate(96000), device.set_mode(1, 96000), device.try_to_bind(SOUND, other)
     check("nor can OCA", statuses == (OCA_LOCKED,) * 3, statuses)
     check("but the one that locked it can", avdecc.set_rate(96000)[0] == 0 and avdecc.set_rate(48000)[0] == 0)
-    check("until it is unlocked", avdecc.ask(LOCK, struct.pack(">I", 1) + lock[4:])[0] == 0
+    check("until it is unlocked", avdecc.unlock() == 0
           and device.set_rate(96000) == OK and another.set_rate(48000)[0] == 0)
 
 
+def try_identify(avdecc, device):
+    """Whoever has it identify itself, everybody sees that, and that it stops after 5 s."""
+    control = struct.pack(">HH", CONTROL, 0)
+    on, off = control + b"\xff", control + b"\0"
+
+    def by_oca():
+        return device.controller.call(IDENTIFY, (4, 1), 0)[1].take("B")
+
+    def set_by_oca(value):
+        return device.controller.call(IDENTIFY, (4, 2), 1, bytes([value]))[0]
+
+    def by_avdecc():
+        return avdecc.ask(GET_CONTROL, control)
+
+    def stops(since):
+        while by_oca() and time.monotonic() < since + 8:
+            if answer := avdecc.receive(0.05):  # or it would have no room for the one that matters
+                avdecc.note(answer)
+        took = time.monotonic() - since
+        return soon(lambda: by_avdecc() == (0, off), 1) and 4.7 < took < 5.7
+
+    check("it does not identify itself", (by_oca(), by_avdecc()) == (0, (0, off)), by_avdecc())
+    avdecc.told.clear()
+    since = time.monotonic()
+    check("AVDECC can have it do so", avdecc.ask(SET_CONTROL, on) == (0, on) and by_avdecc() == (0, on))
+    check("which OCA sees", soon(by_oca, 1))
+    check("and stops after 5 s", stops(since), time.monotonic() - since)
+    check("which AVDECC is told", avdecc.is_told(SET_CONTROL, off, 1) and by_avdecc() == (0, off), avdecc.told)
+    avdecc.told.clear()
+    since = time.monotonic()
+    check("OCA can too", set_by_oca(1) == OK)
+    check("which AVDECC is told of", avdecc.is_told(SET_CONTROL, on, 1) and by_avdecc() == (0, on), avdecc.told)
+    check("and that also stops", stops(since) and avdecc.is_told(SET_CONTROL, off, 1), time.monotonic() - since)
+    avdecc.ask(SET_CONTROL, on)
+    time.sleep(2)
+    since = time.monotonic()
+    check("if OCA asks again meanwhile, that is for another 5 s", set_by_oca(1) == OK and stops(since),
+          time.monotonic() - since)
+    avdecc.ask(SET_CONTROL, on)
+    check("AVDECC can stop it sooner", soon(by_oca, 1) and avdecc.ask(SET_CONTROL, off)[0] == 0 and soon(lambda: not by_oca(), 1))
+    check("and so can OCA", set_by_oca(1) == OK and soon(lambda: by_avdecc() == (0, on), 1)
+          and set_by_oca(0) == OK and soon(lambda: by_avdecc() == (0, off), 1), by_avdecc())
+    avdecc.lock()
+    check("but OCA cannot have it do so while it is locked", set_by_oca(1) == OCA_LOCKED and not by_oca())
+    since = time.monotonic()
+    check("though the one that locked it can", avdecc.ask(SET_CONTROL, on)[0] == 0 and soon(by_oca, 1))
+    check("and that stops, locked or not", stops(since) and soon(lambda: by_avdecc() == (0, off), 1), by_avdecc())
+    avdecc.unlock()
+
+
 def try_names(avdecc):
-    names = ((ENTITY, 0, 0), "Stage"), ((ENTITY, 0, 1), "Theatre"), ((STREAM_INPUT, SOUND, 0), "Desk"), ((CLUSTER, 1, 0), "Right")
+    names = ((ENTITY, 0, 0), "Stage"), ((ENTITY, 0, 1), "Theatre"), ((STREAM_INPUT, SOUND, 0), "Desk"), ((CLUSTER, 1, 0), "Right"), ((CONTROL, 0, 0), "Find")
     for (kind, index, which), name in names:
         check(f"what is called {name!r} can be", avdecc.set_name(kind, index, name, which) == 0
               and avdecc.name(kind, index, which) == name, avdecc.name(kind, index, which))
@@ -434,8 +495,7 @@ def try_restarts(avdecc, device, other):
     status = avdecc.bind(2, other)
     check("one that there is not cannot be bound", status == NO_SUCH_DESCRIPTOR, status)
     check("another is, and is stopped", avdecc.bind(CLOCK, other) == 0 and avdecc.ask(STOP, struct.pack(">HH", STREAM_INPUT, CLOCK))[0] == 0)
-    swapped = [(SOUND, 1, 0, 0), (SOUND, 0, 1, 0)]
-    check("its channels are swapped", avdecc.unmap(*IN_ORDER) == 0 and avdecc.map(*swapped) == 0)
+    check("its channels are swapped", avdecc.unmap(*IN_ORDER) == 0 and avdecc.map(*CROSSED) == 0)
     check("other things are set", [
         avdecc.set_clock_source(BY_GPTP), avdecc.set_format(STREAM_OUTPUT, SOUND, FORMATS[96000])[0],
         avdecc.ask(SET_TRANSIT, output + struct.pack(">Q", 1500000))[0], avdecc.ask_milan(SET_SYSTEM, system)[0]] == [0] * 4)
@@ -443,11 +503,12 @@ def try_restarts(avdecc, device, other):
     device.restart()
     check("it answers when it has started again", soon(lambda: avdecc.rate() == 48000, 5))
     check("and has its names", (text(avdecc.read(ENTITY, 0), 48), text(avdecc.read(ENTITY, 0), 180),
-                                avdecc.name(STREAM_INPUT, SOUND), avdecc.name(CLUSTER, 1), avdecc.name(STREAM_OUTPUT, SOUND)) ==
-          ("Stage", "Theatre", "Desk", "Right", "Output"), avdecc.read(ENTITY, 0))
+                                avdecc.name(STREAM_INPUT, SOUND), avdecc.name(CLUSTER, 1), avdecc.name(CONTROL, 0),
+                                avdecc.name(STREAM_OUTPUT, SOUND)) ==
+          ("Stage", "Theatre", "Desk", "Right", "Find", "Output"), avdecc.read(ENTITY, 0))
     check("the output's format", avdecc.format(STREAM_OUTPUT, SOUND) == FORMATS[96000] and device.modes() == (48000, 96000), device.modes())
     check("how long after its samples are made they are played", avdecc.ask(GET_TRANSIT, output)[1][4:] == struct.pack(">Q", 1500000))
-    check("which channels are played", avdecc.is_mapped(*swapped) and device.channel_map() == [(2, 1), (1, 2)], avdecc.mappings())
+    check("which channels are played", avdecc.is_mapped(*CROSSED) and device.channel_map() == [(2, 1), (1, 2)], avdecc.mappings())
     check("its clock's source", avdecc.ask(GET_CLOCK_SOURCE, struct.pack(">HH", CLOCK_DOMAIN, 0))[1][4:6] == bytes(2))
     check("and what system it is of", avdecc.ask_milan(GET_SYSTEM, bytes(2)) == (0, system), avdecc.ask_milan(GET_SYSTEM, bytes(2)))
     check("the input is bound as it was", avdecc.input_info(SOUND)[:2] == bound[:2], avdecc.input_info(SOUND))
@@ -459,7 +520,7 @@ def try_restarts(avdecc, device, other):
                                   for index in (SOUND, CLOCK)] == [0, 0])
     wide, last = sound_format(96000, 8), (SOUND, 7, 1, 0)
     check("and the input have more channels, the last of them played", avdecc.set_format(
-        STREAM_INPUT, SOUND, sound_format(48000, 8))[0] == 0 and avdecc.unmap(*swapped) == 0 and avdecc.map(last) == 0)
+        STREAM_INPUT, SOUND, sound_format(48000, 8))[0] == 0 and avdecc.unmap(*CROSSED) == 0 and avdecc.map(last) == 0)
     check("and another rate, with the clock", avdecc.set_rate(96000)[0] == 0 and avdecc.format(STREAM_INPUT, SOUND) == wide)
     device.restart()
     check("which they have when it has started again", soon(lambda: avdecc.rate() == 96000, 5)
@@ -517,6 +578,7 @@ def main(folder):
         try_lock(avdecc, one, two)
         check("the clock can go by gPTP, the sound that comes, or the clock input, as it does at first", [
             avdecc.set_clock_source(source) for source in (BY_INPUT, BY_GPTP, BY_SOUND, 3, BY_INPUT)] == [0, 0, 0, BAD_ARGUMENTS, 0])
+        try_identify(avdecc, one)
         try_names(avdecc)
         check("the clock is as it began", avdecc.set_rate(48000)[0] == 0)
         try_restarts(avdecc, one, two)

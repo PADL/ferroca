@@ -88,10 +88,14 @@ unsafe extern "C" {
     fn avb_set_started(input: u16, started: bool) -> u8;
     fn avb_set_rate(rate: u32, now: i64) -> u8;
     fn avb_set_stream_rate(is_output: bool, index: u16, rate: u32, now: i64) -> u8;
+    fn avb_get_lock() -> u8;
+    fn avb_take_identify(is_active: *mut bool) -> bool;
+    fn avb_set_identifying(is_active: bool, now: i64);
+    fn avb_report_press(now: i64);
     fn avb_get_rate() -> u32;
     fn avb_get_stream_rate(is_output: bool, index: u16) -> u32;
     fn avb_get_stream_channels(is_output: bool, index: u16) -> u16;
-    fn avb_get_source(channel: u16) -> u16;
+    fn avb_get_sources(sources: *mut u16);
     fn avb_get_clock_source() -> u16;
     fn avb_get_input(input: u16) -> Input;
     fn avb_get_output(output: u16) -> Stream;
@@ -216,6 +220,28 @@ impl Avb {
         check(status, Refused::Change)
     }
 
+    /// Whether OCA's controllers may change anything, or an AVDECC controller has it to itself.
+    pub fn check_lock(&self) -> Result<(), Refused> {
+        check(unsafe { avb_get_lock() }, Refused::Change)
+    }
+
+    /// Whether the device is to identify itself, or stop, if an AVDECC controller has asked for either
+    /// since the last time.
+    pub fn take_identify(&self) -> Option<bool> {
+        let mut is_active = false;
+        unsafe { avb_take_identify(&mut is_active) }.then_some(is_active)
+    }
+
+    /// Tells AVDECC controllers whether it does, if they do not know.
+    pub fn set_identifying(&self, is_active: bool) {
+        unsafe { avb_set_identifying(is_active, now(self.reactor)) }
+    }
+
+    /// Tells AVDECC controllers that somebody at the device wants it found.
+    pub fn report_press(&self) {
+        unsafe { avb_report_press(now(self.reactor)) }
+    }
+
     /// Has the device's own clock have another of the [`RATES`].
     pub fn set_rate(&self, rate: f32) -> Result<(), Refused> {
         let status = unsafe { avb_set_rate(rate as u32, now(self.reactor)) };
@@ -250,10 +276,11 @@ impl Avb {
     /// Which of the stream's channels, from zero, each that is played is, unless that is silent. An
     /// AVDECC controller chooses.
     pub fn sources(&self) -> impl Iterator<Item = Option<u16>> {
-        (0..CHANNELS).map(|channel| {
-            let source = unsafe { avb_get_source(channel) };
-            (source != NO_CHANNEL).then_some(source)
-        })
+        let mut sources = [NO_CHANNEL; CHANNELS as usize];
+        unsafe { avb_get_sources(sources.as_mut_ptr()) };
+        sources
+            .into_iter()
+            .map(|source| (source != NO_CHANNEL).then_some(source))
     }
 
     /// What the clock goes by, which an AVDECC controller chooses. A stream's is gPTP's while its input

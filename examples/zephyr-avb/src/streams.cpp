@@ -100,9 +100,6 @@ class Streams
               SAMPLE_SIZE}
     {
         sources_.fill(STREAM_NO_CHANNEL);
-        for (auto& output : outputs_) {
-            output.offset = offset;
-        }
         set_rate(STREAM_FIRST_RATE);
     }
 
@@ -152,14 +149,13 @@ class Streams
         return media_clock_position(&clock_, now, &fraction);
     }
 
-    void talk(stream_kind const kind, uint64_t const id, uint32_t const rate)
+    void talk(stream_kind const kind, uint64_t const id, uint32_t const rate, uint32_t const offset)
     {
         outputs_[kind].id = id;
         outputs_[kind].rate = rate;
+        outputs_[kind].offset = offset;
         run_output(kind);
     }
-
-    void set_offset(stream_kind const kind, uint32_t const offset) { outputs_[kind].offset = offset; }
 
     void receive(std::span<uint8_t const> const frame, size_t const whole, uint64_t const now)
     {
@@ -236,14 +232,8 @@ class Streams
     /// Which input the clock is to come from, if any.
     [[nodiscard]] auto clock_input() const -> std::optional<stream_kind>
     {
-        switch (source_) {
-            case STREAM_CLOCK_CRF:
-                return STREAM_CLOCK;
-            case STREAM_CLOCK_SOUND:
-                return STREAM_AUDIO;
-            default:
-                return std::nullopt;
-        }
+        auto const input = stream_clock_input(source_);
+        return input == STREAM_KINDS ? std::nullopt : std::optional{input};
     }
 
     /// Goes back to gPTP's own clock, if it is a stream's that samples are counted by.
@@ -416,11 +406,6 @@ void streams_start(uint32_t const offset, uint32_t const lead, uint32_t const pl
     streams.emplace(offset, lead, play_lead, is_tone);
 }
 
-void streams_set_offset(stream_kind const kind, uint32_t const offset)
-{
-    streams->set_offset(kind, offset);
-}
-
 void streams_set_rate(uint32_t const rate)
 {
     streams->set_rate(rate);
@@ -446,9 +431,9 @@ uint64_t streams_position(uint64_t const now, double* const fraction, uint64_t* 
     return streams->position(now, *fraction, *next);
 }
 
-void streams_talk(stream_kind const kind, uint64_t const id, uint32_t const rate)
+void streams_talk(stream_kind const kind, uint64_t const id, uint32_t const rate, uint32_t const offset)
 {
-    streams->talk(kind, id, rate);
+    streams->talk(kind, id, rate, offset);
 }
 
 void streams_receive(uint8_t const* const avtp, size_t const len, size_t const whole, uint64_t const now)

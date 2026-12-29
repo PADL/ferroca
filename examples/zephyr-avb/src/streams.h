@@ -31,6 +31,12 @@ enum stream_clock {
 	STREAM_CLOCKS,
 };
 
+/* The input whose stream a clock is, or STREAM_KINDS if it is gPTP's. */
+static inline enum stream_kind stream_clock_input(enum stream_clock clock)
+{
+	return clock == STREAM_CLOCK_CRF ? STREAM_CLOCK : clock == STREAM_CLOCK_SOUND ? STREAM_AUDIO : STREAM_KINDS;
+}
+
 #define STREAM_FIRST_RATE 48000
 #define STREAM_MOST_RATE  96000
 
@@ -69,13 +75,10 @@ struct stream_state {
 	uint64_t frames;
 };
 
-/* Samples are to be played `offset` after they are made. What is sent is 1 kHz, or samples that say
+/* There is room for samples to be played `offset` after they are made. What is sent is 1 kHz, or samples that say
  * which they are. Frames are made `lead` before they are to go, for the hardware to keep until then, or
  * if that is zero, when they are to. What is played is given to the player `play_lead` before it is due. */
 void streams_start(uint32_t offset, uint32_t lead, uint32_t play_lead, bool is_tone);
-
-/* Has the samples of an output be played this long after they are made, instead of streams_start()'s. */
-void streams_set_offset(enum stream_kind kind, uint32_t offset);
 
 /* Has the clock count this many samples in a second, STREAM_FIRST_RATE or STREAM_MOST_RATE, which is
  * what is played. Sound that comes at another rate is let go by, and an output that has another is not
@@ -95,8 +98,9 @@ void streams_use_clock(enum stream_clock clock);
 /* Which sample it is at a time, by that clock, how much of it has gone by, and which is the next that the
  * player is to be given. */
 uint64_t streams_position(uint64_t now, double *fraction, uint64_t *next);
-/* Has an output be sent, with an ID, or not if that is zero. */
-void streams_talk(enum stream_kind kind, uint64_t id, uint32_t rate);
+/* Has an output be sent, with an ID, or not if that is zero, whose samples are to be played `offset` after
+ * they are made. */
+void streams_talk(enum stream_kind kind, uint64_t id, uint32_t rate, uint32_t offset);
 
 /* Takes what one frame had in it. `len` may be less than there was, which is `whole`, but only if
  * that is more than any of these streams has. */

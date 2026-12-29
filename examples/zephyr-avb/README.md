@@ -150,7 +150,6 @@ soon stops when a stream comes, and has no sound.
 ## What it is not
 
 - It follows a gPTP grandmaster and cannot be one, so two of them on their own have no common time.
-- AVDECC controllers cannot have it identify itself.
 - The output's address is made from the MAC address, where MAAP should find a free one.
 - The output is always declared, where Milan waits for a listener to ask.
 - A talker that goes silent is noticed when the bridge withdraws it. With no bridge between

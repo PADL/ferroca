@@ -4,6 +4,8 @@
 #include "streams.h"
 
 #include "statusbar/atdecc/atdecc_adp.hpp"
+#include "statusbar/atdecc/atdecc_aem_control_types.hpp"
+#include "statusbar/atdecc/atdecc_aem_control_values.hpp"
 #include "statusbar/avtp/avtp_aaf.hpp"
 #include "statusbar/avtp/avtp_stream_format.hpp"
 #include "statusbar/buffer/span_utils.hpp"
@@ -29,7 +31,7 @@ using ieee::Eui64;
 /// Which model this is, so that controllers can keep what they have read of one for the next. It
 /// begins with PADL's code, so a device of your own needs another, as does any change to what is
 /// here.
-constexpr uint64_t MODEL = 0x0ae9'1bfe'0000'0304;
+constexpr uint64_t MODEL = 0x0ae9'1bfe'0000'0305;
 constexpr uint16_t CHANNELS = STREAM_CHANNELS;
 /// Those of a stream that an input has to be able to take, by Milan v1.3 Section 6.5.
 constexpr std::array<uint16_t, 5> INPUT_CHANNELS{1, 2, 4, 6, STREAM_MOST_CHANNELS};
@@ -140,6 +142,26 @@ class Model
         add(source);
     }
 
+    /// What has the entity identify itself, as Milan v1.3 Section 5.3.12 has it: 255 while it does, or else 0.
+    void add_identify()
+    {
+        LinearValueEntry<uint8_t> value{};
+        value.set_maximum(255);
+        value.set_step(255);
+        value.localized_string = NO_TEXT;
+        DescriptorControl control{};
+        control.descriptor_index = MODEL_IDENTIFY;
+        control.object_name.assign("Identify");
+        control.localized_description = NO_TEXT;
+        control.control_value_type = CONTROL_LINEAR_UINT8;
+        control.control_type = CONTROL_TYPE_IDENTIFY;
+        control.reset_time = MODEL_IDENTIFYING_US;
+        control.number_of_values = 1;
+        control.signal_source = {.signal_type = DESCRIPTOR_INVALID, .signal_index = 0, .signal_output = 0};
+        span_store(control.value_details_bytes_mutable(), value);
+        writer_.add(0, DESCRIPTOR_CONTROL, MODEL_IDENTIFY, wire_span(control).first(control.wire_size()));
+    }
+
     [[nodiscard]] auto write() const -> std::vector<uint8_t> { return writer_.write(); }
 
   private:
@@ -155,6 +177,7 @@ auto describe_entity(Eui48 const& mac, std::string_view const name) -> Descripto
     entity.entity_model_id = to_eui64(MODEL);
     entity.entity_capabilities = entity_capabilities::AEM_SUPPORTED | entity_capabilities::VENDOR_UNIQUE_SUPPORTED |
         entity_capabilities::CLASS_A_SUPPORTED | entity_capabilities::AEM_INTERFACE_INDEX_VALID |
+        entity_capabilities::AEM_IDENTIFY_CONTROL_INDEX_VALID |
         (IS_ENABLED(CONFIG_PTP_CLOCK) ? entity_capabilities::GPTP_SUPPORTED : 0U);
     entity.talker_stream_sources = STREAM_KINDS;
     entity.talker_capabilities =
@@ -190,6 +213,7 @@ auto make_model(DescriptorEntity const& entity, Eui48 const& mac) -> std::vector
              {DESCRIPTOR_CLOCK_SOURCE, STREAM_CLOCKS},
              {DESCRIPTOR_LOCALE, 1},
              {DESCRIPTOR_CLOCK_DOMAIN, 1},
+             {DESCRIPTOR_CONTROL, 1},
          })) {
         (void)configuration.push_descriptor_count({.descriptor_type = type, .count = count});
     }
@@ -241,6 +265,7 @@ auto make_model(DescriptorEntity const& entity, Eui48 const& mac) -> std::vector
         (void)domain.push_clock_source(source);
     }
     model.add(domain);
+    model.add_identify();
 
     DescriptorLocale locale{};
     locale.locale_identifier.assign("en");

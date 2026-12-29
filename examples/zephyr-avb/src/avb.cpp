@@ -6,6 +6,7 @@
 #include "statusbar/atdecc/atdecc_milan_acmp_sink.hpp"
 #include "statusbar/atdecc/atdecc_milan_acmp_talker.hpp"
 #include "statusbar/atdecc/atdecc_milan_mvu_stream_input.hpp"
+#include "statusbar/avb_entity/avb_entity_entity_counters.hpp"
 #include "statusbar/gptp/gptp_messages.hpp"
 #include "statusbar/gptp/gptp_slave_port.hpp"
 #include "statusbar/gptp/gptp_tlv.hpp"
@@ -68,6 +69,7 @@ constexpr std::array NAMED{
     aem::DESCRIPTOR_ENTITY,       aem::DESCRIPTOR_CONFIGURATION, aem::DESCRIPTOR_AUDIO_UNIT,
     aem::DESCRIPTOR_STREAM_INPUT, aem::DESCRIPTOR_STREAM_OUTPUT, aem::DESCRIPTOR_AVB_INTERFACE,
     aem::DESCRIPTOR_CLOCK_SOURCE, aem::DESCRIPTOR_AUDIO_CLUSTER, aem::DESCRIPTOR_CLOCK_DOMAIN,
+    aem::DESCRIPTOR_CONTROL,
 };
 constexpr uint16_t MOST_NAMED = 2 * STREAM_CHANNELS;
 
@@ -212,11 +214,11 @@ class Entity
         , id_{descriptor.entity_id}
         , random_{static_cast<uint32_t>(id_.to_uint64())}
         , advertiser_{descriptor}
+        , msrp_{srp::msrp::MsrpConfig{}}
+        , mvrp_{srp::mvrp::MvrpConfig{}}
         , descriptors_{make_model(descriptor, mac)}
         , model_{*aem::DescriptorStorage::create(descriptors_)}
         , aem_{model_}
-        , msrp_{srp::msrp::MsrpConfig{}}
-        , mvrp_{srp::mvrp::MvrpConfig{}}
     {
         for (uint16_t i = 0; i < OUTPUTS; ++i) {
             // MAAP would find addresses that nobody else has. These are from the range that it
@@ -263,6 +265,7 @@ class Entity
             inputs_[i].attach(listener_, i);
         }
         advertiser_.use_milan_advertise();
+        advertiser_.set_identify_control_index(MODEL_IDENTIFY);
         advertiser_.set_callbacks({.send_adpdu = [this](AdpDu const& pdu) {
             return send(ieee::protocols::ATDECC_MULTICAST_MAC, ieee::protocols::ETHERTYPE_AVTP,
                         {reinterpret_cast<uint8_t const*>(&pdu), sizeof(pdu)});
@@ -318,7 +321,7 @@ class Entity
 
     void set_link(bool const is_up, TimePoint const now)
     {
-        ++(is_up ? link_ups_ : link_downs_);
+        (void)(is_up ? interface_counters_.link_went_up() : interface_counters_.link_went_down());
         is_up_ = is_up;
         if (is_up) {
             // what was said meanwhile was lost: this does nothing the first time
@@ -381,7 +384,7 @@ class Entity
             input.tick(now);
         }
         aem_.tick(now);
-        follow_media_clock();
+        (void)domain_counters_.follow(has_clock_source());
         tell_controllers();
         if (std::exchange(is_declared_anew_, false) && is_up_) {
             declare(now);
@@ -413,6 +416,30 @@ class Entity
         }
         run_input(input, started);
         return AEM_STATUS_SUCCESS;
+    }
+
+    [[nodiscard]] auto lock_status() const -> uint8_t { return aem_.local_change_refusal().value_or(AEM_STATUS_SUCCESS); }
+
+    auto take_identify() -> std::optional<bool> { return std::exchange(identify_asked_, std::nullopt); }
+
+    void set_identifying(bool const is_active, TimePoint const now)
+    {
+        if ((model_.identify_value() != 0) == is_active) {
+            return;
+        }
+        aem_.set_event_time(now);
+        std::array<uint8_t, aem::AemControlPayloadHeader::LENGTH + 1> command{};
+        aem::AemControlPayloadHeader const header{.descriptor_type = aem::DESCRIPTOR_CONTROL, .descriptor_index = MODEL_IDENTIFY};
+        span_store(command, header);
+        command.back() = is_active ? 255 : 0;
+        (void)aem_.follow_local_descriptor_value(AEM_COMMAND_SET_CONTROL, command);
+        identify_asked_.reset();  // that was this
+    }
+
+    void report_press(TimePoint const now)
+    {
+        aem_.set_event_time(now);
+        (void)aem_.notify_identification();
     }
 
     auto set_rate(uint32_t const rate, TimePoint const now) -> uint8_t
@@ -465,14 +492,8 @@ class Entity
     /// Whether what the clock is to go by is there.
     [[nodiscard]] auto has_clock_source() const -> bool
     {
-        switch (clock_source()) {
-            case STREAM_CLOCK_CRF:
-                return audio_get_input(STREAM_CLOCK).is_running;
-            case STREAM_CLOCK_SOUND:
-                return audio_get_input(STREAM_AUDIO).is_running;
-            default:
-                return time_state().is_synchronized;
-        }
+        auto const input = stream_clock_input(clock_source());
+        return input == STREAM_KINDS ? time_state().is_synchronized : audio_get_input(input).is_running;
     }
 
     [[nodiscard]] auto input(uint16_t const index) const -> avb_input
@@ -564,13 +585,14 @@ class Entity
             [this](uint16_t const index) { return index < OUTPUTS ? std::optional{offsets_[index]} : std::nullopt; },
             [this](uint16_t const index, uint32_t const offset) {
                 offsets_[index] = offset == 0 ? AVB_PRESENTATION_OFFSET : offset;
-                save(KEY_OFFSET + index, offsets_[index]);
                 return AEM_STATUS_SUCCESS;
             });
         aem_.set_get_avb_info([this](uint16_t const index, nanoavb::AvbInfo& info) {
             return index == 0 && (info = avb_info(), true);
         });
 
+        aem_.set_identify_control_index(MODEL_IDENTIFY);
+        aem_.set_identify_changed([this](bool const is_active) { identify_asked_ = is_active; });
         aem_.set_dynamic_audio_maps(&maps_);
         aem_.set_streams_follow_unit_rate(true);
         // audio_follow() has them take effect
@@ -676,12 +698,16 @@ class Entity
     {
         if (command == AEM_COMMAND_SET_STREAM_FORMAT || command == AEM_COMMAND_SET_SAMPLING_RATE) {
             save(KEY_RATE, rate());
-            save(KEY_INPUT_FORMAT + STREAM_AUDIO, format(aem::DESCRIPTOR_STREAM_INPUT, STREAM_AUDIO).to_uint64());
-            save(KEY_OUTPUT_FORMAT + STREAM_AUDIO, format(aem::DESCRIPTOR_STREAM_OUTPUT, STREAM_AUDIO).to_uint64());
+            save(uint16_t{KEY_INPUT_FORMAT} + STREAM_AUDIO, format(aem::DESCRIPTOR_STREAM_INPUT, STREAM_AUDIO).to_uint64());
+            save(uint16_t{KEY_OUTPUT_FORMAT} + STREAM_AUDIO, format(aem::DESCRIPTOR_STREAM_OUTPUT, STREAM_AUDIO).to_uint64());
         } else if (command == AEM_COMMAND_ADD_AUDIO_MAPPINGS || command == AEM_COMMAND_REMOVE_AUDIO_MAPPINGS) {
             save(KEY_SOURCES, sources());
         } else if (command == AEM_COMMAND_SET_CLOCK_SOURCE) {
-            save(KEY_CLOCK_SOURCE, model_.current_clock_source(descriptor(aem::DESCRIPTOR_CLOCK_DOMAIN, 0)).value_or(0));
+            save(KEY_CLOCK_SOURCE, static_cast<uint16_t>(clock_source()));
+        } else if (command == AEM_COMMAND_SET_MAX_TRANSIT_TIME || command == AEM_COMMAND_SET_STREAM_INFO) {
+            for (uint16_t i = 0; i < OUTPUTS; ++i) {
+                save(KEY_OFFSET + i, offsets_[i]);
+            }
         }
     }
 
@@ -767,9 +793,7 @@ class Entity
     /// Has a bound input take its stream, or let it go by.
     void run_input(uint16_t const input, bool const is_started)
     {
-        if (inputs_[input].set_streaming_wait(!is_started)) {
-            save_binding(input);
-        }
+        (void)inputs_[input].set_streaming_wait(!is_started);  // which calls `binding_changed`
     }
 
     /// Does what an AVDECC controller's command would, and tells them.
@@ -803,10 +827,13 @@ class Entity
         if (std::exchange(told_path_, path_) != path_) {
             (void)aem_.notify_as_path_changed(0);
         }
-        if (auto const changes = link_ups_ + link_downs_ + grandmaster_changes_; std::exchange(told_link_, changes) != changes) {
+        auto const& link = interface_counters_;
+        if (auto const changes = link.link_up() + link.link_down() + link.gptp_gm_changed();
+            std::exchange(told_link_, changes) != changes) {
             (void)aem_.notify_counters_changed(aem::DESCRIPTOR_AVB_INTERFACE, 0);
         }
-        if (auto const changes = locks_ + unlocks_; std::exchange(told_locks_, changes) != changes) {
+        if (auto const changes = domain_counters_.locked() + domain_counters_.unlocked();
+            std::exchange(told_locks_, changes) != changes) {
             (void)aem_.notify_counters_changed(aem::DESCRIPTOR_CLOCK_DOMAIN, 0);
         }
         for (uint16_t i = 0; i < INPUTS; ++i) {
@@ -898,14 +925,11 @@ class Entity
             return;  // which only has places for counters of a vendor's own
         }
         if (type == aem::DESCRIPTOR_AVB_INTERFACE) {
-            set(0, link_ups_);
-            set(1, link_downs_);
-            set(5, grandmaster_changes_);
+            interface_counters_.fill(valid, counters);
             return;
         }
         if (type == aem::DESCRIPTOR_CLOCK_DOMAIN) {
-            set(0, locks_);
-            set(1, unlocks_);
+            domain_counters_.fill(valid, counters);
             return;
         }
         auto const state = stream_state_now(type, index);
@@ -1063,7 +1087,7 @@ class Entity
     {
         if (auto const identity = clock_->grandmaster_identity(); identity != grandmaster_) {
             grandmaster_ = identity;
-            ++grandmaster_changes_;
+            interface_counters_.grandmaster_changed();
             path_.clear();
             advertiser_.set_gptp_info(identity, GPTP_DOMAIN);
             advertiser_.notify_entity_changed();
@@ -1080,15 +1104,6 @@ class Entity
         }
         path_ = announced_path(*announce, message.subspan(gptp::AnnounceMessage::LENGTH));
         path_.push_back(id_);
-    }
-
-    /// Counts how often the clock domain has begun and ceased to go by the source that it is to.
-    void follow_media_clock()
-    {
-        bool const is_locked = has_clock_source();
-        if (std::exchange(is_locked_, is_locked) != is_locked) {
-            ++(is_locked ? locks_ : unlocks_);
-        }
     }
 
     /// Declares what the network needs to know to carry the outputs. Milan would have this
@@ -1142,12 +1157,10 @@ class Entity
     std::optional<gptp::GptpSlavePort> clock_{};
     /// The clocks that its time has come by, the last of which is this.
     nanoavb::AsPath path_{};
-    uint32_t link_ups_{0};
-    uint32_t link_downs_{0};
-    uint32_t grandmaster_changes_{0};
-    bool is_locked_{false};  ///< the clock domain, to its source
-    uint32_t locks_{0};
-    uint32_t unlocks_{0};
+    avb_entity::AvbInterfaceCounters interface_counters_{};
+    avb_entity::ClockDomainCounters domain_counters_{};  ///< locked while it goes by the source that it is to
+    /// What an AVDECC controller has asked for since avb_take_identify().
+    std::optional<bool> identify_asked_{};
     /// How long after its samples are made each output's are to be played, in nanoseconds.
     std::array<uint32_t, OUTPUTS> offsets_{AVB_PRESENTATION_OFFSET, AVB_PRESENTATION_OFFSET};
     MilanListenerEnv listener_{};
@@ -1237,6 +1250,28 @@ uint8_t avb_set_stream_rate(bool const is_output, uint16_t const index, uint32_t
     return entity->set_stream_rate(stream_type(is_output), index, rate, time(now));
 }
 
+uint8_t avb_get_lock()
+{
+    return entity->lock_status();
+}
+
+bool avb_take_identify(bool* const is_active)
+{
+    auto const asked = entity->take_identify();
+    *is_active = asked.value_or(false);
+    return asked.has_value();
+}
+
+void avb_set_identifying(bool const is_active, int64_t const now)
+{
+    entity->set_identifying(is_active, time(now));
+}
+
+void avb_report_press(int64_t const now)
+{
+    entity->report_press(time(now));
+}
+
 uint32_t avb_get_rate()
 {
     return entity->rate();
@@ -1252,9 +1287,9 @@ uint16_t avb_get_stream_channels(bool const is_output, uint16_t const index)
     return entity->stream_channels(stream_type(is_output), index);
 }
 
-uint16_t avb_get_source(uint16_t const channel)
+void avb_get_sources(uint16_t sources[STREAM_CHANNELS])
 {
-    return entity->sources()[channel];
+    std::ranges::copy(entity->sources(), sources);
 }
 
 uint16_t avb_get_clock_source()
