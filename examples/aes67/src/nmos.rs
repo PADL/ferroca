@@ -39,8 +39,6 @@ pub struct Nmos {
     node: Node,
     listener: TcpListener,
     registries: Registries,
-    /// Whether there may be other registries than those.
-    is_searching: bool,
 }
 
 impl Nmos {
@@ -63,15 +61,16 @@ impl Nmos {
         Ok(Self {
             listener: TcpListener::bind(config.address).await?,
             node: Node::new(device, endpoints, config, Timestamp::from_system_clock),
-            is_searching: options.registry.is_none(),
             registries: Registries::new(options.registry),
         })
     }
 
     pub async fn run(&self) -> io::Result<()> {
         let clock = TokioClock::default();
+        // one that was given is the only one to use
+        let is_searching = self.registries.is_empty();
         let discover = async {
-            if self.is_searching {
+            if is_searching {
                 let Err(error) = discover_nmos(&self.node, &self.registries, &clock).await;
                 eprintln!("NMOS controllers will not find this by themselves: {error}");
             }

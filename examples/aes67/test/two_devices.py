@@ -11,7 +11,7 @@ shows. The two share this machine's clock, as PTP would have two machines do.
 With RATE=96000 before it, this and the other tests here have the devices begin at that rate.
 """
 
-import array, os, re, signal, socket, struct, subprocess, sys, tempfile, threading, time
+import array, contextlib, os, re, signal, socket, struct, subprocess, sys, tempfile, threading, time
 
 RATE, CHANNELS = int(os.environ.get("RATE", 48000)), 2
 LINK_OFFSET = 20  # ms: generous, as the machine may be busy
@@ -356,24 +356,44 @@ def found_by_mdns():
             return found
 
 
+@contextlib.contextmanager
+def another_namespace():
+    """A network namespace at the end of a cable from this one, given as what runs a command in it."""
+    other = subprocess.Popen(["unshare", "-n", "sleep", "infinity"])
+    try:
+        here = os.readlink("/proc/self/ns/net")
+        while os.readlink(f"/proc/{other.pid}/ns/net") == here:
+            time.sleep(0.01)
+        subprocess.run("ip link add cable1 type veth peer name cable2 netns".split() + [str(other.pid)], check=True)
+        yield ["nsenter", "-n", "-t", str(other.pid)]
+    finally:
+        other.kill()
+
+
+def check_played(device, seconds):
+    """Closes a device, and checks that it has played this many times, for at least so long."""
+    runs = device.close()
+    shape = [(kind, length) for kind, _, length in runs]
+    played = [length / RATE for kind, length in shape if kind == "right"]
+    check(f"device {device.number}: every sample is the right one, in its place", all(
+        kind != "wrong" for kind, _ in shape), shape)
+    check(f"device {device.number}: it played {len(seconds)} times without a break", len(played) == len(seconds) and all(
+        is_for > least * 0.9 for is_for, least in zip(played, seconds)), shape)
+    print("    ", ", ".join(f"{length / RATE:.3f} s {'of audio' if kind == 'right' else kind}" for kind, length in shape))
+
+
 def main(program, run=None, options=()):
     """Has `run`, or what is below, test two of it."""
     run = run or test
-    with tempfile.TemporaryDirectory() as folder:
-        other = subprocess.Popen(["unshare", "-n", "sleep", "infinity"])
+    with tempfile.TemporaryDirectory() as folder, another_namespace() as there:
         devices = []
         try:
-            here = os.readlink("/proc/self/ns/net")
-            while os.readlink(f"/proc/{other.pid}/ns/net") == here:
-                time.sleep(0.01)
-            subprocess.run("ip link add cable1 type veth peer name cable2 netns".split() + [str(other.pid)], check=True)
-            for number, inside in (1, ()), (2, ["nsenter", "-n", "-t", str(other.pid)]):
+            for number, inside in (1, ()), (2, there):
                 devices.append(Device(number, program, folder, inside, options))
             run(*devices)
         finally:
             for device in devices:
                 device.process.kill()  # unless it has ended already
-            other.kill()
     print(f"{failures} failed" if failures else "all passed")
     return failures != 0
 
@@ -484,15 +504,8 @@ def test(one, two):
     check("an output that is not connected has no SDP", two.sdp() == "")
     check("and is not announced", soon(lambda: list(one.sources()) == ["desk"]), one.sources())
 
-    for device, seconds in ((one, (4, 1, 1, 1)), (two, (9,))):
-        runs = device.close()
-        shape = [(kind, length) for kind, _, length in runs]
-        played = [length / RATE for kind, length in shape if kind == "right"]
-        check(f"device {device.number}: every sample is the right one, in its place", all(
-            kind != "wrong" for kind, _ in shape), shape)
-        check(f"device {device.number}: it played {len(seconds)} times without a break", len(played) == len(seconds) and all(
-            is_for > least * 0.9 for is_for, least in zip(played, seconds)), shape)
-        print("    ", ", ".join(f"{length / RATE:.3f} s {'of audio' if kind == 'right' else kind}" for kind, length in shape))
+    check_played(one, (4, 1, 1, 1))
+    check_played(two, (9,))
 
 
 if __name__ == "__main__":

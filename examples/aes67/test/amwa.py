@@ -5,14 +5,17 @@
 
 The device has to have been built with `--features nmos`. The tool is a checkout of
 https://github.com/AMWA-TV/nmos-testing with its requirements installed for the Python that this is
-run with. It fetches the specifications when it is first run, which `python nmos-test.py suite
-IS-04-01 --list-tests` in its directory is enough for.
+run with. It has to have fetched the specifications, as it does when it is run by itself. This has it do
+just that, in its directory:
+
+    python -c 'from nmostesting.NMOSTesting import init_spec_cache as fetch; fetch()'
 
 Every suite has network namespaces of its own, so they run at once, and need neither root nor a
 network.
 """
 
 import json, os, shutil, subprocess, sys, tempfile, time, urllib.request
+from two_devices import another_namespace
 
 # those of nodes, with the versions of the APIs that each is about
 SUITES = {
@@ -44,34 +47,28 @@ def enable_sender():
 
 def run_suite(suite, program, tool, output):
     """In a network namespace that has nothing else in it."""
-    def ip(command, inside=()):
-        subprocess.run([*inside, "ip", *command.split()], check=True)
-    other = subprocess.Popen(["unshare", "-n", "sleep", "infinity"])
-    device = None
-    try:
-        here = os.readlink("/proc/self/ns/net")
-        while os.readlink(f"/proc/{other.pid}/ns/net") == here:
-            time.sleep(0.01)
-        inside = ["nsenter", "-n", "-t", str(other.pid)]
-        ip(f"link add cable1 type veth peer name cable2 netns {other.pid}")
-        for name, address, where in ("cable1", HERE, ()), ("cable2", THERE, inside):
-            ip("link set lo up", where)
-            ip(f"address add {address}/24 dev {name}", where)
-            ip(f"link set {name} up", where)
-            ip(f"route add default via {address}", where)
+    with another_namespace() as inside:
+        for name, address, where in ("cable1", HERE, []), ("cable2", THERE, inside):
+            for command in ("link set lo up", f"address add {address}/24 dev {name}", f"link set {name} up",
+                            f"route add default via {address}"):
+                subprocess.run([*where, "ip", *command.split()], check=True)
         device = subprocess.Popen(inside + [program, "--send-to", GROUP, "cable2"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        with open(f"{tool}/nmostesting/UserConfig.py", "w") as file:
-            file.write(f"from . import Config as CONFIG\nCONFIG.MULTICAST_STREAM_TARGET = '{GROUP}'\n")
-        enable_sender()
-        versions = SUITES[suite]
-        count = len(versions)
-        subprocess.run([sys.executable, "nmos-test.py", "suite", suite.split("/")[0], "--host", *[THERE] * count,
-                        "--port", *["8080"] * count, "--version", *versions, "--output", output],
-                       cwd=tool, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    finally:
-        if device:
+        try:
+            config = f"{tool}/nmostesting/UserConfig.py"
+            if os.path.exists(config):
+                os.remove(config)  # and not write to it, as it is a link to whoever's this is
+            with open(config, "w") as file:
+                file.write(f"from . import Config as CONFIG\nCONFIG.MULTICAST_STREAM_TARGET = '{GROUP}'\n")
+            enable_sender()
+            versions = SUITES[suite]
+            count = len(versions)
+            command = [sys.executable, "nmos-test.py", "suite", suite.split("/")[0], "--host", *[THERE] * count,
+                       "--port", *["8080"] * count, "--version", *versions, "--output", output]
+            done = subprocess.run(command, cwd=tool, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            if not os.path.exists(output):
+                print(done.stdout[-3000:], flush=True)  # which is why
+        finally:
             device.kill()
-        other.kill()
 
 
 def main(program, tool, *suites):

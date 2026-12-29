@@ -110,7 +110,7 @@ jobs:
           repository: AMWA-TV/nmos-testing
           ref: a05bdb5e112bf7fe53254d3c0e26dc6ae08f1389
           path: nmos-testing
-      - run: python3 -m venv ../venv && ../venv/bin/pip install -r requirements.txt && ../venv/bin/python nmos-test.py suite IS-04-01 --list-tests
+      - run: python3 -m venv ../venv && ../venv/bin/pip install -r requirements.txt && ../venv/bin/python -c 'from nmostesting.NMOSTesting import init_spec_cache as fetch; fetch()'
         working-directory: nmos-testing
       - run: ../../venv/bin/python test/amwa.py target/release/ferroca-aes67 ../../nmos-testing
         working-directory: examples/aes67

@@ -10,7 +10,7 @@ are told to use. See two_devices.py for how the samples are checked.
 
 import http.server, json, os, sys, threading, time, urllib.error, urllib.request
 from two_devices import (CONNECT_AND_START, INPUT, OK, RATE, READY, RUNNING, SET_READY,
-                         check, main, soon)
+                         check, check_played, main, soon)
 
 REGISTRY = ("192.0.2.1", 8010)
 PREFIX = "/x-nmos/registration/v1.3/"
@@ -128,12 +128,8 @@ def test(one, two):
     check("and nothing is different", this.get(f"{this.receiving}/active") == active)
     time.sleep(1)
 
-    # by a clock that both have
-    at = f"{time.clock_gettime_ns(time.CLOCK_TAI) // 10**9 + 2}:0"
-    later = {"mode": "activate_scheduled_absolute", "requested_time": at}
-    if time.clock_gettime_ns(time.CLOCK_TAI) - time.time_ns() < 30 * 10**9:
-        # this system does not know TAI, but the node takes it to be 37 seconds ahead
-        later["requested_time"] = f"{time.time_ns() // 10**9 + 39}:0"
+    # the node takes TAI to be this far ahead of the system's clock
+    later = {"mode": "activate_scheduled_absolute", "requested_time": f"{int(time.time()) + 37 + 2}:0"}
     this.do("a receiver is to be disabled later", this.receiving, master_enable=False, activation=later)
     check("it is not yet", one.state(INPUT) == (RUNNING, 0))
     code, body = this.stage(this.receiving, master_enable=True)
@@ -150,14 +146,7 @@ def test(one, two):
     check("both have said that they are there", all(
         Registry.beats.get(this.node["id"], 0) > 0 for this in nmos.values()), Registry.beats)
     for device, seconds in ((one, (4, 1)), (two, (6,))):
-        runs = device.close()
-        shape = [(kind, length) for kind, _, length in runs]
-        played = [length / RATE for kind, length in shape if kind == "right"]
-        check(f"device {device.number}: every sample is the right one, in its place", all(
-            kind != "wrong" for kind, _ in shape), shape)
-        check(f"device {device.number}: it played {len(seconds)} times without a break", len(played) == len(seconds) and all(
-            is_for > least * 0.9 for is_for, least in zip(played, seconds)), shape)
-        print("    ", ", ".join(f"{length / RATE:.3f} s {'of audio' if kind == 'right' else kind}" for kind, length in shape))
+        check_played(device, seconds)
         check("it is no longer registered", nmos[device].node["id"] not in Registry.resources)
     check("nor is anything of either", not Registry.resources, Registry.resources)
 
