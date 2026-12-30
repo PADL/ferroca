@@ -224,10 +224,17 @@ int sound_set_rate(uint32_t sample_rate)
 		k_mem_slab_free(&slab, block);
 		filled = 0;
 	}
+	/* the codec is only for exact multiples of the rate, so the PLL is not to be steered meanwhile */
+	const int32_t ppb = status.ppb;
+
+	steer(0);
 	const int error = configure(sample_rate);
 
 	if (error < 0) {
 		(void)configure(rate_now);
+	}
+	steer(ppb);
+	if (error < 0) {
 		return error;
 	}
 	rate_now = sample_rate;
