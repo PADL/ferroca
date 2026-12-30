@@ -163,6 +163,8 @@ fn the_streams_are_described() {
             application.class().id.to_string(),
             "1.7.1.65535.0.2910.2100"
         );
+        assert_eq!(application.class().version, 3);
+        assert_eq!(StreamEndpointRegistry::CLASS.version, 3);
         let adaptation: String = controller.call(APPLICATION, (2, 7), 0, ()).await.unwrap();
         assert_eq!(adaptation, ADAPTATION);
         let interface: String = controller.call(INTERFACE, (2, 13), 0, ()).await.unwrap();

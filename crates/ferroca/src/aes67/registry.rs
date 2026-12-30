@@ -11,7 +11,7 @@ use futures_util::future::ready;
 oca_class! {
     /// Has what is known of the network's streams.
     pub struct StreamEndpointRegistry: Agent {
-        class "Aes67StreamEndpointRegistry", 1, [1, 2, 0xffff, 0x00, 0x0b5e, 2102];
+        class "Aes67StreamEndpointRegistry", 3, [1, 2, 0xffff, 0x00, 0x0b5e, 2102];
         property registry: Property<Vec<StreamEndpointDescriptor>> = 1, get 1;
         /// Takes `id_external`; returns `entry`.
         read get_registry_entry: Operation<Vec<u8>, StreamEndpointDescriptor, 1, 1> = 2;

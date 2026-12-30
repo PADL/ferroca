@@ -38,7 +38,7 @@ type EndpointMode = (MediaStreamEndpointID, MediaStreamMode);
 oca_class! {
     /// Has the endpoints, and connects them.
     pub struct Application: MediaTransportApplication {
-        class "Aes67OcaMediaTransportApplication", 1, [1, 7, 1, 0xffff, 0x00, 0x0b5e, 2100];
+        class "Aes67OcaMediaTransportApplication", 3, [1, 7, 1, 0xffff, 0x00, 0x0b5e, 2100];
         property stream_source_registry_ono: Property<ONo> = 1, get 3, set 4;
         /// Takes `endpoint_id`, `stream_mode`; returns `buffering_time_range`,
         /// `processing_time_range`.
