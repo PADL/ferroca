@@ -215,7 +215,7 @@ impl Shared {
             Endpoint::Input(_) => matches!(name, "interface_ip" | "rtp_enabled"),
             Endpoint::Output(_) => true,
         };
-        let constrain = |(name, value)| (name, Some(value).filter(|_| is_fixed(name)));
+        let constrain = |(name, value)| (name, is_fixed(name).then_some(value));
         parameters.into_iter().map(constrain).collect()
     }
 
