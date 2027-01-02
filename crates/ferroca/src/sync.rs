@@ -1,9 +1,25 @@
 //! What tasks on one thread wait on.
 
+use crate::Clock;
 use alloc::{collections::VecDeque, rc::Rc};
 use core::cell::{Cell, RefCell};
 use core::future::poll_fn;
+use core::pin::pin;
 use core::task::{Poll, Waker};
+use core::time::Duration;
+use futures_util::future::{Either, select};
+
+/// What `future` returns, unless it takes too long.
+pub async fn within<T>(
+    limit: Duration,
+    clock: &impl Clock,
+    future: impl Future<Output = T>,
+) -> Option<T> {
+    match select(pin!(future), pin!(clock.sleep(limit))).await {
+        Either::Left((result, _)) => Some(result),
+        Either::Right(_) => None,
+    }
+}
 
 /// Wakes one waiter. Set while nobody waits, it is seen by the next who does.
 #[derive(Debug, Default)]

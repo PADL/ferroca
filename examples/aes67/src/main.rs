@@ -5,6 +5,8 @@ extern crate alloc;
 mod device;
 mod engine;
 mod levels;
+#[cfg(feature = "nmos")]
+mod nmos;
 mod ptp;
 mod sources;
 
@@ -15,6 +17,8 @@ use ferroca::net::mdns::{self, Advertisement};
 use ferroca::net::tokio::serve_tcp;
 use ferroca::types::{ModelGUID, TimeSourceSyncStatus};
 use levels::Levels;
+#[cfg(feature = "nmos")]
+use nmos::Nmos;
 use sources::Sources;
 use std::error::Error;
 use std::ffi::CString;
@@ -22,7 +26,7 @@ use std::future::pending;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::Duration;
-use std::{env, fs, process};
+use std::{env, process};
 use tokio::net::TcpListener;
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::time::{Interval, MissedTickBehavior, interval};
@@ -43,6 +47,11 @@ usage: ferroca-aes67 [options] <interface>
   --ptp-domain <n>             the PTP domain that ptp4l is in (0)
   --ptp-offset                 go by the time that ptp4l measures, not by the system's TAI clock
   --ptp-clock <device>         or by a network card's clock that ptp4l keeps, such as /dev/ptp0";
+
+#[cfg(feature = "nmos")]
+use nmos::USAGE as NMOS_USAGE;
+#[cfg(not(feature = "nmos"))]
+const NMOS_USAGE: &str = "";
 
 /// Beginning with whose model it is: PADL's, so a device of your own needs another.
 const MODEL: ModelGUID = ModelGUID {
@@ -146,6 +155,8 @@ struct Options {
     ptp4l: PathBuf,
     ptp_domain: u8,
     time: Time,
+    #[cfg(feature = "nmos")]
+    nmos: nmos::Options,
 }
 
 /// What PTP's time is taken from.
@@ -178,6 +189,8 @@ fn options(mut args: impl Iterator<Item = String>) -> Result<Options, Box<dyn Er
     let mut ptp4l = PathBuf::from(ptp::SOCKET);
     let mut ptp_domain = 0;
     let mut time = Time::System;
+    #[cfg(feature = "nmos")]
+    let mut nmos = nmos::Options::default();
     while let Some(arg) = args.next() {
         let mut value = || args.next().ok_or(format!("{arg} what?"));
         match arg.as_str() {
@@ -212,6 +225,10 @@ fn options(mut args: impl Iterator<Item = String>) -> Result<Options, Box<dyn Er
             "--ptp-domain" => ptp_domain = value()?.parse()?,
             "--ptp-offset" => time = Time::Offset,
             "--ptp-clock" => time = Time::Clock(CString::new(value()?)?),
+            #[cfg(feature = "nmos")]
+            "--nmos-port" => nmos.port = value()?.parse()?,
+            #[cfg(feature = "nmos")]
+            "--registry" => nmos.registry = Some(nmos::parse_registry(&value()?)?),
             _ if arg.starts_with('-') || !config.interface.is_empty() => {
                 return Err(format!("what is {arg}?").into());
             }
@@ -230,6 +247,8 @@ fn options(mut args: impl Iterator<Item = String>) -> Result<Options, Box<dyn Er
         ptp4l,
         ptp_domain,
         time,
+        #[cfg(feature = "nmos")]
+        nmos,
     })
 }
 
@@ -249,9 +268,8 @@ async fn run(options: Options) -> Result<(), Box<dyn Error>> {
     let manager = device.device_manager();
     manager.model_guid.set(MODEL);
     // there may be several of this on one interface
-    let address = format!("/sys/class/net/{}/address", config.interface);
-    let address = fs::read_to_string(address).unwrap_or_default();
-    let address = address.trim().replace(':', "");
+    let mac_address = engine.mac_address();
+    let address = mac_address.map(|byte| format!("{byte:02x}")).concat();
     manager.serial_number.set(format!("{address}-{port}"));
     let (endpoints, registry, clock) = device::build(&device, &engine, &config)?;
     let levels = Levels::add(&device, &engine)?;
@@ -266,25 +284,46 @@ async fn run(options: Options) -> Result<(), Box<dyn Error>> {
         let path = path.to_string_lossy();
         return Err(format!("{path} cannot be read as a clock").into());
     }
+    #[cfg(feature = "nmos")]
+    let nmos = {
+        let seed = manager.serial_number.get();
+        let address = engine.address().0;
+        Nmos::open(
+            &device,
+            &endpoints,
+            address,
+            seed,
+            mac_address,
+            options.nmos,
+        )
+        .await?
+    };
+    #[cfg(feature = "nmos")]
+    let run_nmos = nmos.run();
+    #[cfg(not(feature = "nmos"))]
+    let run_nmos = pending::<Result<(), std::io::Error>>();
     println!("listening on port {port}");
     // so that the end of the recording is written
     let mut interrupt = signal(SignalKind::interrupt())?;
     let mut terminate = signal(SignalKind::terminate())?;
     tokio::select! {
         served = serve_tcp(&device, &listener) => served?,
+        served = run_nmos => served?,
         () = advertise(&device, advertisement) => {}
         () = watch(&engine, &endpoints, &levels, Sources::new(registry)) => {}
         () = follow(&mut ptp, options.ptp4l, options.time, &engine, &clock, &endpoints) => {}
         _ = interrupt.recv() => {}
         _ = terminate.recv() => {}
     }
+    #[cfg(feature = "nmos")]
+    nmos.close().await;
     Ok(())
 }
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
     let options = options(env::args().skip(1)).unwrap_or_else(|error| {
-        eprintln!("{error}\n\n{USAGE}");
+        eprintln!("{error}\n\n{USAGE}{NMOS_USAGE}");
         process::exit(2);
     });
     if let Err(error) = run(options).await {

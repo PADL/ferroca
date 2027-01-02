@@ -14,6 +14,7 @@ nor a sound card, and is connected with OCA, by name or by SDP.
 - `src/device.rs` is the device that controllers see. The [Zephyr example](../zephyr-aes67) shares
   it, `src/sources.rs` and the engine, but not the platform.
 - `src/levels.rs` gives each channel a gain, a mute and a meter.
+- `src/nmos.rs` has NMOS controllers find and connect it too, if it is built with that.
 - `build.rs` compiles the engine and the 20 of statusbar's files that it needs.
 
 ## Build
@@ -46,6 +47,15 @@ The second is of the option `--ptp-offset` and the third of `--launch-lead`, for
 third needs the kernel's `sch_etf` module. The fourth changes the sample rate, and the last uses the
 gains, mutes and meters. With `RATE=96000` before
 them, the others are at that rate throughout.
+
+With `--features nmos` it can be connected with NMOS instead, and tested with
+[AMWA's tool](https://github.com/AMWA-TV/nmos-testing), which `test/amwa.py` says how to set up:
+
+```sh
+cargo build --features nmos
+unshare -rn test/nmos.py target/debug/ferroca-aes67
+test/amwa.py target/debug/ferroca-aes67 <nmos-testing>
+```
 
 ## Use
 
@@ -100,6 +110,42 @@ target/debug/ferroca-aes67 --record >(aplay -t raw -f S32_LE -r 48000 -c 2) eth0
 That program is not told if the rate is changed.
 
 A sound card has its own clock, so this will click now and then as it and PTP drift apart.
+
+## NMOS
+
+Build it with `--features nmos` for controllers that use NMOS rather than OCA. It then serves the IS-04
+Node API and the IS-05 Connection API on port 8080, or as `--nmos-port` says. Both kinds of controller see
+the same streams, and what either does the other is shown.
+
+It looks for a registry by mDNS, and registers with the best that it finds. While there is none, it is
+advertised itself. A registry that mDNS does not find can be given:
+
+```sh
+target/debug/ferroca-aes67 --name stage --registry 192.0.2.10:8010 eth0
+```
+
+Without a controller, `curl` can connect two of them. First have `stage` send, and take its SDP:
+
+```sh
+stage=http://stage:8080/x-nmos/connection/v1.1/single/senders
+sender=$(curl -s $stage | jq -r '.[0]')
+curl -X PATCH $stage/${sender}staged \
+  -d '{"master_enable": true, "activation": {"mode": "activate_immediate"}}'
+curl -s $stage/${sender}transportfile > stage.sdp
+```
+
+Then have `desk` receive it:
+
+```sh
+desk=http://desk:8080/x-nmos/connection/v1.1/single/receivers
+receiver=$(curl -s $desk | jq -r '.[0]')
+jq -n --rawfile sdp stage.sdp '{master_enable: true, activation: {mode: "activate_immediate"},
+  transport_file: {data: $sdp, type: "application/sdp"}}' |
+  curl -X PATCH $desk/${receiver}staged -d @-
+```
+
+The output sends to where `--send-to` says, which NMOS cannot change. There is no HTTPS, and it asks
+nobody who they are, so whoever can reach the port can connect the streams, as with OCA.
 
 ## Channels
 

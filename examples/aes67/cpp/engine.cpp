@@ -269,6 +269,7 @@ struct engine
     [[nodiscard]] auto recording_start() const noexcept -> uint64_t { return recording_start_; }
 
     [[nodiscard]] auto local_address() const noexcept -> statusbar::ip::IPv4Address { return transport_->local_address(); }
+    [[nodiscard]] auto local_mac() const noexcept { return transport_->local_mac(); }
 
     [[nodiscard]] auto configure(engine_end const end, sdp::Session session, char* const text) -> engine_result
     {
@@ -921,6 +922,12 @@ void engine_get_address(engine const* const engine, uint8_t address[4], uint8_t*
         address[i] = local.octet(i);
     }
     *prefix = platform::prefix_length(local);
+}
+
+void engine_get_mac_address(engine const* const engine, uint8_t address[6]) noexcept
+{
+    auto const mac = engine->local_mac().value_or(statusbar::ieee::Eui48{});
+    std::ranges::copy(mac.value, address);
 }
 
 void engine_set_grandmaster(engine* const engine, uint8_t const* const identity, uint8_t const domain) noexcept

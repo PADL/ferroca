@@ -1,5 +1,11 @@
 //! Advertising by mDNS, so that controllers find the device by themselves.
 
+#[cfg(feature = "nmos")]
+mod nmos;
+
+#[cfg(feature = "nmos")]
+pub use nmos::discover_nmos;
+
 use super::{SERVICE, service_name, service_records};
 use crate::Device;
 use mdns_sd::{IfKind, IfPredicate, ServiceDaemon, ServiceInfo};
@@ -14,7 +20,7 @@ pub use mdns_sd::Error;
 ///
 /// It is answered for on a thread of its own, beside whatever else answers mDNS on this machine.
 pub struct Advertisement {
-    daemon: ServiceDaemon,
+    daemon: Daemon,
     address: SocketAddr,
     interface: IfKind,
     /// What is advertised: its name, and its TXT record.
@@ -53,17 +59,12 @@ impl Advertisement {
             };
             is_served && name.as_ref().is_none_or(|name| *name == interface.name)
         }));
-        let daemon = ServiceDaemon::new()?;
         let advertisement = Self {
-            daemon,
+            daemon: Daemon::start(&interface)?,
             address,
             interface,
             service: (service_name(device), service_records(device)),
         };
-        // neither heard nor answered on any other
-        advertisement.daemon.disable_interface(IfKind::All)?;
-        let interface = advertisement.interface.clone();
-        advertisement.daemon.enable_interface(interface)?;
         advertisement.register()?;
         Ok(advertisement)
     }
@@ -75,19 +76,19 @@ impl Advertisement {
             return Ok(());
         }
         let info = self.info()?;
-        self.daemon.unregister(info.get_fullname())?;
+        self.daemon.0.unregister(info.get_fullname())?;
         self.service = service;
         self.register()
     }
 
     fn register(&self) -> Result<(), Error> {
-        self.daemon.register(self.info()?)
+        self.daemon.0.register(self.info()?)
     }
 
     fn info(&self) -> Result<ServiceInfo, Error> {
         let (name, records) = &self.service;
         let service = format!("{SERVICE}.local.");
-        let host = format!("{}.local.", host_name(name));
+        let host = format!("{}.local.", host_name("oca", name));
         let port = self.address.port();
         let mut info = ServiceInfo::new(&service, name, &host, "", port, &records[..])?;
         info.set_interfaces([self.interface.clone()].into());
@@ -95,10 +96,23 @@ impl Advertisement {
     }
 }
 
-impl Drop for Advertisement {
-    /// Says that the service has gone, which takes a moment.
+/// A daemon that stops when it is dropped.
+struct Daemon(ServiceDaemon);
+
+impl Daemon {
+    /// Starts to speak mDNS, neither heard nor answered on any other interface.
+    fn start(interface: &IfKind) -> Result<Self, Error> {
+        let daemon = Self(ServiceDaemon::new()?);
+        daemon.0.disable_interface(IfKind::All)?;
+        daemon.0.enable_interface(interface.clone())?;
+        Ok(daemon)
+    }
+}
+
+impl Drop for Daemon {
+    /// Says that its services have gone, which takes a moment.
     fn drop(&mut self) {
-        if let Ok(stopped) = self.daemon.shutdown() {
+        if let Ok(stopped) = self.0.shutdown() {
             let _ = stopped.recv_timeout(Duration::from_secs(1));
         }
     }
@@ -106,10 +120,10 @@ impl Drop for Advertisement {
 
 /// A host's name may have only letters, digits and hyphens. This is not the machine's own
 /// name, for which something else may answer.
-fn host_name(name: &str) -> String {
+fn host_name(kind: &str, name: &str) -> String {
     let is_plain = |c: char| c.is_ascii_alphanumeric();
     let words = name.split(|c| !is_plain(c)).filter(|word| !word.is_empty());
-    let mut host = "oca".to_string();
+    let mut host = kind.to_string();
     for word in words {
         host.push('-');
         host.push_str(&word.to_ascii_lowercase());

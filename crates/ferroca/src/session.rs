@@ -2,11 +2,11 @@
 
 use crate::access::Controller;
 use crate::device::{Device, Inner, Outbox};
-use crate::sync::{Signal, Ticket};
+use crate::sync::{Signal, Ticket, within};
 use crate::types::Status;
 use crate::wire::{
-    HEADER_LEN, Incoming, Outgoing, WireError, encode_keep_alive, encode_pdu, encode_response,
-    pdu_len,
+    Command, HEADER_LEN, Incoming, Outgoing, WireError, encode_keep_alive, encode_pdu,
+    encode_response, pdu_len,
 };
 use crate::{Reply, wire::Parameters};
 use alloc::{collections::BTreeMap, collections::VecDeque, rc::Rc, vec::Vec};
@@ -332,17 +332,10 @@ impl Session {
         let mut responses = Vec::with_capacity(commands.len());
         let mut len = 0;
         for (command, ticket) in commands.iter().zip(tickets) {
-            // the wait for others is no part of the time that it may take
-            if let Some(ticket) = &ticket {
-                ticket.turn().await;
-            }
-            let timeout = self.device.config.command_timeout;
-            let execute = pin!(self.device.execute(&self.controller, command));
-            let result = match select(execute, pin!(clock.sleep(timeout))).await {
-                Either::Left((result, _)) => result,
-                // `Timeout` is only for methods that take one
-                Either::Right(_) => Err(Status::DeviceError),
-            };
+            let result = self
+                .device
+                .execute_in_turn(&self.controller, command, ticket, clock)
+                .await;
             let (status, reply) = match result {
                 Ok(reply) => (Status::OK, reply),
                 Err(status) => (status, Reply::default()),
@@ -368,6 +361,26 @@ impl Session {
             responses.push(response);
         }
         respond(&responses);
+    }
+}
+
+impl Inner {
+    /// Carries out a command once it has its turn, in no more time than a command may take.
+    pub(crate) async fn execute_in_turn(
+        self: &Rc<Self>,
+        controller: &Controller,
+        command: &Command<'_>,
+        ticket: Option<Ticket>,
+        clock: &impl Clock,
+    ) -> Result<Reply, Status> {
+        // the wait for others is no part of the time that it may take
+        if let Some(ticket) = &ticket {
+            ticket.turn().await;
+        }
+        let execute = self.execute(controller, command);
+        let result = within(self.config.command_timeout, clock, execute).await;
+        // `Timeout` is only for methods that take one
+        result.unwrap_or(Err(Status::DeviceError))
     }
 }
 

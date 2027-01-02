@@ -21,6 +21,7 @@ use crate::cm4::{self, LastCounts, blob, refuse, set_entry};
 pub use crate::cm4::{CounterKind, Endpoint, Stream, input_counter, output_counter};
 pub use crate::counters::CounterSetOwner;
 pub use crate::media_clock::{Clock, Ptp};
+use crate::sdp;
 use crate::types::*;
 use crate::wire::Decode;
 use crate::{AddError, Device, Operation, Property};
@@ -479,7 +480,7 @@ impl<S: Streams> Control<S> {
             self.streams.clear(endpoint).await?;
             None
         } else {
-            let chosen = select_media(&sdp, kind, &media)?;
+            let chosen = sdp::select(&sdp, kind, &media)?;
             Some(self.streams.configure(endpoint, &chosen).await?)
         };
         let is_cleared = flow.is_none();
@@ -665,7 +666,7 @@ fn edit_data(
     });
 }
 
-fn endpoint_data(application: &Application, id: MediaStreamEndpointID) -> EndpointData {
+pub(crate) fn endpoint_data(application: &Application, id: MediaStreamEndpointID) -> EndpointData {
     let endpoints = application.endpoints.borrow();
     let endpoint = endpoints.iter().find(|one| one.id_internal == id);
     let data = endpoint.and_then(|one| EndpointData::from_bytes(&one.adaptation_data).ok());
@@ -728,77 +729,4 @@ fn show_flow(
         }
     });
     show_status(application, id, state, 0);
-}
-
-/// The SDP of one of the streams in `sdp`: the only one that has the `id` which a controller
-/// gives. This reads no more of it than it needs to for that.
-fn select_media(sdp: &str, kind: MediaIDType, id: &str) -> Result<String, Status> {
-    #[derive(Default)]
-    struct Media<'a> {
-        lines: Vec<&'a str>,
-        port: Option<u16>,
-        address: Option<Ipv4Addr>,
-        label: Option<&'a str>,
-        mid: Option<&'a str>,
-    }
-
-    // IN IP4 239.1.2.3/32
-    let address = |line: &str| {
-        let address = line.strip_prefix("IN IP4 ")?.split('/').next()?;
-        address.trim().parse::<Ipv4Addr>().ok()
-    };
-    if sdp.lines().next().map(str::trim_end) != Some("v=0") {
-        return Err(Status::BadFormat);
-    }
-    let mut session = Media::default();
-    let mut all: Vec<Media<'_>> = Vec::new();
-    for whole in sdp.split_inclusive('\n') {
-        let line = whole.trim_end();
-        if let Some(line) = line.strip_prefix("m=") {
-            // audio 5004 RTP/AVP 96, and a port may say how many, as 5004/1
-            let port = line
-                .split(' ')
-                .nth(1)
-                .and_then(|port| port.split('/').next());
-            all.push(Media {
-                port: port.and_then(|port| port.parse().ok()),
-                address: session.address,
-                ..Default::default()
-            });
-        }
-        let media = all.last_mut().unwrap_or(&mut session);
-        media.lines.push(whole);
-        if let Some(line) = line.strip_prefix("c=") {
-            media.address = address(line);
-        } else if let Some(label) = line.strip_prefix("a=label:") {
-            media.label = Some(label);
-        } else if let Some(mid) = line.strip_prefix("a=mid:") {
-            media.mid = Some(mid);
-        }
-    }
-    if all.is_empty() {
-        return Err(Status::BadFormat);
-    }
-
-    let is_wanted = |index: usize, media: &Media<'_>| match kind {
-        MediaIDType::None => true,
-        MediaIDType::Ordinal => id.parse() == Ok(index + 1),
-        MediaIDType::Label => media.label == Some(id),
-        MediaIDType::Mid => media.mid == Some(id),
-        MediaIDType::PortNo => media.port.is_some() && id.parse().ok() == media.port,
-        MediaIDType::TransportAddress4 => id.rsplit_once(':').is_some_and(|(address, port)| {
-            let (address, port) = (address.parse().ok(), port.parse().ok());
-            address.is_some() && port.is_some() && (address, port) == (media.address, media.port)
-        }),
-        MediaIDType::TransportAddress6 => false,
-    };
-    let mut wanted = (0..)
-        .zip(&all)
-        .filter(|(index, media)| is_wanted(*index, media));
-    let (Some((_, media)), None) = (wanted.next(), wanted.next()) else {
-        return Err(Status::ParameterError);
-    };
-    // a group is of streams that are no longer there
-    session.lines.retain(|line| !line.starts_with("a=group:"));
-    Ok(session.lines.concat() + &media.lines.concat())
 }

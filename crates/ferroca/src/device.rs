@@ -190,6 +190,8 @@ pub struct Inner {
     pub(crate) unannounced: RefCell<BTreeSet<ONo>>,
     pub(crate) counting: Counting,
     pub(crate) access_hook: RefCell<Option<AccessHook>>,
+    #[cfg(feature = "nmos")]
+    pub(crate) watches: crate::local::Watches,
     root: Rc<Block>,
     device_manager: Rc<DeviceManager>,
     pub(crate) subscription_manager: Rc<SubscriptionManager>,
@@ -227,6 +229,8 @@ impl Device {
             unannounced: RefCell::default(),
             counting: Counting::default(),
             access_hook: RefCell::default(),
+            #[cfg(feature = "nmos")]
+            watches: Default::default(),
             root: Rc::new(Block::new("")),
             device_manager: Rc::new(DeviceManager::new("Device Manager")),
             subscription_manager: Rc::new(SubscriptionManager::new("Subscription Manager")),
@@ -504,6 +508,9 @@ impl Inner {
                 self.filter_changed();
             }
         }
+        // controllers that have disabled notifications have not disabled what is in the device
+        #[cfg(feature = "nmos")]
+        self.watches.mark(event.emitter_ono);
         if *self.subscription_manager.state.borrow() == SubscriptionManagerState::EventsDisabled {
             self.unannounced.borrow_mut().insert(event.emitter_ono);
             return;
@@ -608,7 +615,12 @@ impl Inner {
 
     /// Refuses what another controller's lock is there to prevent. Locking the device
     /// manager locks the whole device.
-    fn check_locks(&self, session: SessionId, root: &Root, access: Access) -> Result<(), Status> {
+    pub(crate) fn check_locks(
+        &self,
+        session: SessionId,
+        root: &Root,
+        access: Access,
+    ) -> Result<(), Status> {
         self.device_manager.root().check_lock(session, access)?;
         root.check_lock(session, access)
     }
