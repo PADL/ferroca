@@ -34,6 +34,7 @@ target_sources(app PRIVATE
   src/store.c
   ${core}/buffer/buffer_error.cpp
   ${core}/tsn/tsn_error.cpp
+  ${core}/tsn/tsn_ptp_header.cpp
   ${avb}/atdecc/atdecc_acmp.cpp
   ${avb}/atdecc/atdecc_adp.cpp
   ${avb}/atdecc/atdecc_aecp.cpp
@@ -44,7 +45,6 @@ target_sources(app PRIVATE
   ${avb}/atdecc/atdecc_milan_acmp_talker.cpp
   ${avb}/atdecc/atdecc_milan_adp_discovery_sm.cpp
   ${avb}/atdecc/atdecc_milan_mvu_stream_input.cpp
-  ${avb}/gptp/gptp_base.cpp
   ${avb}/gptp/gptp_config.cpp
   ${avb}/gptp/gptp_error.cpp
   ${avb}/gptp/gptp_link_delay.cpp

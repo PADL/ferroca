@@ -49,7 +49,7 @@ except that an entity which an AVDECC controller has locked refuses OCA's change
 
 This wants statusbar's `core` and `avb` side by side in one directory, from
 [Codeberg](https://codeberg.org/statusbar) or [PADL](https://github.com/PADL/statusbar-core)
-(December 2026 or later), and runs two of the device in QEMU on one Ethernet:
+(January 2027 or later), and runs two of the device in QEMU on one Ethernet:
 
 ```sh
 export STATUSBAR_DIR=<that directory>
